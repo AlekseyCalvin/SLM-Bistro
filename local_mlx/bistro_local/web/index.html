@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLM Bistro</title>
+<link rel="preload" href="/web/fonts/alchemy.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/web/fonts/hermetic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/web/fonts/nepos-antiplex.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/web/fonts/nepos-initials.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/web/fonts/kirimomi.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/frame.css">
+<link rel="stylesheet" href="/web/design.css">
+<link rel="stylesheet" href="/web/modules.css">
+<link rel="stylesheet" href="/web/athanor.css">
+<link rel="stylesheet" href="/web/deck.css">
+<link rel="stylesheet" href="/web/cast.css">
+</head>
+<body>
+<div id="app" class="nx-app">
+  <header id="mast" class="nx-mastbox"></header>
+  <nav id="tabs" class="nx-tabs" role="tablist"></nav>
+  <div id="telem" class="nx-telembox" role="button" tabindex="0" data-tip="Open the system monitor"></div>
+  <section id="bars" class="nx-bars">
+    <div class="nx-barline" id="bar-model"></div>
+    <div class="nx-barline" id="bar-ctx"></div>
+  </section>
+  <main id="work" class="nx-work"></main>
+</div>
+<div id="layer" class="nx-layer"></div>
+<div id="tip" class="nx-tooltip" role="tooltip"></div>
+<div id="toasts" class="nx-toasts"></div>
+<div id="dropveil" class="nx-dropveil"><div><b>Drop to attach</b><span>files · folders · models</span></div></div>
+<div id="boot" class="nx-boot"><div class="nx-boot-mark"></div><span>Setting the table…</span></div>
+<script type="module" src="/web/js/app.js"></script>
+</body>
+</html>

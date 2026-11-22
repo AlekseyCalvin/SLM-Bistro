@@ -1,0 +1,17 @@
+task: meter_ternary
+metadata:
+  title: "Ternary meter"
+  info: "Write verse in a named ternary meter with a set number of feet; scored by scansion."
+  source: "https://github.com/cmusphinx/cmudict"
+output_type: generate_until
+doc_to_text: "{{prompt}}"
+doc_to_target: ""
+generation_kwargs:
+  max_gen_toks: 160
+  temperature: 0.0
+metric_list:
+  - {metric: meter, aggregation: mean, higher_is_better: true}
+bistro:
+  scorer: meter
+  local_file: meter_ternary.jsonl
+  chat: auto

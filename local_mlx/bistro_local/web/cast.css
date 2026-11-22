@@ -1,0 +1,70 @@
+/* Casting · 2026-11-19, night (WORKSPACE.md 2.9). The frame keeps its faces (Bebas on bars, rail, titles and buttons; Plex
+   for values and code; Neueral for prose). Accents are sprinkled, one job each (owner: "sprinkle"; Popelka on titles was
+   too decorative and is gone):
+     Roman Antique  a calligraphic italic       the name of the recipe in use (short lines only)
+     Junicode       an old-style italic          the chat's starter titles (owner, 2026-11-21: Roman Antique is best
+                                                for shorter lines)
+     dT Jakob       thin inline capitals, wght 30  group heads inside panels and the launch deck's stations, outlined
+                                                .2px (the thin cut is faint at this size); Myra Caps was kitsch
+     Krong          rounded geometric           the memory verdict
+   Ornaments come from the owner's glyph fonts, one per meaning (instruments.js GLYPH), never as texture. */
+@font-face { font-family: 'Roman Antique'; src: url('/web/fonts/roman-antique.woff2') format('woff2'); font-style: italic; font-display: swap; }
+@font-face { font-family: 'Junicode'; src: url('/web/fonts/junicode-italic.woff2') format('woff2'); font-style: italic; font-display: swap; }
+@font-face { font-family: 'Jakob'; src: url('/web/fonts/dtjakob.woff2') format('woff2'); font-display: swap; }
+/* the notes' face (owner, 2026-11-21): Georama from fonts2, width 75–100 % and weight 300–700 kept */
+@font-face { font-family: 'Georama'; src: url('/web/fonts/georama.woff2') format('woff2'); font-weight: 300 700; font-stretch: 75% 100%; font-display: swap; }
+@font-face { font-family: 'Georama Italic'; src: url('/web/fonts/georama-italic.woff2') format('woff2'); font-weight: 300 700; font-stretch: 75% 100%; font-style: italic; font-display: swap; }
+:root {
+  --nx-note: 'Georama', var(--nx-text);
+  --nx-note-italic: 'Georama Italic', 'Georama', var(--nx-text);
+  --nx-caps: 'Jakob', var(--nx-bars);
+  --nx-cal: 'Roman Antique', 'Averia Serif', Georgia, serif;
+  --nx-starter: 'Junicode', 'Averia Serif', Georgia, serif;
+  --nx-krong: 'Krong', var(--nx-ui);
+}
+
+/* group heads and deck stations: Jakob's thin capitals (static, wght 30), lightly outlined, on a gilt hairline that fades out */
+.dl-h { align-items: center; }
+.dl-h .dl-n { font-family: var(--nx-caps); -webkit-text-stroke: .2px currentColor; text-transform: uppercase;
+  font-size: .98rem; letter-spacing: .1em; color: var(--nx-gilt); overflow: visible; }
+.dl-h::after { content: ""; flex: 1 1 auto; min-width: 1rem; height: 1px; margin-left: .2rem;
+  background: linear-gradient(90deg, rgba(201,162,39,.5), rgba(201,162,39,.12) 60%, rgba(201,162,39,0)); }
+.bt-lensbox > .dl-h { border-top: 0; padding-top: 0; margin-top: .85rem; }
+.bt-lensbox > .dl-h:first-child { margin-top: .1rem; }
+
+/* the recipe in use, named like a dish */
+.nx-rh-pick > span { font-family: var(--nx-cal); font-style: italic; font-size: 1.28rem; line-height: 1.1; color: var(--nx-gilt); letter-spacing: .01em; }
+.nx-rh-w { align-self: center; }
+
+/* the memory verdict */
+.dk-v { font-family: var(--nx-krong); font-weight: 700; letter-spacing: .01em; }
+
+/* ornaments in the deck: the ring beside Weights (precision), the purse before the memory line (what it costs).
+   Image glyphs are not the text's gold: ivory, engraved like the panel titles (owner, 2026-11-19 night) */
+.gl.dk-orn { font-size: 1.45rem; line-height: 1; margin-left: .1rem; order: 3; color: #ddd3bd;
+  text-shadow: 0 -1px 0 rgba(255,255,255,.3), 0 1px 0 rgba(0,0,0,.95), 0 2px 3px rgba(0,0,0,.5); }
+.dl-h .gl.dk-orn { order: 0; }
+.gl.dk-purse { font-size: 1.6rem; margin-right: .1rem; }
+
+/* the turning mark: work in progress (owner-approved animation, 2026-11-14) */
+@keyframes orn-turn { to { transform: rotate(360deg); } }
+.gl.orn-turn { display: inline-block; font-size: 1.15em; line-height: 1; margin-right: .35rem; animation: orn-turn 3.2s linear infinite; transform-origin: 50% 54%; }
+#telem .tl-act.busy::before { content: "B"; font-family: 'Alchemy'; display: inline-block; margin-right: .4rem; color: var(--nx-gilt);
+  animation: orn-turn 3.2s linear infinite; transform-origin: 50% 54%; }
+html.nx-still .gl.orn-turn, html.nx-still #telem .tl-act.busy::before { animation: none; }
+@media (prefers-reduced-motion: reduce) { .gl.orn-turn, #telem .tl-act.busy::before { animation-duration: 12s; } }
+
+/* switches read off when off: a dim knob on a dark track; on, the knob lights in the sampler's colour */
+.dl-tog { background: #141518; border-color: #3a3b40; }
+.dl-tog::after { background: #55565c; }
+.dl-tog[aria-checked="true"] { border-color: var(--dl-hue, var(--nx-teal)); background: color-mix(in srgb, var(--dl-hue, var(--nx-teal)) 16%, #141518); }
+.dl-tog[aria-checked="true"]::after { background: var(--dl-hue, var(--nx-teal)); }
+.gl.dk-purse { order: -1; margin-right: -.35rem; }
+.dk-note { font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-amber); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 32rem; }
+
+/* the residual-stream river behind ATELIER's loss curve: drifts one period per animation cycle while a run is live */
+@keyframes a-river-drift { from { transform: translateX(0); } to { transform: translateX(-150px); } }
+.a-chart svg .a-river { transform-box: view-box; }
+.a-chart svg .a-river.live { animation-name: a-river-drift; animation-timing-function: linear; animation-iteration-count: infinite; }
+html.nx-calm .a-chart svg .a-river.live, html.nx-still .a-chart svg .a-river.live { animation: none; }
+@media (prefers-reduced-motion: reduce) { .a-chart svg .a-river.live { animation: none; } }

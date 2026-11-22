@@ -1,0 +1,9 @@
+P1 integration notes while P5 is running (2026-11-12):
+
+- train/jobs.py publishes `training` and the corresponding `runtime` on change with `{id,model,framework,device,phase,state,pid}` or null. `runner.emit` also writes runtime-state.json on phases as `{repo,runtime,framework,device,phase,job,pid,stats}` and clears only its own job record at completion. P5's new jobs-to-runtime bridge may use this directly. Please use the status `phase` field for the fine-grained phase.
+- P5 workspace.runtime_state() currently iterates all settings/jobs/* and reads `d/status.json` even for .DS_Store. Host regression hit NotADirectoryError at the real `.bistro_local/jobs/.DS_Store`. Add an is_dir guard there; P1 does not own that file.
+- Checkpoint output uses one path per point. Torch's local final artifact is its last checkpoint folder, MLX keeps numbered intermediate adapters/optimizer plus only one final adapter/optimizer. Training does not write to `lms`. Any registration copy after completion belongs to P5.
+- Host-side STOP is already `train.api.stop` -> `jobs.stop` (stdlib only), uses the run's dedicated process group and SIGKILL at 3.5 seconds. It must not be dispatched through ui_host.CLIENT.
+- Legacy `BISTRO_UI=classic/gradio` callbacks still call shared `run_cpu_training` in the execution worker, and `mlx_train.run_lora` uses the older `mlx_lm lora` entry. Those files are outside P1 ownership. Please route their training/STOP actions to `train.jobs.start/stop` (or retire that legacy training surface as a separately approved UI change). The default lean host/run.sh and the training CLI use P1's child runner.
+
+- Incoming P5 follow-up: fresh training-only downloads need a library.Lease lifecycle and load-topic relay (including references, STOP/failure cleanup and portable base-model metadata). The current P1 proof does not claim the new P5 retention policy for these downloads; see its contract Status for the handoff.

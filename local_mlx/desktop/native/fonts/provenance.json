@@ -1,0 +1,44 @@
+[
+  {
+    "source": "assets/fonts/vremenagrotesk-webfont.woff",
+    "source_sha256": "6645ffe94480b29dddd686f9ea4e90a78593cd954143b751d5e27863d9ba8bc3",
+    "font": "BistroVremena-Regular.ttf",
+    "sha256": "99acbfdc4b85ee1961765bb99b1409a2252a137a71cb2027e38f640196007eaf"
+  },
+  {
+    "source": "assets/fonts/MurenaRegular-webfont.woff2",
+    "source_sha256": "4a4457529cd033d976149600fa3027fb65328d3833609c7acb10f23a895758c7",
+    "font": "BistroMurena-Regular.ttf",
+    "sha256": "8ab30078cc2c5ab130e58fa27a476c570baa30ac856cd71b615ef4d0c068e9b2"
+  },
+  {
+    "source": "assets/fonts/neueral-bold-webfont.woff2",
+    "source_sha256": "074f244d683d822fdf958eaa358e1f9c100cdcd59d049c7a739336957b9df6e1",
+    "font": "BistroNeueral-Bold.ttf",
+    "sha256": "fcadb65d48df3eb86b6ce3e408bfa6962dff5ed7d9afd743d9d17951a71756a9"
+  },
+  {
+    "source": "assets/fonts/Myra_4F_Caps_Bold-webfont.woff2",
+    "source_sha256": "4ab30c7500ba9f13a84cbae2a6999e99d4a306802788b597deb1d86bf5e4bc10",
+    "font": "BistroMyra-Bold.ttf",
+    "sha256": "2d2d15eb032b5e45ea421b25027089431aa69922d3b3ad7f21c061a85b1b28cd"
+  },
+  {
+    "source": "assets/fonts/wicky_javick_bold-webfont.woff2",
+    "source_sha256": "e596c2f113bd5a711d9019284b546eb5adf14b5599efdb1d2818554f57f15c3d",
+    "font": "BistroWicky-Bold.ttf",
+    "sha256": "dde2698af0b25f26526850336566779d74dadfb3c4aef64cdabd37c15816ece1"
+  },
+  {
+    "source": "assets/fonts/MurenaItalic-webfont.woff2",
+    "source_sha256": "d3f20c05f28f7d8c0dacfe9e4056922a5f544f8d520fcd1f4f3fc2a16606e944",
+    "font": "BistroMurena-Italic.ttf",
+    "sha256": "1f86ccecc75ca79b575c1ba28bc14f563a94ed113dd0374fbc981db274032f1e"
+  },
+  {
+    "source": "assets/fonts/neueral-regular-webfont.woff2",
+    "source_sha256": "30ab91fd6b321ff747b6d442f68e42194b76254e6842a4a372a3b612aa4c837c",
+    "font": "BistroNeueral-Regular.ttf",
+    "sha256": "1ee4d0c9ca8b0bbdcf7df50a6f19c85cbe6ef9262a5ac850568ae8f253149948"
+  }
+]

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Kit · instruments</title>
+<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/frame.css"><link rel="stylesheet" href="/web/design.css">
+<style>html,body{overflow:auto;height:auto}body{padding:1.5rem;display:grid;gap:1.4rem;grid-template-columns:19rem 1fr;align-items:start}
+.card{background:var(--nx-panel);border:1px solid var(--nx-line);padding:1rem;display:grid;gap:.7rem}.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}</style></head>
+<body>
+<div class="card"><div class="nx-page-t t-initial">Adapter</div><div id="iris"></div><div class="f-n" id="iris-r"></div></div>
+<div style="display:grid;gap:1.4rem">
+  <div class="card"><div id="strata"></div></div>
+  <div class="card"><div class="nx-page-t">Row lengths</div><div id="len"></div></div>
+  <div class="card"><div class="nx-page-t">Trainable blocks · sample headers</div><div id="tower" style="height:20rem"></div><div id="tower-r" class="f-n"></div></div>
+  <div class="card"><div class="nx-page-t">Schedule · sample stepped rates</div><div id="schedule"></div><div id="schedule-r" class="f-n"></div><div id="schedule-strip"></div></div>
+  <div id="load"></div>
+  <div class="card"><div class="row"><button class="b run primary">Train</button><button class="b default">Load model</button><button class="b open">Find a model</button><button class="b tog" aria-pressed="true">Record</button><button class="b tog">Record</button><button class="b quiet">Copy spec</button><button class="b danger">Delete</button><button class="b default sm">Re-read</button></div>
+  <div class="row"><span class="f-n">Rank-stabilised scale</span><input class="in" style="width:12rem" value="Qwen/Qwen3.5-2B"><input class="in" type="number" style="width:7rem" value="2048"></div>
+  <div class="nx-tooltip" style="position:static;display:block;opacity:1;visibility:visible"><p>The <b>rank</b> is the number of independent directions in which the adapter may move a weight matrix. The update is $\Delta W = \tfrac{\alpha}{r} BA$: two thin matrices whose product has rank at most $r$.</p><p>A low rank learns a narrow change with few parameters; a high rank can absorb more of the data, costs memory in proportion, and overfits small sets sooner.</p><div class="tt-range">Typical: 8 to 64 for style or task tuning · 128 and up for new knowledge</div></div></div>
+</div>
+<script type="module">
+import { iris, strata, lengths, loadPanel, GLYPH, NLA_RAIL, glyph } from '/web/js/instruments.js';
+import { md, hasMath, typeset } from '/web/js/md.js';
+import { installStyle } from '/web/js/atelier/style.js';
+import { tower } from '/web/js/atelier/tower.js';
+import { schedule, scheduleStrip } from '/web/js/atelier/schedule.js';
+installStyle();
+const moduleNames = ['self_attn.q_proj','self_attn.k_proj','self_attn.v_proj','self_attn.o_proj','mlp.up_proj','mlp.gate_proj','mlp.down_proj'];
+const sampleFacts = { layers:24, quant:{scheme:'affine',bits:4}, pattern:moduleNames.map(name=>({name,kind:name.startsWith('mlp')?'mlp':'attn',in:576,out:576,params:331776,layers:Array.from({length:24},(_,i)=>i)})) };
+const tv={facts:sampleFacts,targets:['self_attn.q_proj','self_attn.v_proj'],blocks:{start:12,end:24},rank:64};
+const tw=tower(document.getElementById('tower'),{onInput:p=>{if(p.layers)tv.blocks=p.layers;if(p.target_modules)tv.targets=p.target_modules;document.getElementById('tower-r').textContent=`Blocks ${tv.blocks.start} to ${tv.blocks.end} (end excluded) · ${tv.targets.join(', ')}`;},onNotice:t=>document.getElementById('tower-r').textContent=t});tw.set(tv);
+const sv={steps:120,lr:.0002,warmup:.1,name:'cosine',epochSteps:30,evalEvery:20,saveEvery:40};
+const sd=()=>({steps:sv.steps,indices:Array.from({length:120},(_,i)=>i),basis:'illustrative sample',curves:Object.fromEntries(['cosine','linear','constant'].map(name=>[name,Array.from({length:120},(_,i)=>{const warm=Math.round(sv.warmup*120),u=Math.max(0,(i-warm)/Math.max(1,120-warm));return sv.lr*(i<warm?i/Math.max(1,warm):name==='constant'?1:name==='linear'?1-u:(1+Math.cos(Math.PI*u))/2);})]))});
+const sch=schedule(document.getElementById('schedule'),{onInput:p=>{if(p.learning_rate)sv.lr=p.learning_rate;if(p.warmup!=null)sv.warmup=p.warmup;sch.set({...sv,data:sd()});scheduleSamples.set(sd(),sv.name);document.getElementById('schedule-r').textContent=`Sample: learning rate ${sv.lr} · warm-up ${sv.warmup}`;}});sch.set({...sv,data:sd()});
+const scheduleSamples=scheduleStrip(document.getElementById('schedule-strip'),name=>{sv.name=name;sch.set(sv);scheduleSamples.set(sd(),name);});scheduleSamples.set(sd(),'cosine');
+const sample = document.querySelector('.nx-tooltip'), walker = document.createTreeWalker(sample, NodeFilter.SHOW_TEXT), mathNodes = [];
+while (walker.nextNode()) if (hasMath(walker.currentNode.data)) mathNodes.push(walker.currentNode);
+for (const n of mathNodes) { const t = document.createElement('template'); t.innerHTML = md(n.data).replace(/^<p>|<\/p>$/g, ''); n.replaceWith(t.content); }
+typeset(sample);
+const proof = document.createElement('section');
+proof.id = 'glyph-proof'; proof.style.cssText = 'grid-column:1/-1;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1rem';
+for (const [name, [face, ch]] of Object.entries(GLYPH)) {
+  const box = document.createElement('div'); box.className = 'card';
+  const mark = glyph(name); mark.style.cssText += ';font-size:8rem;min-height:9rem;text-align:center';
+  const label = document.createElement('div'); label.className = 't-label'; label.textContent = `${name} · ${ch} · ${face}`;
+  box.append(mark, label); proof.append(box);
+}
+for (const [name, ch] of Object.entries(NLA_RAIL)) {
+  const box = document.createElement('div'); box.className = 'card';
+  const mark = document.createElement('span'); mark.style.cssText = "font-family:Alchemy;font-size:6rem;text-align:center"; mark.textContent = ch;
+  const label = document.createElement('div'); label.className = 't-label'; label.textContent = `NLA ${name} · ${ch}`;
+  box.append(mark, label); proof.append(box);
+}
+document.body.append(proof);
+const r = document.getElementById('iris-r'), v = { rank: 64, alpha: 128, dropout: .16, rs: false };
+const show = () => r.textContent = `${v.rank} directions · α ${v.alpha} · scale ${(v.alpha / v.rank).toFixed(2)} · dropout ${v.dropout}`;
+iris(document.getElementById('iris'), { value: v, onInput: p => { Object.assign(v, p); show(); } }); show();
+strata(document.getElementById('strata')).set({ total_gb: 16, reserve_gb: 2.5, other_gb: 4.1, peak_gb: 13.4, fits: 'tight', offload_gb: 0, basis: 'estimate', error_pct: 12,
+  parts: [{ key: 'w', label: 'Weights, 4-bit', gb: 1.4 }, { key: 'a', label: 'Adapter', gb: .3 }, { key: 'g', label: 'Gradients', gb: .3 }, { key: 'o', label: 'Optimizer state', gb: .6 }, { key: 'act', label: 'Activations and graph', gb: 5.9 }, { key: 'v', label: 'Validation', gb: .8 }] });
+const edges = Array.from({ length: 41 }, (_, i) => i * 128), counts = edges.slice(1).map((e, i) => Math.round(900 * Math.exp(-((i - 6) ** 2) / 30) + 40 * Math.exp(-i / 14)));
+lengths(document.getElementById('len')).set({ hist: { edges, counts }, tokens: { p50: 820, p90: 1650, p99: 3900, max: 5120 }, n: counts.reduce((a, b) => a + b, 0), limit: 2048, policy: 'truncate' });
+loadPanel(document.getElementById('load')).set({ title: 'Loading Qwen3.5-2B', source: 'Hugging Face · Qwen/Qwen3.5-2B', elapsed: 14.2,
+  stages: [{ label: 'Resolve', state: 'done', detail: '11 files · 4.1 GB' }, { label: 'Download', state: 'run', frac: .62, detail: 'model-00002-of-00002.safetensors · 2.5 of 4.1 GB · 38 MB/s' }, { label: 'Read config', state: 'wait' }, { label: 'Build', state: 'wait' }, { label: 'Weights', state: 'wait', detail: 'block 0 of 28' }, { label: 'Warm-up', state: 'wait' }] });
+</script></body></html>

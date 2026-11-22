@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BISTRO Harness Dev Stage (NEON4)</title>
+<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/frame.css">
+<link rel="stylesheet" href="/web/design.css">
+<link rel="stylesheet" href="/web/cast.css">
+<link rel="stylesheet" href="/web/harness.css">
+<style>
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+  .dev-bar { display: flex; align-items: center; gap: .5rem; padding: .4rem .85rem; background: var(--nx-panel2); border-bottom: 1px solid var(--nx-line2); flex-wrap: nowrap; }
+  .dev-bar span { font-family: var(--nx-bars); font-size: 1.05rem; letter-spacing: .16em; color: var(--nx-gilt); margin-right: .35rem; white-space: nowrap; }
+  #dev-work { display: grid; grid-template-columns: var(--dev-rail, 14.8rem) minmax(0, 1fr); gap: .5rem; min-height: 0; height: 100%; padding: .35rem .75rem .5rem; overflow: hidden; }
+  #dev-rail { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--nx-line2); padding-right: .35rem; }
+  .dev-rail-secs { flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px; padding-bottom: .45rem; }
+  .dev-rail-sec { display: flex; align-items: center; gap: .5rem; padding: .2rem .5rem; min-height: 2rem; font-family: var(--nx-bars); font-size: 1.05rem; letter-spacing: .11em; color: var(--nx-sepia); border-left: 2px solid transparent; }
+  .dev-rail-sec.on { color: var(--nx-parch); border-left-color: var(--nx-vermilion); }
+  #dev-talks { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  #dev-stage { min-height: 0; min-width: 0; height: 100%; overflow: hidden; }
+  .dev-dock-probe { margin-left: auto; font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-sepia); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34rem; }
+</style>
+</head>
+<body>
+<div class="dev-bar">
+  <span>NEON3 DEV HARNESS</span>
+  <button type="button" class="b sm" id="btn-live">Live RPC</button>
+  <button type="button" class="b sm" id="btn-demo-talks">State: Talks + Empty</button>
+  <button type="button" class="b sm" id="btn-demo-artifacts">State: Artifacts + Tools</button>
+  <button type="button" class="b sm" id="btn-demo-ask">State: Inline Approval</button>
+  <button type="button" class="b sm" id="btn-demo-agent">State: Agent Editor</button>
+  <div class="dev-dock-probe" id="dev-dock-probe">Hover a talk row to inspect dock attributes</div>
+</div>
+<div id="dev-work">
+  <aside id="dev-rail" aria-label="BISTRO rail">
+    <div class="dev-rail-secs">
+      <div class="dev-rail-sec on">PROMPT</div>
+      <div class="dev-rail-sec">SAMPLING</div>
+      <div class="dev-rail-sec">DECODING</div>
+      <div class="dev-rail-sec">TOOLS</div>
+      <div class="dev-rail-sec">GUIDED</div>
+      <div class="dev-rail-sec">STEERING</div>
+    </div>
+    <div id="dev-talks"></div>
+  </aside>
+  <main id="dev-stage"></main>
+</div>
+<div id="layer" class="nx-layer"></div>
+<div id="tip" class="nx-tooltip" role="tooltip"></div>
+<div id="toasts" class="nx-toasts"></div>
+
+<script type="module">
+import { mountConversation } from '/web/js/talk.js';
+import { mountTalkList } from '/web/js/talk_list.js';
+import { agentEditor } from '/web/js/agents.js';
+import { UI } from '/web/js/ui.js';
+import { rpc } from '/web/js/rpc.js';
+
+const stage = document.getElementById('dev-stage');
+const talksHost = document.getElementById('dev-talks');
+const dockProbe = document.getElementById('dev-dock-probe');
+let conv = null;
+let talkList = null;
+let openedRailSection = null;
+UI.openSection = (mod, sec) => { openedRailSection = `${mod}:${sec}`; };
+
+// Demo model profiles for H8/H9 verification (full vision+think+tools, tools-only, text-only).
+const DEMO_FACTS = {
+  'Qwen/Qwen3.5-0.8B': {
+    name: 'Qwen3.5-0.8B', short_name: 'Qwen3.5-0.8B-mlx-4bit', family: 'qwen3_5',
+    params: 850_000_000, layers: 28, max_context: 262144, dtype_stored: 'bfloat16',
+    quantized: { scheme: 'mlx', bits: 4, group: 64 },
+    vision: true, audio: false, chat_template: true, reasoning: true, tool_format: 'qwen3_xml', tools: true,
+    defaults: { temperature: { value: 0.6, source: 'generation_config.json' }, top_p: { value: 0.95, source: 'generation_config.json' } },
+  },
+  'HuggingFaceTB/SmolLM2-360M-Instruct': {
+    name: 'SmolLM2-360M-Instruct', short_name: 'SmolLM2-360M-Instruct', family: 'llama',
+    params: 361_821_120, layers: 32, max_context: 8192, dtype_stored: 'bfloat16',
+    quantized: null,
+    vision: false, audio: false, chat_template: true, reasoning: false, tool_format: null, tools: false,
+    defaults: { temperature: { value: 0.2, source: 'SmolLM2 family' }, top_p: { value: 0.9, source: 'SmolLM2 family' } },
+  },
+  'LiquidAI/LFM2.5-1.2B-Instruct': {
+    name: 'LFM2.5-1.2B-Instruct', short_name: 'LFM2.5-1.2B-Instruct', family: 'lfm2',
+    params: 1_200_000_000, layers: 16, max_context: 32768, dtype_stored: 'bfloat16',
+    quantized: null,
+    vision: false, audio: false, chat_template: true, reasoning: false, tool_format: 'hermes', tools: true,
+    defaults: { temperature: { value: 0.3, source: 'model card' } },
+  },
+};
+const qp0 = new URLSearchParams(location.search);
+let demoRepo = qp0.get('model') || 'Qwen/Qwen3.5-0.8B';
+let demoLoaded = qp0.get('loaded') !== '0';
+
+// Live hover preview of data-tiph / data-tipmd so dev page confirms dock attributes.
+document.addEventListener('mouseover', e => {
+  const t = e.target?.closest?.('[data-tipmd]');
+  if (t) dockProbe.textContent = `${t.dataset.tiph || ''} — ${(t.dataset.tipmd || '').replace(/\s+/g, ' ').slice(0, 96)}`;
+});
+
+const now = Date.now() / 1000;
+const DEMO_COURSES = [
+  { id: 'c_engine', title: 'Engine MLX', folder: '/Users/SOON/Free_SLM_Bistro/local_mlx', updated: now - 300, count: 3 },
+  { id: 'c_three', title: 'Three.js Scenes', folder: '/Users/SOON/Free_SLM_Bistro', updated: now - 4000, count: 2 },
+];
+
+let DEMO_SESSIONS = [
+  { id: '01DEMO0001', title: 'Three.js Voxel Facade & SVG Seal', updated: now - 120, created: now - 3600, pinned: true, status: 'done', model: 'Qwen3.5-0.8B-mlx-4bit', turns: 2, course: 'c_three', settings_summary: 'temp 0.6 · top-p 0.95 · max 4,096 · 9 tools' },
+  { id: '01DEMO0002', title: 'Debugging KV Cache Prefix Reuse', updated: now - 900, created: now - 7200, pinned: false, status: 'done', model: 'LFM2.5-1.2B-Instruct', turns: 5, course: 'c_engine', settings_summary: 'temp 0.3 · min-p 0.05 · max 8,192 · think on' },
+  { id: '01DEMO0002F', title: 'KV Prefix Reuse · rotating window branch', updated: now - 600, created: now - 3000, pinned: false, status: 'interrupted', model: 'LFM2.5-1.2B-Instruct', turns: 3, course: 'c_engine', parent_session: '01DEMO0002', forked_from_entry_id: 'a1', settings_summary: 'temp 0.2 · max 8,192 · think on' },
+  { id: '01DEMO0003', title: 'SQLite FTS5 Trigram Query Plan', updated: now - 95000, created: now - 99000, pinned: false, status: 'done', model: 'Qwen3.5-0.8B-mlx-4bit', turns: 3, course: 'c_engine', settings_summary: 'temp 0.7 · top-p 0.9 · max 2,048' },
+  { id: '01DEMO0004', title: 'Rye Sourdough Hydration Ratios', updated: now - 260000, created: now - 280000, pinned: false, status: 'error', model: 'Gemma-3-4B', turns: 4, course: '', settings_summary: 'temp 0.8 · top-p 0.95 · tools off' },
+  { id: '01DEMO0005', title: 'Constructivist Typography Grid Audit', updated: now - 900000, created: now - 920000, pinned: false, status: 'pending', model: 'Qwen3.5-0.8B-mlx-4bit', turns: 7, course: 'c_three', settings_summary: 'temp 0.5 · min-p 0.05 · max 4,096' },
+  { id: '01DEMO0006', title: 'Attention Head Pruning Notes', updated: now - 1100000, created: now - 1150000, pinned: false, status: 'done', model: 'SmolLM2-360M-Instruct', turns: 2, course: '', settings_summary: 'temp 0.4 · max 1,024' },
+  { id: '01DEMO0007', title: 'Safari WebKit Idle GPU Measurements', updated: now - 1400000, created: now - 1450000, pinned: false, status: 'done', model: 'Qwen3-0.6B', turns: 6, course: '', settings_summary: 'temp 0.6 · top-p 0.9' },
+  { id: '01DEMO0008', title: 'GGUF Q4_K_M vs MLX 6-bit Dynamic KLD', updated: now - 1700000, created: now - 1750000, pinned: false, status: 'done', model: 'Qwen3-1.7B', turns: 4, course: 'c_engine', settings_summary: 'temp 0.0 · max 2,048' },
+  { id: '01DEMO0009', title: 'Prompt Template Jinja AST Walk', updated: now - 2000000, created: now - 2050000, pinned: false, status: 'done', model: 'Gemma-4-E2B', turns: 5, course: '', settings_summary: 'temp 0.7 · think on' },
+];
+const TRASHED = new Map();
+
+const DEMO_TOOLS = [
+  { name: 'list_dir', label: 'list dir', category: 'read', level: 'allow', summary: 'List files and folders (depth 1-3)' },
+  { name: 'glob', label: 'glob', category: 'read', level: 'allow', summary: 'Find files matching a glob pattern' },
+  { name: 'grep', label: 'grep', category: 'read', level: 'allow', summary: 'Search file contents by regex or text' },
+  { name: 'read_file', label: 'read file', category: 'read', level: 'allow', summary: 'Read a line-numbered file slice' },
+  { name: 'edit_file', label: 'edit file', category: 'write', level: 'ask', summary: 'Replace exact unique text snippets in a file' },
+  { name: 'write_file', label: 'write file', category: 'write', level: 'ask', summary: 'Create or overwrite a file' },
+  { name: 'run_shell', label: 'run shell', category: 'exec', level: 'ask', summary: 'Run a shell command in the workspace' },
+  { name: 'web_search', label: 'web search', category: 'web', level: 'allow', summary: 'Search the web (no API key required)' },
+  { name: 'fetch_url', label: 'fetch url', category: 'web', level: 'allow', summary: 'Fetch a public web page as Markdown' },
+];
+
+const DEMO_RECORDS = [
+  { type: 'user', id: 'u1', ts: now - 240, content: 'Inspect `app.py`, update the port constant, and render both an SVG emblem and a sandboxed HTML preview card.' },
+  { type: 'reasoning', id: 'r1', ts: now - 230, content: 'First list the workspace and read app.py before editing, then produce clean SVG and HTML artifacts.' },
+  { type: 'tool_call', id: 'tc1', call_id: 'c1', name: 'read_file', arguments: { path: 'app.py', offset: 1, limit: 40 }, round: 1 },
+  { type: 'tool_result', id: 'tr1', call_id: 'c1', name: 'read_file', content: '     1\tPORT = 7860\n     2\tHOST = "127.0.0.1"\n', is_error: false, elapsed_ms: 4 },
+  {
+    type: 'assistant', id: 'a1', ts: now - 200,
+    usage: { prompt_tokens: 184, completion_tokens: 214, tps: 54.2 },
+    content: [
+      'Updated `PORT` to `7891` in `app.py`. Here is the requested HTML preview:',
+      '',
+      '```html card.html',
+      '<!doctype html><html><body style="margin:0;padding:18px;background:#121315;color:#e9e6dd;font-family:monospace">',
+      '<h2 style="margin:0 0 8px;color:#c9a227;letter-spacing:.08em">SANDBOXED HTML ARTIFACT</h2>',
+      '<p style="margin:0 0 10px">Rendered inside <code>sandbox="allow-scripts allow-forms"</code>.</p>',
+      '</body></html>',
+      '```',
+      '',
+      'And an unfenced top-level SVG:',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" width="120" height="60"><rect x="4" y="4" width="112" height="52" fill="#17181b" stroke="#3ecfe0" stroke-width="2"/><circle cx="60" cy="30" r="16" fill="#c1272d"/></svg>',
+    ].join('\n'),
+  },
+];
+
+let activeCourse = '';
+let lastAppliedSettings = null;
+
+async function mockRpc(name, args = {}, { onData, onAsk } = {}) {
+  if (name === 'engine.status') {
+    const f = DEMO_FACTS[demoRepo] || DEMO_FACTS['Qwen/Qwen3.5-0.8B'];
+    return {
+      loaded: demoLoaded,
+      repo: demoLoaded ? demoRepo : '',
+      name: demoLoaded ? f.short_name : '',
+      backend: demoLoaded ? 'mlx' : '',
+      precision: demoLoaded ? (f.quantized ? 'MLX 4-bit affine' : 'BFloat16') : '',
+      context: demoLoaded ? Math.min(32768, f.max_context || 8192) : 0,
+    };
+  }
+  if (name === 'engine.facts') {
+    return DEMO_FACTS[args.repo] || DEMO_FACTS[demoRepo] || DEMO_FACTS['Qwen/Qwen3.5-0.8B'];
+  }
+  if (name === 'harness.workspace.peek') {
+    return {
+      folder: '/Users/SOON/Free_SLM_Bistro/local_mlx',
+      name: 'local_mlx',
+      course_title: 'Engine MLX',
+      entries: [
+        { name: 'bistro_local', kind: 'dir' },
+        { name: 'tests', kind: 'dir' },
+        { name: 'README.md', kind: 'file' },
+        { name: 'pyproject.toml', kind: 'file' },
+      ],
+      hints: { has_python: true, has_readme: true, has_tests: true },
+    };
+  }
+  if (name === 'harness.courses.list') {
+    const openCount = DEMO_SESSIONS.filter(s => !s.course).length;
+    return {
+      active: activeCourse,
+      open_count: openCount,
+      total_count: DEMO_SESSIONS.length,
+      courses: DEMO_COURSES.map(c => ({ ...c, count: DEMO_SESSIONS.filter(s => s.course === c.id).length })),
+    };
+  }
+  if (name === 'harness.courses.select') {
+    activeCourse = args.id || '';
+    return { active: activeCourse, course: DEMO_COURSES.find(c => c.id === activeCourse) || null };
+  }
+  if (name === 'harness.courses.create') {
+    const created = { id: 'c_' + Math.random().toString(36).slice(2, 7), title: args.title, folder: '', updated: Date.now() / 1000, count: 0 };
+    DEMO_COURSES.unshift(created);
+    return created;
+  }
+  if (name === 'harness.sessions.list') {
+    const q = (args.query || '').toLowerCase();
+    const course = args.course || '';
+    return DEMO_SESSIONS.filter(s => {
+      if (course === '_open' && s.course) return false;
+      if (course && course !== '_open' && s.course !== course) return false;
+      if (!q) return true;
+      return (s.title || '').toLowerCase().includes(q) || (s.model || '').toLowerCase().includes(q);
+    });
+  }
+  if (name === 'harness.sessions.read') {
+    const s = DEMO_SESSIONS.find(x => x.id === args.id) || DEMO_SESSIONS[0];
+    return {
+      id: s.id,
+      title: s.title,
+      model_spec: { short_name: s.model, repo: s.model },
+      records: DEMO_RECORDS,
+      settings: { system: 'Be concise.', gen: { temperature: 0.6, top_p: 0.95, max_new_tokens: 4096 }, reasoning: 'on' },
+    };
+  }
+  if (name === 'harness.sessions.rename') {
+    const s = DEMO_SESSIONS.find(x => x.id === args.id);
+    if (s) s.title = args.title;
+    return { id: args.id, title: args.title };
+  }
+  if (name === 'harness.sessions.pin') {
+    const s = DEMO_SESSIONS.find(x => x.id === args.id);
+    if (s) s.pinned = !!args.on;
+    return { id: args.id, pinned: !!args.on };
+  }
+  if (name === 'harness.sessions.delete') {
+    const idx = DEMO_SESSIONS.findIndex(x => x.id === args.id);
+    if (idx >= 0) TRASHED.set(args.id, DEMO_SESSIONS.splice(idx, 1)[0]);
+    return { id: args.id, deleted: true };
+  }
+  if (name === 'harness.sessions.restore') {
+    const item = TRASHED.get(args.id);
+    if (item) { DEMO_SESSIONS.unshift(item); TRASHED.delete(args.id); }
+    return { id: args.id, restored: true };
+  }
+  if (name === 'harness.sessions.fork') {
+    const orig = DEMO_SESSIONS.find(x => x.id === args.id) || DEMO_SESSIONS[0];
+    const forked = { ...orig, id: orig.id + '_F', title: args.title || (orig.title + ' (fork)'), parent_session: orig.id, updated: Date.now() / 1000, pinned: false };
+    DEMO_SESSIONS.unshift(forked);
+    return forked;
+  }
+  if (name === 'harness.sessions.move_course') {
+    const s = DEMO_SESSIONS.find(x => x.id === args.id);
+    const prev = s?.course || '';
+    if (s) s.course = args.course || '';
+    return { id: args.id, course: args.course || '', previous_course: prev };
+  }
+  if (name === 'harness.sessions.export') {
+    return { id: args.id, fmt: args.fmt, filename: `talk.${args.fmt}`, mime: 'text/plain;charset=utf-8', content: '# Exported talk\n' };
+  }
+  if (name === 'harness.tools.list') return DEMO_TOOLS;
+  if (name === 'harness.chat.send') {
+    onData?.({ type: 'session', id: '01DEMO0001' });
+    onData?.({ type: 'tool_call', call: { id: 'c_live', name: 'edit_file', arguments: { path: 'src/config.py' }, round: 1 } });
+    const ans = await onAsk?.({
+      tool: 'edit_file',
+      title: 'Edit src/config.py',
+      summary: '1 change',
+      detail: '--- a/src/config.py\n+++ b/src/config.py\n@@ -1,2 +1,2 @@\n-MAX_ROUNDS = 4\n+MAX_ROUNDS = 32',
+    });
+    onData?.({ type: 'tool_result', result: { call_id: 'c_live', name: 'edit_file', content: ans?.allow ? 'edited src/config.py' : 'denied', is_error: !ans?.allow, elapsed_ms: 6 } });
+    onData?.({ type: 'text', delta: ans?.allow ? 'Updated `MAX_ROUNDS` to `32`.' : 'Left `src/config.py` unchanged.' });
+    onData?.({ type: 'usage', prompt_tokens: 96, completion_tokens: 18, tps: 61.4 });
+    return { session_id: '01DEMO0001', entry_id: 'a_live' };
+  }
+  return {};
+}
+
+function mountWith(rpcCall) {
+  conv?.dispose?.();
+  talkList?.dispose?.();
+  conv = mountConversation(stage, {
+    rpcCall,
+    watchTopics: rpcCall === rpc,
+    settings: () => ({
+      repo: demoRepo,
+      gen: { temperature: 0.6, top_p: 0.95, max_new_tokens: 4096 },
+      gen_source: 'model card',
+      tools: Object.fromEntries(DEMO_TOOLS.map(t => [t.name, t.level])),
+    }),
+    apply: (snap, spec) => { lastAppliedSettings = { snap, spec }; },
+    onChange: ev => {
+      if (ev?.sessionId !== undefined) talkList?.select(ev.sessionId);
+    },
+  });
+  talkList = mountTalkList(talksHost, {
+    rpcCall,
+    course: activeCourse,
+    setCourse: id => { activeCourse = id; },
+    onOpen: id => conv.open(id),
+    onNew: () => conv.fresh(),
+    onApplySettings: (snap, spec) => { lastAppliedSettings = { snap, spec }; },
+  });
+  window.__DEV_CONV = conv;
+  window.__DEV_TL = talkList;
+  window.__DEV_LAST_APPLIED = () => lastAppliedSettings;
+}
+
+document.getElementById('btn-live').onclick = () => mountWith(rpc);
+document.getElementById('btn-demo-talks').onclick = () => { mountWith(mockRpc); };
+document.getElementById('btn-demo-artifacts').onclick = async () => { mountWith(mockRpc); await conv.open('01DEMO0001'); talkList.select('01DEMO0001'); };
+document.getElementById('btn-demo-ask').onclick = () => { mountWith(mockRpc); conv.send('Raise MAX_ROUNDS to 32 in src/config.py'); };
+document.getElementById('btn-demo-agent').onclick = () => {
+  agentEditor('ag_1', {
+    rpcCall: mockRpc,
+    agentsList: [{
+      id: 'ag_1', name: '3D-Modeler', glyph: 'q', color: '#b39df1',
+      description: 'Standalone Three.js scene builder',
+      instructions: 'Make a standalone 3D HTML scene with Three.js.',
+      folders: ['/Users/SOON/Free_SLM_Bistro/local_mlx'],
+      max_rounds: 32,
+    }],
+  });
+};
+
+const qp = new URLSearchParams(location.search);
+const qMode = qp.get('mode') || 'talks';
+const railW = qp.get('railW');
+const stageW = Number(qp.get('stageW') || 0);
+if (railW) document.getElementById('dev-work').style.setProperty('--dev-rail', railW);
+if (stageW > 0) {
+  document.getElementById('dev-rail').hidden = true;
+  document.getElementById('dev-work').style.gridTemplateColumns = `${stageW}px`;
+  document.getElementById('dev-work').style.justifyContent = 'center';
+}
+
+async function runBoot() {
+  if (qMode === 'artifacts') { mountWith(mockRpc); await conv.open('01DEMO0001'); talkList.select('01DEMO0001'); }
+  else if (qMode === 'ask') { mountWith(mockRpc); conv.send('Raise MAX_ROUNDS to 32 in src/config.py'); }
+  else if (qMode === 'agent') { mountWith(mockRpc); document.getElementById('btn-demo-agent').click(); }
+  else if (qMode === 'live') { mountWith(rpc); }
+  else {
+    mountWith(mockRpc);
+    if (qp.get('course')) {
+      const c = DEMO_COURSES.find(x => x.id === qp.get('course'));
+      conv.setCourse(c?.id || qp.get('course'), c?.folder || '', c?.title || '');
+    }
+  }
+
+  if (!qp.get('measure')) return;
+  await document.fonts?.ready?.catch?.(() => {});
+  await new Promise(r => setTimeout(r, 200));
+
+  const rail = document.getElementById('dev-rail');
+  const tl = talksHost.querySelector('.hx-tl');
+  const head = talksHost.querySelector('.hx-tl-head');
+  const bar = stage.querySelector('.hx-bar');
+  const attachBtn = bar.querySelector('.hx-attach-btn');
+  const toolsBtn = bar.querySelector('.hx-tools-btn');
+  const reasonSeg = bar.querySelector('.hx-reason-seg');
+  if (!toolsBtn.hidden) toolsBtn.click();
+
+  const visibleBarKids = [...bar.children].filter(k => !k.classList.contains('hx-sp') && !k.hidden);
+  const barSingleLine = visibleBarKids.every(k => {
+    const r = k.getBoundingClientRect();
+    return r.height <= 42 && r.right <= bar.getBoundingClientRect().right + 1;
+  });
+
+  // Measure H9/H10 empty view (model's page + casting) BEFORE opening a talk.
+  const mc = stage.querySelector('.hx-mc');
+  let emptyCard = null;
+  if (mc) {
+    const grid = mc.querySelector('.hx-mc-grid');
+    const nameEl = mc.querySelector('.hx-mc-name');
+    const wmEl = mc.querySelector('.hx-mc-wm');
+    const starters = [...mc.querySelectorAll('.hx-mc-starter')];
+    const recents = [...mc.querySelectorAll('.hx-mc-talk')];
+    const logEl = stage.querySelector('.hx-log');
+    const st0Title = starters[0]?.querySelector('.hx-mc-starter-t');
+    const st0Desc = starters[0]?.querySelector('.hx-mc-starter-p');
+    const wmCs = wmEl ? getComputedStyle(wmEl) : null;
+    document.documentElement.classList.add('nx-calm');
+    const wmCalmState = wmEl ? getComputedStyle(wmEl).animationPlayState : '';
+    document.documentElement.classList.remove('nx-calm');
+    document.documentElement.classList.add('nx-still');
+    const wmStillAnim = wmEl ? getComputedStyle(wmEl).animationName : '';
+    document.documentElement.classList.remove('nx-still');
+    // Clicking starter #0 must fill composer without sending!
+    const ta = stage.querySelector('.hx-ta');
+    let starterFilled = '';
+    if (starters[0]) {
+      starters[0].click();
+      starterFilled = ta.value;
+    }
+    emptyCard = {
+      stateText: mc.querySelector('.hx-mc-state-t')?.textContent || '',
+      modelName: nameEl?.textContent || '',
+      nameFont: nameEl ? getComputedStyle(nameEl).fontFamily : '',
+      factsLine: mc.querySelector('.hx-mc-facts')?.textContent || '',
+      capsProse: mc.querySelector('.hx-mc-caps')?.textContent || '',
+      setupValues: mc.querySelector('.hx-mc-setup-v')?.textContent || '',
+      setupSource: mc.querySelector('.hx-mc-setup-s')?.textContent || '',
+      gridCols: grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').length : 0,
+      starterCount: starters.length,
+      firstStarterLabel: st0Title?.textContent || '',
+      starterTitleFont: st0Title ? getComputedStyle(st0Title).fontFamily : '',
+      starterTitleStyle: st0Title ? getComputedStyle(st0Title).fontStyle : '',
+      starterTitleSize: st0Title ? getComputedStyle(st0Title).fontSize : '',
+      starterTitleHeight: st0Title ? Math.round(st0Title.getBoundingClientRect().height) : 0,
+      starterDescFont: st0Desc ? getComputedStyle(st0Desc).fontFamily : '',
+      starterDescSize: st0Desc ? getComputedStyle(st0Desc).fontSize : '',
+      romanAntiqueLoaded: document.fonts ? document.fonts.check('italic 20px "Roman Antique"') : false,
+      watermark: wmCs ? {
+        opacity: wmCs.opacity,
+        zIndex: wmCs.zIndex,
+        filter: wmCs.filter,
+        bgHasPhenak: wmCs.backgroundImage.includes('phenakistoscope.svg'),
+        animName: wmCs.animationName,
+        animDuration: wmCs.animationDuration,
+        calmPlayState: wmCalmState,
+        stillAnimName: wmStillAnim,
+      } : null,
+      starterFilledWithoutSending: starterFilled.length > 10 && !!stage.querySelector('.hx-mc'),
+      recentCount: recents.length,
+      fitsWithoutLogScroll: logEl.scrollHeight <= logEl.clientHeight + 2,
+      cardHeight: Math.round(mc.getBoundingClientRect().height),
+      logHeight: Math.round(logEl.clientHeight),
+    };
+  }
+
+  // Verify open() calls apply(snapshot)
+  await conv.open('01DEMO0002');
+  const appliedOnOpen = lastAppliedSettings?.snap?.gen?.temperature ?? null;
+  if (qMode === 'talks') conv.fresh();
+  await new Promise(r => setTimeout(r, 60));
+
+  const freshRows = [...talksHost.querySelectorAll('.hx-tl-row')];
+  const rowRects = freshRows.map(r => {
+    const rr = r.getBoundingClientRect();
+    const orn = r.querySelector('.hx-tl-orn');
+    const dot = r.querySelector('.hx-tl-dot');
+    return {
+      id: r.dataset.id,
+      status: r.dataset.status || '',
+      ornChar: orn ? orn.textContent : '',
+      ornFont: orn ? getComputedStyle(orn).fontFamily : '',
+      ornColor: orn ? getComputedStyle(orn).color : '',
+      ornTurning: orn ? orn.classList.contains('orn-turn') : false,
+      hasDot: !!dot,
+      dotColor: dot ? getComputedStyle(dot).backgroundColor : '',
+      hasDockAttrs: !!(r.dataset.tiph && r.dataset.tipmd),
+      oneLine: rr.height <= 40,
+    };
+  });
+
+  // Open row menu on row 0 to verify Fork phoenix glyph, then trigger Delete to verify raven glyph.
+  let menuForkOrn = null;
+  let deleteConfirmOrn = null;
+  if (freshRows[0]) {
+    freshRows[0].querySelector('.hx-tl-more')?.click();
+    const menuItems = [...document.querySelectorAll('.hx-tl-menu button')];
+    const forkItem = menuItems.find(b => b.textContent.includes('Fork'));
+    const forkOrnEl = forkItem?.querySelector('.hx-menu-orn');
+    if (forkOrnEl) {
+      menuForkOrn = { char: forkOrnEl.textContent, font: getComputedStyle(forkOrnEl).fontFamily, color: getComputedStyle(forkOrnEl).color };
+    }
+    const delItem = menuItems.find(b => b.textContent.includes('Delete'));
+    delItem?.click();
+    const delOrnEl = talksHost.querySelector('.hx-tl-undo .hx-tl-del-orn');
+    if (delOrnEl) {
+      deleteConfirmOrn = { char: delOrnEl.textContent, font: getComputedStyle(delOrnEl).fontFamily, color: getComputedStyle(delOrnEl).color };
+    }
+    talksHost.querySelector('.hx-tl-undo .hx-tl-undo-x')?.click();
+  }
+
+  const report = {
+    viewport: `${window.innerWidth}x${window.innerHeight}`,
+    model: demoRepo,
+    loaded: demoLoaded,
+    pageOverflowY: document.documentElement.scrollHeight > window.innerHeight + 1,
+    pageOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    railWidth: Math.round(rail.getBoundingClientRect().width),
+    tlHeight: Math.round(tl.getBoundingClientRect().height),
+    headSingleLine: head.getBoundingClientRect().height <= 48,
+    rowCount: freshRows.length,
+    allOneLine: rowRects.every(r => r.oneLine),
+    allHaveDockAttrs: rowRects.every(r => r.hasDockAttrs),
+    rowMarks: {
+      done: rowRects.find(r => r.status === 'done'),
+      pending: rowRects.find(r => r.status === 'pending'),
+      error: rowRects.find(r => r.status === 'error'),
+      interrupted: rowRects.find(r => r.status === 'interrupted'),
+    },
+    menuForkOrn,
+    deleteConfirmOrn,
+    composerHasTalkPicker: !!stage.querySelector('.hx-talk-btn'),
+    attachVision: attachBtn.dataset.vision,
+    thinkVisible: !reasonSeg.hidden,
+    toolsVisible: !toolsBtn.hidden,
+    openedRailSection,
+    appliedOnOpen,
+    barWidth: Math.round(bar.getBoundingClientRect().width),
+    barScrollW: bar.scrollWidth,
+    barSingleLine,
+    emptyCard,
+  };
+  document.title = 'MEASURE:' + JSON.stringify(report);
+  console.log('MEASURE_RESULT', JSON.stringify(report));
+}
+runBoot();
+</script>
+</body>
+</html>

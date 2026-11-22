@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MANAGER Folders · Library Roots Dev Stage (NEON4-H11)</title>
+<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/frame.css">
+<link rel="stylesheet" href="/web/design.css">
+<link rel="stylesheet" href="/web/modules.css">
+<link rel="stylesheet" href="/web/cast.css">
+<link rel="stylesheet" href="/web/harness.css">
+<style>
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+  .dev-bar { display: flex; align-items: center; gap: .5rem; padding: .4rem .85rem; background: var(--nx-panel2); border-bottom: 1px solid var(--nx-line2); }
+  .dev-bar span { font-family: var(--nx-bars); font-size: 1.05rem; letter-spacing: .16em; color: var(--nx-gilt); margin-right: .35rem; }
+  #dev-host { overflow: auto; padding: 1rem 1.4rem; max-width: 72rem; }
+</style>
+</head>
+<body>
+<div class="dev-bar">
+  <span>NEON4-H11 STORAGE DEV</span>
+  <button type="button" class="b sm" id="btn-live">Live RPC</button>
+  <button type="button" class="b sm" id="btn-demo">Demo state</button>
+</div>
+<main id="dev-host"></main>
+<div id="layer" class="nx-layer"></div>
+<div id="tip" class="nx-tooltip" role="tooltip"></div>
+<div id="toasts" class="nx-toasts"></div>
+
+<script type="module">
+import { mountLibraryRoots } from '/web/js/storage_panel.js';
+import { rpc } from '/web/js/rpc.js';
+import { api } from '/web/js/core.js';
+
+const host = document.getElementById('dev-host');
+let mounted = null;
+
+let demoRoots = [
+  { root: '/Users/SOON/.bistro_local/data', volume: '/', free_bytes: 64.2e9, keep_free_bytes: 10e9, read_bytes_per_s: 1.64e9, measurement_basis: 'Sequential uncached read' },
+  { root: '/Volumes/soonRICO/bistro_local', volume: '/Volumes/soonRICO', free_bytes: 412.5e9, keep_free_bytes: 10e9 },
+];
+let demoItems = [
+  { id: 'HuggingFaceTB/SmolLM2-135M-Instruct', kind: 'model', status: 'kept', source: 'hub', root: '/Users/SOON/.bistro_local/data', path: '/Users/SOON/.bistro_local/data/models/HuggingFaceTB/SmolLM2-135M-Instruct', size_bytes: 271_400_000, size_on_disk: 272_000_000, format: 'safetensors', quantization: null },
+  { id: 'Qwen/Qwen3-0.6B-mlx-4bit', kind: 'model', status: 'kept', source: 'local', root: '/Volumes/soonRICO/bistro_local', path: '/Volumes/soonRICO/bistro_local/quantized/Qwen3-0.6B-mlx-4bit', size_bytes: 342_000_000, size_on_disk: 344_000_000, format: 'mlx', quantization: { scheme: 'mlx', bits: 4 } },
+];
+let demoStatus = { loaded: true, repo: 'Qwen/Qwen3-0.6B-mlx-4bit', path: '/Volumes/soonRICO/bistro_local/quantized/Qwen3-0.6B-mlx-4bit' };
+
+async function mockRpc(name, args = {}, { onData, signal } = {}) {
+  if (name === 'engine.storage_roots') {
+    if (args.measure) {
+      demoRoots = demoRoots.map((r, i) => ({ ...r, read_bytes_per_s: r.read_bytes_per_s || (i === 1 ? 41e6 : 1.5e9) }));
+    }
+    return demoRoots;
+  }
+  if (name === 'engine.set_library_roots') {
+    const byPath = new Map(demoRoots.map(r => [r.root, r]));
+    demoRoots = (args.roots || []).map(p => byPath.get(p) || { root: p, volume: '/', free_bytes: 42e9, keep_free_bytes: 10e9 });
+    return demoRoots;
+  }
+  if (name === 'engine.status') return demoStatus;
+  if (name === 'engine.unload') { demoStatus = { loaded: false }; return demoStatus; }
+  if (name === 'engine.move_model') {
+    const total = 100_000_000;
+    for (let i = 1; i <= 4; i++) {
+      if (signal?.aborted) return { moved: false, cancelled: true, path: args.path };
+      onData?.({ stage: 'copy', completed: i * 25_000_000, total, file: 'model.safetensors', unit: 'bytes' });
+      await new Promise(r => setTimeout(r, 120));
+    }
+    onData?.({ stage: 'verify', completed: total, total, file: 'model.safetensors', unit: 'bytes' });
+    await new Promise(r => setTimeout(r, 120));
+    const item = demoItems.find(x => x.path === args.path);
+    if (item) {
+      item.root = args.root;
+      item.path = `${args.root}/models/${item.id}`;
+    }
+    return { moved: true, path: item?.path || args.path, root: args.root, bytes: total };
+  }
+  return {};
+}
+
+async function mockApi(path) {
+  if (path === '/api/library') return { items: demoItems };
+  return {};
+}
+
+function mountDemo() {
+  mounted?.dispose?.();
+  host.textContent = '';
+  mounted = mountLibraryRoots(host, {
+    rpcCall: mockRpc,
+    apiCall: mockApi,
+    pickFolder: async () => ['/Users/SOON/Models'],
+    watchTopics: false,
+  });
+}
+
+function mountLive() {
+  mounted?.dispose?.();
+  host.textContent = '';
+  mounted = mountLibraryRoots(host, { rpcCall: rpc, apiCall: api, watchTopics: true });
+}
+
+document.getElementById('btn-live').onclick = mountLive;
+document.getElementById('btn-demo').onclick = mountDemo;
+
+const qp = new URLSearchParams(location.search);
+if (qp.get('mode') === 'live') mountLive(); else mountDemo();
+
+if (qp.get('measure')) {
+  (async () => {
+    await document.fonts?.ready?.catch?.(() => {});
+    await new Promise(r => setTimeout(r, 250));
+    const roots = [...host.querySelectorAll('.hx-lib-root')];
+    const models = [...host.querySelectorAll('.hx-lib-model')];
+    const report = {
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+      rootCount: roots.length,
+      modelCount: models.length,
+      firstPathFont: roots[0] ? getComputedStyle(roots[0].querySelector('.hx-lib-path')).fontFamily : '',
+      firstSpeed: roots[0]?.querySelector('.hx-lib-speed')?.textContent || '',
+      loadedModelHasUnload: !!models[1]?.textContent.includes('Loaded — unload to move') && !!models[1]?.querySelector('button')?.textContent.includes('Unload'),
+      unloadedModelHasMove: !!models[0]?.querySelector('button')?.textContent.includes('Move to…'),
+    };
+    document.title = 'MEASURE:' + JSON.stringify(report);
+    console.log('MEASURE_RESULT', JSON.stringify(report));
+  })();
+}
+</script>
+</body>
+</html>

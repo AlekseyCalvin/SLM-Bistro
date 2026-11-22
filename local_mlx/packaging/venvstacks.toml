@@ -1,0 +1,24 @@
+# One application environment shared by the page, training and media workers.
+[[runtimes]]
+name = "cpython-3.12"
+python_implementation = "cpython@3.12.12"
+requirements = []
+platforms = ["macosx_arm64"]
+
+[[frameworks]]
+name = "compute"
+runtime = "cpython-3.12"
+requirements = [
+  "torch==2.15.0", "mlx==0.32.4", "mlx-lm==0.32.2", "transformers==5.22.1",
+  "datasets==5.1.0", "huggingface_hub==1.33.0", "numpy>=1.26,<3", "Pillow>=10.4,<12", "pandas<3", "safetensors",
+]
+platforms = ["macosx_arm64"]
+
+[[applications]]
+name = "ui"
+frameworks = ["compute"]
+launch_module = "ui_entry.py"
+support_modules = ["../bistro_local", "../../bistro", "../../assets"]
+requirements = [] # filled from the project's complete dependency list by unified.py
+platforms = ["macosx_arm64"]
+dynlib_exclude = ["**/*.dSYM/**"]

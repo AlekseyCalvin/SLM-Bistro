@@ -1,0 +1,18 @@
+task: hellaswag
+metadata:
+  title: "HellaSwag"
+  info: "Pick the most plausible ending of an everyday scene."
+  source: "https://huggingface.co/datasets/Rowan/hellaswag"
+dataset_path: Rowan/hellaswag
+output_type: multiple_choice
+training_split: train
+validation_split: validation
+doc_to_text: "{{(activity_label ~ ': ' ~ ctx_a ~ ' ' ~ ctx_b.capitalize()) | re_sub(' \\[title\\]', '. ') | re_sub('\\[.*?\\]', '') | replace('  ', ' ')}}"
+doc_to_target: "{{label | int}}"
+doc_to_choice: "{{endings | map('re_sub', ' \\[title\\]', '. ') | map('re_sub', '\\[.*?\\]', '') | map('replace', '  ', ' ') | list}}"
+num_fewshot: 0
+metric_list:
+  - {metric: acc, aggregation: mean, higher_is_better: true}
+  - {metric: acc_norm, aggregation: mean, higher_is_better: true}
+bistro:
+  scorer: choice

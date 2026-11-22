@@ -1,0 +1,27 @@
+task: threejs_scenes
+metadata:
+  title: "Three.js scenes, one shot"
+  info: "One self-contained HTML file with a Three.js scene from a system prompt and one request. Passes when the page is complete, imports only the allowed core module, parses, renders without errors in headless Chromium, draws something, and the answer neither loops nor hits the token limit. Thinking stays on (the checkpoints this targets were tuned on reasoning traces of up to ~40K tokens before the HTML), with a 65,536-token budget."
+  source: "https://huggingface.co/datasets/ccore/ThreeJS-3D-Scenes"
+output_type: generate_until
+doc_to_text: "{{messages[-1].content}}"
+doc_to_target: ""
+generation_kwargs:
+  max_gen_toks: 65536
+  temperature: 0.1
+  top_p: 1.0
+  top_k: 50
+  min_p: 0.0
+  repetition_penalty: 1.1
+  repetition_context_size: 131072   # whole prompt + answer, as in transformers / vLLM (mlx defaults to 20)
+  enable_thinking: true
+metric_list:
+  - {metric: score, aggregation: mean, higher_is_better: true}
+bistro:
+  scorer: threejs
+  local_file: threejs_scenes.jsonl
+  messages: messages
+  system: "Use only the Three.js core ES module from https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js. Do not import addons or legacy examples/js paths; implement any camera controls directly inside the HTML."
+  scorer_args:
+    allowed: ["https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js"]
+  chat: true

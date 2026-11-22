@@ -1,0 +1,8 @@
+{
+  "lock_input_hash": "sha256:0b4c7400d45a7afba76dc62db3ca921cf2869f1e5ee6626783f0fa24530011dd",
+  "lock_version": 1,
+  "locked_at": "2026-11-14T07:28:45.238727+00:00",
+  "other_inputs_hash": "sha256:af89fa21961ec975951bc5db3ef2ca9324dedf87f67ad84462a91e5cb1eb1394",
+  "requirements_hash": "sha256:c557b9ce33b29c54e2f2f350abaac67f5fb865925538d6fe566168dc43af07a7",
+  "version_inputs_hash": "sha256:db6c5c50a298c5c8b801a4198368185aa73e0b4030e89f07bbc26763b1d39ba6"
+}

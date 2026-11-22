@@ -1,0 +1,125 @@
+{
+  "date": "2026-11-13",
+  "status": "owned_fixes_verified; full acceptance FAIL with P7 handoffs",
+  "port": 7877,
+  "environment": "bistro-lean launch env, PORT=7877; PYTHONPATH=local_mlx",
+  "browser": {
+    "command": "node /tmp/playwright-test-p4c.js",
+    "exit_code": 1,
+    "failure": "POST /api/model/facts concurrent 3",
+    "passed_conditions": [
+      "failed inputs remain quiet for 60 seconds",
+      "failure is actionable prose in the Data section",
+      "Re-read makes exactly one explicit retry",
+      "valid dataset stays quiet for 60 seconds",
+      "real schedule drag is debounced",
+      "slow real HTTP requests serialize and latest edit wins; unrelated token readers stay quiet"
+    ],
+    "uncaught_page_errors": [],
+    "phases": [
+      {
+        "name": "invalid",
+        "seconds": 60,
+        "counts": {
+          "POST /api/run": 170,
+          "POST /api/state": 3,
+          "GET /api/train/draft": 3
+        },
+        "total": 176,
+        "aborted": 88
+      },
+      {
+        "name": "valid",
+        "seconds": 60,
+        "counts": {
+          "POST /api/run": 170,
+          "POST /api/state": 3,
+          "GET /api/train/draft": 3
+        },
+        "total": 176,
+        "aborted": 100
+      }
+    ],
+    "endpoint_peaks": {
+      "GET /api/health": 1,
+      "GET /api/schema": 1,
+      "GET /api/boot": 1,
+      "POST /api/model/facts": 3,
+      "GET /api/train/catalog": 2,
+      "POST /api/run": 6,
+      "POST /api/state": 1,
+      "GET /api/train/jobs": 1,
+      "GET /api/train/draft": 1,
+      "GET /api/train/job": 1,
+      "POST /api/model/components": 1,
+      "POST /api/train/budget": 1,
+      "GET /api/train/optimizers": 1,
+      "POST /api/train/schedule": 1,
+      "POST /api/train/draft": 1,
+      "POST /api/train/check": 1,
+      "POST /api/train/splits": 1,
+      "POST /api/train/inspect": 1,
+      "POST /api/train/row": 1,
+      "POST /api/train/lengths": 1
+    },
+    "valid_window_handler_counts": {
+      "291": 20,
+      "342": 30,
+      "348": 30,
+      "351": 40,
+      "418": 30,
+      "465": 20
+    },
+    "physical_drag_rate": 0.0001698,
+    "slow_edits": 8,
+    "slow_schedule_requests": 2,
+    "last_schedule_rate": 0.00018
+  },
+  "regressions": {
+    "requests_tests": {
+      "pass": 4,
+      "fail": 0
+    },
+    "existing_store_tests": {
+      "pass": 11,
+      "fail": 0
+    },
+    "protocol_checks": {
+      "pass_lines": 8,
+      "exit_code": 0
+    },
+    "syntax_exit_code": 0
+  },
+  "replay_source_sha256": {
+    "web/js/atelier.js": "6e870ed76980b250857779156fb5944bb4ea06e85c78a9d9fc2c7fb89209f64f",
+    "web/js/atelier/arena.js": "111a324340fb9ac1afe4d28aea1f6fed1abf611fe96cfe8f30ff242f41e8febb",
+    "web/js/atelier/requests.js": "1ed316c526a5d40595406b278a7e3d7fbcadb029fe6b7a757b2e0357ed74cb74",
+    "web/js/atelier/requests.test.mjs": "1e6cef04c413808954b76e8412c6282e020cb1f235890f7882ddd71f32c823b8",
+    "web/js/atelier/request_checks.py": "3248c7002364fdb28560da702644389ab3f179f7bad81f323808e65338aeb0bc",
+    "train/api.py": "42fce840ea21b3673c1c60832c87e202950d811f39d3c19c7ad7c5afe6733c14",
+    "train/facts.py": "a74574995c1fdcc093117d4cdb81d01c0ae8807290bf12f379611a60750202c0",
+    "train/data.py": "6aabbb5e50bd21377ffe60cea701a4407470fa3ab1438f73cac2984fe3248426",
+    "lean/server.py": "f201b28e12658adc5e8f0300c9ca0813c120bdc5013a6097e3a2b257f1fa3cdb"
+  },
+  "current_source_sha256": {
+    "web/js/atelier.js": "6e870ed76980b250857779156fb5944bb4ea06e85c78a9d9fc2c7fb89209f64f",
+    "web/js/atelier/arena.js": "111a324340fb9ac1afe4d28aea1f6fed1abf611fe96cfe8f30ff242f41e8febb",
+    "web/js/atelier/requests.js": "1ed316c526a5d40595406b278a7e3d7fbcadb029fe6b7a757b2e0357ed74cb74",
+    "web/js/atelier/requests.test.mjs": "1e6cef04c413808954b76e8412c6282e020cb1f235890f7882ddd71f32c823b8",
+    "web/js/atelier/request_checks.py": "3248c7002364fdb28560da702644389ab3f179f7bad81f323808e65338aeb0bc",
+    "train/api.py": "42fce840ea21b3673c1c60832c87e202950d811f39d3c19c7ad7c5afe6733c14",
+    "train/facts.py": "a74574995c1fdcc093117d4cdb81d01c0ae8807290bf12f379611a60750202c0",
+    "train/data.py": "6aabbb5e50bd21377ffe60cea701a4407470fa3ab1438f73cac2984fe3248426",
+    "lean/server.py": "a3c8812afa391af02246732e01d24e2f1c1270bfe11294c3d9e8ec1048046315"
+  },
+  "concurrent_change": {
+    "file": "lean/server.py",
+    "function": "_vendor",
+    "note": "Changed concurrently after the strict browser replay. Retained. Replacing only this helper with its pre-existing version reproduces the replay hash; all P4c server changes match. Vendor asset serving is outside this proof."
+  },
+  "handoffs": [
+    "P7 core.js: six legacy timers still post 170 /api/run requests per minute; browser abort markers remain.",
+    "P7 modules/precision.js:startPrecision: key and serialize the shared model-facts request across callers. Bootstrap observed three concurrent /api/model/facts requests, including the ATELIER caller."
+  ],
+  "raw_evidence": "/tmp/bistro-p4c-review/browser-failure.json"
+}

@@ -1,0 +1,17 @@
+task: boolq
+metadata:
+  title: "BoolQ"
+  info: "Yes/no questions about a short passage."
+  source: "https://huggingface.co/datasets/google/boolq"
+dataset_path: google/boolq
+output_type: multiple_choice
+training_split: train
+validation_split: validation
+doc_to_text: "{{passage}}\nQuestion: {{question}}?\nAnswer:"
+doc_to_target: "{{1 if answer else 0}}"
+doc_to_choice: ["no", "yes"]
+num_fewshot: 0
+metric_list:
+  - {metric: acc, aggregation: mean, higher_is_better: true}
+bistro:
+  scorer: choice

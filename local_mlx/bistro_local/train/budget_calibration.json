@@ -1,0 +1,68 @@
+{
+  "mlx": {
+    "runtime_gb": 0.26044916827231646,
+    "max_error_pct": 62.29491561731885,
+    "held_out_error_pct": 24.980712517471858,
+    "n": 3,
+    "calibration_n": 2,
+    "observations": [
+      {
+        "run": "mlx-sft-drop",
+        "partition": "calibration",
+        "observed_gb": 0.3181184474378824,
+        "predicted_gb": 0.5162900658324361,
+        "error_pct": 62.29491561731885
+      },
+      {
+        "run": "mlx-dpo-keep_end",
+        "partition": "calibration",
+        "observed_gb": 0.9879608154296875,
+        "predicted_gb": 0.7897891970351338,
+        "error_pct": 20.05865164888793
+      },
+      {
+        "run": "mlx-orpo-keep_start",
+        "partition": "held-out",
+        "observed_gb": 0.7187957763671875,
+        "predicted_gb": 0.5392354698851705,
+        "error_pct": 24.980712517471858
+      }
+    ],
+    "scope": "SmolLM2-135M; LoRA rank 4; q/v projections in layers 28\u201329; batch 1; processed length 21\u201364; three updates",
+    "observation_basis": "max(process RSS at preflight, allocator peak + cache at preflight); overlapping counters are not added to RSS",
+    "limits": "MPS peak is a 5 ms sampled lower bound. Runtime allowance includes interpreter/allocator overhead. Error outside this small probe set is unmeasured."
+  },
+  "torch": {
+    "runtime_gb": 0.542831063270569,
+    "max_error_pct": 3.538515808046342,
+    "held_out_error_pct": 3.538515808046342,
+    "n": 3,
+    "calibration_n": 2,
+    "observations": [
+      {
+        "run": "torch-sft-drop",
+        "partition": "calibration",
+        "observed_gb": 1.0469970703125,
+        "predicted_gb": 1.049397349357605,
+        "error_pct": 0.22925365439547626
+      },
+      {
+        "run": "torch-dpo-keep_end",
+        "partition": "calibration",
+        "observed_gb": 1.078794240951538,
+        "predicted_gb": 1.076393961906433,
+        "error_pct": 0.2224964644775858
+      },
+      {
+        "run": "torch-orpo-keep_start",
+        "partition": "held-out",
+        "observed_gb": 1.1158795356750488,
+        "predicted_gb": 1.076393961906433,
+        "error_pct": 3.538515808046342
+      }
+    ],
+    "scope": "SmolLM2-135M; LoRA rank 4; q/v projections in layers 28\u201329; batch 1; processed length 21\u201364; three updates",
+    "observation_basis": "max(process RSS at preflight, allocator peak + cache at preflight); overlapping counters are not added to RSS",
+    "limits": "MPS peak is a 5 ms sampled lower bound. Runtime allowance includes interpreter/allocator overhead. Error outside this small probe set is unmeasured."
+  }
+}

@@ -1,0 +1,605 @@
+"""Pre-load projections derived from checkpoint headers and backend cache rules."""
+
+from collections import defaultdict
+from functools import lru_cache
+from math import ceil
+from pathlib import Path
+import time
+
+from .. import headroom, kv_formats, paths, registration
+from .execution import KVSettings
+from .kv_geometry import layout
+from .precision import MPS_QUANTS, TORCH_QUANTS, canonical, mlx_format, mlx_part, normalize_precision, plan_value
+
+
+GIB = 1 << 30
+MIB = 1 << 20
+_FLOAT = {"fp16": 2, "bf16": 2, "fp32": 4}
+
+
+def _compute_bytes(model, precision, backend):
+    if precision in _FLOAT:
+        return _FLOAT[precision]
+    if backend in kv_formats.GGUF or not str(backend).startswith("torch") or model.get("dtype_stored") in ("BF16", "F16", "bfloat16", "float16"):
+        return 2
+    return 4
+
+
+def cache_projection(model, backend, precision, context, kv, source_tokens=0):
+    geometry = layout(model, backend, _compute_bytes(model, precision, backend), kv, source_tokens)
+    row = geometry.sizes(context)
+    growth = row["growth_k"] + row["growth_v"]
+    active = geometry.start is not None and context >= geometry.start
+    basis = "Checkpoint architecture and cache format"
+    if not geometry.known:
+        basis = "Checkpoint does not declare all cache dimensions"
+    if geometry.fixed is None:
+        basis += " · recurrent state could not be sized from the metadata"
+    return dict(row, peak_bytes=geometry.peak(context), bytes_per_token=sum(
+                    sum(layer.packed if active else layer.full) for layer in geometry.layers),
+                growth_bytes_per_token=growth, fixed_bytes=geometry.fixed, recurrent_known=geometry.fixed is not None,
+                context=context, sliding_window=geometry.declared_window or None,
+                requested_window=geometry.requested_window or None,
+                packed_bits=geometry.selected.v_bits if active and not geometry.selected.exact else 0,
+                quantize_at=geometry.start, architecture=geometry.architecture, layers=geometry.counts, basis=basis)
+
+
+def _module_bytes(module, group, value, layer_count, dtype):
+    n = module["params"]
+    stored = module["bytes"]
+    inside, outside = module["in"], module["out"]
+    if value == "keep" or not n:
+        return stored
+    if value in _FLOAT:
+        return n * _FLOAT[value] if module.get("weight_dtype") in ("BF16", "F16", "F32", "F64") else stored
+    if not (inside and outside) or module.get("kind") in ("conv", "norm"):
+        return stored
+    matrix = inside * outside * module.get("replicas", 1)
+    extras = max(0, stored - matrix * dtype)
+    fmt = mlx_part(value) if value.startswith("mlx ") else None
+    if value.startswith("mlx mixed_"):
+        low, high = map(int, value.removeprefix("mlx mixed_").split("_"))
+        i = module.get("layer") or 0
+        edge = i < layer_count // 8 or i >= 7 * layer_count // 8 or (i - layer_count // 8) % 3 == 2
+        sensitive = group == "lm_head" or edge and any(mark in module["name"] for mark in ("v_proj", "v_a_proj", "v_b_proj", "down_proj"))
+        fmt = mlx_format(f"q{high if sensitive else low}")
+    if value.startswith("mlx dyn") and inside % 64 == 0 and group != "vision_audio" and not module.get("replicas"):
+        from ..dyn_quant import parse
+
+        schedule = parse(value.removeprefix("mlx "))
+        if schedule:
+            return round(matrix * schedule[2] / 8) + extras
+    if fmt and inside % fmt["group_size"] == 0:
+        scales = 2 * dtype if fmt["mode"] == "affine" else 1
+        return ceil(matrix * fmt["bits"] / 8) + (matrix // fmt["group_size"]) * scales + extras
+    if value == "int8 rows" and group in ("embeddings", "per_layer_embeddings"):
+        return matrix + outside * 2 + extras
+    if value in MPS_QUANTS and group not in ("embeddings", "per_layer_embeddings", "lm_head") \
+            and not module.get("replicas") and module.get("kind") not in ("conv", "norm"):
+        g = MPS_QUANTS[value]
+        g = next((x for x in (g, 128, 64, 32) if inside % x == 0), None)
+        return ceil(matrix / 2) + (matrix // g) * 8 + extras if g else stored   # codes, fp32 scale + zero per group
+    if value in TORCH_QUANTS and group not in ("embeddings", "per_layer_embeddings") and not module.get("replicas"):
+        if value == "int4_weight_only" and group == "lm_head":
+            return stored
+        if "int4" in value:
+            return ceil(matrix / 2) + ceil(matrix / 64) * 4 + extras
+        if "int8" in value:
+            return matrix + outside * 4 + extras
+        return 2 * matrix + extras
+    return stored
+
+
+def weight_projection(model, precision, backend):
+    parts, blocks, experts = defaultdict(int), defaultdict(int), defaultdict(int)
+    modules = model.get("components", {}).get("modules", [])
+    plan = plan_value(precision)
+    for m in modules:
+        group = registration._group(m["name"])
+        choice = plan.get(group, "keep") if plan is not None else precision
+        if backend.startswith("mlx") and plan is not None and mlx_part(choice):
+            choice = "mlx q" + choice[3:] if choice.startswith("int") else choice
+        if backend.startswith("torch") and plan is not None:
+            choice = {"int4": "int4_weight_only", "int8": "int8_weight_only"}.get(choice, choice)
+        dtype = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}.get(m.get("weight_dtype"), 2)
+        size = _module_bytes(m, group, choice, model.get("layers") or 0, dtype)
+        parts[group] += size
+        if m["layer"] is not None and group != "vision_audio":
+            blocks[m["layer"]] += size
+            if group == "experts":
+                experts[m["layer"]] += size
+    return dict(bytes=sum(parts.values()) or None, parts=dict(parts), blocks=dict(blocks), experts=dict(experts),
+                basis="Stored tensor bytes" if precision == "keep" else "Tensor dimensions and format layout estimate")
+
+
+@lru_cache(maxsize=24)
+def _facts(repo, revision, epoch):
+    from .host import _model_info
+
+    return _model_info(repo, revision, detail=True)
+
+
+@lru_cache(maxsize=32)
+def _catalogue(repo, revision, backend, epoch):
+    from .host import _precision_choices
+
+    model = _facts(repo, revision, epoch)
+    rows = []
+    for row in _precision_choices(model, "llama.cpp" if backend in kv_formats.GGUF else backend):
+        value = row["value"]
+        estimate = weight_projection(model, value, backend) if backend not in kv_formats.GGUF and value != "custom" else {}
+        rows.append(dict(row, speed=None, size_bytes=estimate.get("bytes") or row["size_bytes"],
+                         part_bytes=estimate.get("parts", {}), basis=estimate.get("basis") or row["source"]))
+    return rows
+
+
+def _disk_weights(model, filename):
+    files = model["files"]
+    if filename:
+        return next((f["bytes"] for f in files if f["name"] == filename), None)
+    for suffixes in ((".safetensors",), (".gguf",), (".bin", ".pt", ".pth")):
+        found = [f["bytes"] for f in files if f["name"].endswith(suffixes) and "/" not in f["name"] and f["bytes"]]
+        if found:
+            return found[0] if suffixes == (".gguf",) else sum(found)
+    return None
+
+
+@lru_cache(maxsize=1)
+def _metal_limit():
+    import platform
+
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return None
+    import ctypes as C
+
+    try:
+        metal = C.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        objc = C.CDLL("/usr/lib/libobjc.A.dylib")
+        metal.MTLCreateSystemDefaultDevice.restype = C.c_void_p
+        objc.sel_registerName.argtypes = [C.c_char_p]
+        objc.sel_registerName.restype = C.c_void_p
+        query = C.CFUNCTYPE(C.c_size_t, C.c_void_p, C.c_void_p)(("objc_msgSend", objc))
+        device = metal.MTLCreateSystemDefaultDevice()
+        recommended = query(device, objc.sel_registerName(b"recommendedMaxWorkingSetSize")) if device else 0
+        return recommended - max(recommended // 50, GIB) if recommended > GIB else None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=4)
+def _cuda_limit(epoch):
+    import subprocess
+    try:
+        device = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=2)
+        free, total = (int(n.strip()) * MIB for n in device.stdout.splitlines()[0].split(","))
+        return max(0, free - max(256 * MIB, total // 50))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _fit(model, backend, weights, memory, required, request):
+    budget = memory["budget_bytes"]
+    if required is None or budget is None:
+        return dict(status="unknown")
+    over = max(0, required - budget)
+    result = dict(status="fits" if not over else "exceeds", over_bytes=over, free_bytes=max(0, budget-required))
+    if backend in kv_formats.GGUF and over and headroom.mode() == "fit":
+        return dict(result, status="backend_fit", reason="llama.cpp chooses placement at load time.")
+    if backend.startswith("torch") and over and headroom.mode() == "fit":
+        return dict(result, status="backend_fit", reason="Torch may place modules on disk at load time; the device map decides.")
+    if backend != "mlx" or not weights["blocks"]:
+        return result
+    offload = request.get("offload") or {}
+    blocks = weights["blocks"]
+    force = int(offload.get("resident_blocks", -1))
+    slots = int(offload.get("expert_slots") or 0)
+    automatic = over and headroom.mode() == "fit"
+    if not (automatic or 0 <= force < len(blocks) or slots):
+        return result
+    experts = weights["experts"]
+    c = model.get("config", {})
+    n = c.get("num_local_experts") or c.get("num_experts") or c.get("n_routed_experts") or 0
+    if experts and n and force < 0:
+        per_slot = max(1, sum(experts.values()) // n)
+        fixed = required - sum(experts.values())
+        top = c.get("num_experts_per_tok") or c.get("moe_k") or 1
+        capacity = min(n, slots or max(top, (budget - fixed) // per_slot))
+        resident = fixed + capacity * per_slot
+        status = "streams" if resident <= budget and capacity < n else "exceeds" if resident > budget else "fits"
+        return dict(result, status=status, over_bytes=max(0, resident - budget), expert_slots=capacity, experts_per_layer=n,
+                    experts_streamable=n-capacity, resident_bytes=resident)
+    buffer = (1 + int(offload.get("prefetch", 1))) * max(blocks.values())
+    fixed = required - sum(blocks.values()) + buffer
+    if 0 <= force < len(blocks):
+        resident_n = force
+    else:
+        resident_n = 0
+        remain = budget - fixed
+        for size in sorted(blocks.values(), reverse=True):
+            if size > remain:
+                break
+            remain -= size
+            resident_n += 1
+        resident_n = min(len(blocks) - 1, resident_n)
+    resident = fixed + sum(sorted(blocks.values(), reverse=True)[:resident_n])
+    return dict(result, status="streams" if resident <= budget else "exceeds", over_bytes=max(0, resident - budget),
+                resident_blocks=resident_n,
+                blocks_streamed=len(blocks)-resident_n, stream_buffer_bytes=buffer, resident_bytes=resident)
+
+
+def adaptive_start(model, backend, dtype, kv, budget, context, source_tokens=0):
+    """Where the automatic format converts the cache. It stays exact while it fits and converts as a whole
+    (mlx-lm's quantized_kv_start) only from the length where it would not; if the whole limit fits exact, it never
+    converts. A compressed cache decodes slower: Qwen2.5-0.5B 4-bit on MLX ran 147 → 115 tok/s at 4K and 76 → 39 at
+    32K with K8/V8 (SOL4 matrix, 2026-11-21), so memory the talk does not need is not traded for speed."""
+    from dataclasses import replace
+    never = context + 1
+    exact = layout(model, backend, dtype, replace(kv, start=never), source_tokens)
+    if not exact.start or not exact.known or budget is None:
+        return kv.start   # an exact format, or a codec that cannot defer its conversion
+    fits = _tokens_that_fit(exact, max(0, budget), context)
+    if fits is None:
+        return kv.start
+    if fits >= context:
+        return never
+    n = max(1, fits - 512)   # room for the conversion's one-chunk overlap
+    while n > 1 and layout(model, backend, dtype, replace(kv, start=n), source_tokens).peak(n) > budget:
+        n //= 2
+    return n
+
+
+GGUF_AUTOMATIC = (("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"))
+
+
+def llama_gpu():
+    """Whether llama.cpp puts layers on a GPU: its setting once loaded, else its default where Metal or CUDA exists."""
+    import platform
+    import shutil
+    import sys
+    LL = sys.modules.get("bistro_local.llama_local")
+    if LL is not None:
+        return LL.GPU["layers"] != 0
+    return (platform.system() == "Darwin" and platform.machine() == "arm64") or bool(shutil.which("nvidia-smi"))
+
+
+def gguf_automatic(model, backend, dtype, kv, room, context, source_tokens=0, gpu=None):
+    """llama.cpp fixes its cache type at launch, so Automatic picks it from the room beside the weights: exact while
+    the whole limit fits, then 8-bit, then (CPU only) 8-bit keys with 4-bit values. Keys set the attention scores and
+    keep 8 bits (asymmetric K/V, TurboQuant+ and the SOL4 matrix: K8/V4 KL 0.022 against 0.42 for K4/V4). On a GPU the
+    fused attention needs one type for both: q8_0/q4_0 ran 9x slower prefill on Metal (b12064, 2026-11-22)."""
+    from dataclasses import replace
+    available = {f.id for f in kv_formats.formats(backend)}
+    gpu = llama_gpu() if gpu is None else gpu
+    ladder = [f"ggml-{k}-{v}" for k, v in GGUF_AUTOMATIC if f"ggml-{k}-{v}" in available and not (gpu and k != v)]
+    ladder = ladder or ["ggml-f16-f16"]
+    for fid in ladder:
+        geometry = layout(model, backend, dtype, replace(kv, format=fid), source_tokens)
+        if room is not None and geometry.known and geometry.peak(context) <= room:
+            return fid
+    return ladder[-1]
+
+
+def _tokens_that_fit(geometry, budget, ceiling):
+    """Find the contiguous capacity, including the exact phase before a deferred conversion."""
+    def search(lo, hi):
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if geometry.peak(mid) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    if budget is None or not geometry.known or geometry.fixed is None:
+        return None
+    if geometry.peak(0) > budget:
+        return 0
+    boundary = min(ceiling, max(0, (geometry.start or 1) - 1))
+    before = search(0, boundary)
+    return before if before < boundary else search(before, ceiling)
+
+
+def _disk_headroom():
+    from shutil import disk_usage
+
+    try:
+        root = paths.existing_parent(paths.FAST)
+        return max(0, disk_usage(root).free - int(paths.keep_free() * GIB))
+    except OSError:
+        return None
+
+
+def _gb(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def _fit_summary(fit, at_length, context, threshold):
+    status = fit["status"]
+    if status == "streams" and fit.get("blocks_streamed"):
+        n = fit["blocks_streamed"]
+        return f"Fits · {n} of {n + fit['resident_blocks']} weight blocks stream from disk"
+    if status == "streams":
+        return f"Fits · {fit['experts_streamable']} routed experts per layer stream from disk"
+    if status == "backend_fit":
+        return "Automatic placement · the runtime resolves weight placement at load"
+    if status == "exceeds":
+        return f"Exceeds load budget by {_gb(fit['over_bytes'])} after placement"
+    if status == "unknown":
+        return "Load estimate needs checkpoint dimensions and memory headroom"
+    reference = next((row for row in at_length if row["tokens"] == min(32768, context)), None)
+    text = (f"Fits · {_gb(reference['total_ram_bytes'])} at {reference['tokens']:,} tokens"
+            if reference and reference["total_ram_bytes"] is not None else "Fits at load")
+    if threshold is not None and threshold <= context:
+        text += f" · older cache blocks move to disk from {threshold:,} tokens"
+        if at_length[-1]["state"] == "disk_capacity":
+            text += " · the context limit needs more SSD space"
+    elif at_length[-1]["state"] == "memory_capacity":
+        text += " · longer turns need more resident memory"
+    return text
+
+
+def _cache_policy(model, backend, precision, context, kv, memory, weights, runtime, fit, speed, source_tokens):
+    geometry = layout(model, backend, _compute_bytes(model, precision, backend), kv, source_tokens)
+    startup_tokens = min(context, headroom.RUNWAY_TOKENS)
+    startup = cache_projection(model, backend, precision, startup_tokens, kv, source_tokens)
+    runway = startup["peak_bytes"]
+    # Placement may reclaim weight bytes while retaining stream buffers.
+    placed = fit.get("resident_bytes")
+    placed = placed - runtime - runway if placed is not None and runway is not None else weights["bytes"]
+    budget = memory["budget_bytes"]
+    remaining = max(0, budget - runtime - placed) if budget is not None and placed is not None else None
+    if fit.get("status") == "backend_fit" and backend in kv_formats.GGUF and budget is not None:
+        # llama.cpp --fit places layers around the cache and reads the rest of the weights from the mmapped file;
+        # half the memory stays with the weights' pages, so decoding does not read every layer from disk.
+        remaining = max(remaining or 0, max(0, budget - runtime) // 2)
+    if kv.resident_mb:
+        cap = kv.resident_mb * MIB
+        remaining = min(remaining, cap) if remaining is not None else cap
+    resident_limit = _tokens_that_fit(geometry, remaining, context)
+    from .kv_store import PAGE_TOKENS, supports_live_tier
+    host_offload = backend == "torch-cuda" and kv.host_offload and geometry.architecture != "Encoder–decoder"
+    live_disk = bool(kv.disk and not kv.window and not host_offload and supports_live_tier(backend, geometry))
+    if live_disk and resident_limit is not None and resident_limit < context:
+        # Active pages are aligned across layers and at least one stays available
+        # for pending writes and the next token.
+        resident_limit = max(PAGE_TOKENS, resident_limit // PAGE_TOKENS * PAGE_TOKENS)
+
+    disk_limit = (_disk_headroom() if not memory.get("remote") else max(0, memory["disk_free_bytes"] - 10 * GIB)
+                  if memory.get("disk_free_bytes") is not None else None) if live_disk else 0
+    threshold = resident_limit + 1 if live_disk and resident_limit is not None and resident_limit < context else None
+    rates = {}
+    if threshold is not None and not memory.get("remote"):
+        from .storage import _rate, _rates
+        rates = _rate(paths.existing_parent(paths.FAST), _rates())
+    baseline_len = (speed["prompt_tokens"] + max(0, speed["output_tokens"] // 2 - 1)
+                    if speed and speed.get("prompt_tokens") and speed.get("output_tokens") else None)
+    rows = []
+    for length in sorted({min(n, context) for n in (4096, 32768, 131072, context)}):
+        size = geometry.sizes(length)
+        total = size["bytes"]
+        spilled_tokens = 0
+        if live_disk and resident_limit is not None and length > resident_limit:
+            excess = length - resident_limit
+            spilled_tokens = min((length - 1) // PAGE_TOKENS, ceil(excess / PAGE_TOKENS)) * PAGE_TOKENS
+        spill_rate = sum(sum(layer.packed if geometry.start is None or length >= geometry.start else layer.full)
+                         for layer in geometry.layers if not layer.limit)
+        overflow = spilled_tokens * spill_rate
+        resident = total - overflow if total is not None else None
+        device_kv = max((sum(layer.full) * length for layer in geometry.layers if not layer.limit), default=0)
+        host_kv = max(0, resident - device_kv) if host_offload and resident is not None else 0
+        state = "disk" if overflow else "host" if host_kv else "resident"
+        if overflow and disk_limit is not None and overflow > disk_limit:
+            state = "disk_capacity"
+        if not overflow and resident_limit is not None and length > resident_limit and not host_offload:
+            state = "memory_capacity"
+        if host_offload and remaining is not None and device_kv > remaining:
+            state = "memory_capacity"
+        measured = speed if baseline_len == length and not overflow else None
+        bw = rates.get("read_bytes_per_s")
+        if measured:
+            decode = dict(kind="measured", tok_s=measured["tok_s"], basis="Local generation with this load setup")
+        elif speed and overflow and bw:
+            decode = dict(kind="estimate", tok_s=1 / (1 / speed["tok_s"] + overflow / bw),
+                          basis="Measured local decode plus one uncached SSD read of the overflow per token")
+        else:
+            decode = dict(kind="unknown", tok_s=None, basis="Needs a matching decode measurement")
+        rows.append(dict(tokens=length, resident_bytes=resident, disk_bytes=overflow, spilled_tokens=spilled_tokens,
+                         host_kv_bytes=host_kv, key_bytes=size["key_bytes"],
+                         value_bytes=size["value_bytes"], growth_k_bytes_per_1k=size["growth_k"] * 1024,
+                         growth_v_bytes_per_1k=size["growth_v"] * 1024, state=state, decode=decode,
+                         total_ram_bytes=placed + runtime + resident if placed is not None and resident is not None else None))
+    active_formats = {layer.format for layer in geometry.layers}
+    used = [f.describe(group=kv.group if f.codec in ("affine", "turbo", "quanto", "hqq") else None)
+            for f in ({geometry.selected.id: geometry.selected, "full": kv_formats.FULL}).values()
+            if f.id in active_formats]
+    steps = []
+    if geometry.start is not None and geometry.start <= context and geometry.selected.id in active_formats:
+        steps.append(dict(kind="compress" if not geometry.selected.exact else "format",
+                          tokens=max(1, geometry.start), format=geometry.selected.id))
+    if threshold is not None:
+        steps.append(dict(kind="disk", tokens=threshold))
+        if disk_limit is not None:
+            final_rate = sum(sum(layer.packed) for layer in geometry.layers if not layer.limit)
+            if final_rate:
+                max_spill = disk_limit // (PAGE_TOKENS * final_rate) * PAGE_TOKENS
+                exhausted = max(resident_limit, PAGE_TOKENS) + max_spill + 1
+                if exhausted <= context:
+                    steps.append(dict(kind="disk_capacity", tokens=exhausted))
+    if host_offload:
+        steps.append(dict(kind="host", tokens=1))
+    if not live_disk and not host_offload and resident_limit is not None and resident_limit < context:
+        steps.append(dict(kind="resident_limit", tokens=resident_limit + 1))
+    if geometry.declared_window and geometry.declared_window < context:
+        steps.append(dict(kind="sliding", tokens=geometry.declared_window))
+    if geometry.requested_window:
+        steps.append(dict(kind="rotate", tokens=geometry.requested_window))
+    last = rows[-1]
+    policy = dict(format=geometry.selected.id, context_limit=context, resident_budget_bytes=remaining, resident_window_tokens=resident_limit,
+                  startup_tokens=startup_tokens, startup_bytes=runway, disk_budget_bytes=disk_limit,
+                  live_disk=live_disk, disk_at=threshold, host_offload=host_offload,
+                  page_tokens=PAGE_TOKENS if live_disk else None,
+                  startup_capacity_tokens=startup_tokens if backend in kv_formats.GGUF else None,
+                  prefix_reuse=bool(kv.reuse and backend != "mlx-vlm"),
+                  prefix_disk_budget_bytes=int(kv.cold_gb * GIB), steps=sorted(steps, key=lambda x: x["tokens"]),
+                  requested_window=geometry.requested_window or None, source_tokens=source_tokens)
+    return dict(startup, context=context, formats=used, policy=policy, projection=rows,
+                growth_k_bytes_per_1k=last["growth_k_bytes_per_1k"],
+                growth_v_bytes_per_1k=last["growth_v_bytes_per_1k"]), resident_limit, threshold
+
+
+def plan(repo, spec):
+    from . import history
+    from .host import HAS_MLX, backends, short_name
+    from .state import read
+    from ..quant_store import saved_copies
+
+    if not repo:
+        return dict(repo="", fit={"status": "unknown"}, precisions=[], saved_copies=[], speed=None)
+    request = dict(spec or {}, repo=repo)
+    revision = request.get("revision") or ""
+    try:
+        library_stamp = (paths.SETTINGS_DIR / "file-library.json").stat().st_mtime_ns
+    except OSError:
+        library_stamp = 0
+    lifetime = 10 if Path(repo).expanduser().exists() else 300
+    epoch = (int(time.monotonic() / lifetime), library_stamp)
+    model = _facts(repo, revision or None, epoch)
+    precision = request.get("precision", "keep")
+    precision = canonical(request.get("precision_plan", {}) if precision == "custom" else precision)
+    backend = request.get("backend", "auto")
+    gguf = request.get("gguf_file", "")
+    remote = None
+    if backend.startswith("remote:"):
+        remote = next((b for b in backends() if b["id"] == backend), None)
+        if not remote:
+            raise ValueError("Choose a connected Compute session.")
+        backend = ("llama.cpp-cuda" if remote["device"] == "cuda" else "llama.cpp-cpu") if (
+            gguf or model.get("backend") == "llama.cpp") else "torch-cuda" if remote["device"] == "cuda" else "torch-cpu"
+    if backend == "auto":
+        backend = ("llama.cpp" if gguf or model.get("backend") == "llama.cpp" else
+                   "torch-cpu" if precision in TORCH_QUANTS else model.get("backend") or "auto")
+    if backend in ("auto", "torch"):
+        backend = "mlx" if backend == "auto" and HAS_MLX else next(
+            (k["id"] for k in backends() if k["available"] and k["id"] in ("torch-mps", "torch-cuda")), "torch-cpu")
+    if backend == "mlx" and model.get("backend") == "mlx-vlm":
+        backend = "mlx-vlm"
+    _, _, warning = normalize_precision(precision, "mlx" if backend == "mlx-vlm" else
+                                        "llama.cpp" if backend in kv_formats.GGUF else backend)
+    if warning and precision != "keep":
+        precision = "keep"
+    ceiling = model.get("max_context")
+    context = int(request.get("context") or ceiling or 4096)
+    context = max(1, min(context, ceiling)) if ceiling else max(1, context)
+    kv_settings = KVSettings.from_dict(request.get("kv"))
+    source_tokens = max(0, int(request.get("source_tokens") or 0))
+    if not source_tokens and (model.get("raw_config", {}).get("is_encoder_decoder") or
+                              model.get("family") in ("t5", "mt5", "bart", "whisper", "t5gemma", "t5gemma2")):
+        source_tokens = min(context, headroom.RUNWAY_TOKENS)
+    startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings, source_tokens)
+    warnings = [warning] if warning else []
+    pair = kv_formats.get(str(kv_settings.format or ""))
+    if backend in kv_formats.GGUF and pair and pair.server_types and pair.server_types[0] != pair.server_types[1] \
+            and llama_gpu():
+        warnings.append("Different key and value types skip the GPU's fused attention: prefill ran 9× slower and "
+                        "decode 3× slower at 4K tokens (q8_0 keys, q4_0 values, measured).")
+    copies = saved_copies(repo, revision)
+    saved = copies.get(precision)
+    catalogue = [dict(row, loads_directly=row["value"] in copies or row["value"] == "keep" and bool(saved or
+                      Path(model["source_path"]).exists()), artifact=copies.get(row["value"])) for row in
+                 _catalogue(repo, revision or None, backend, epoch)]
+    weights = weight_projection(model, precision, backend)
+    disk_bytes = _disk_weights(model, gguf)
+    path = model["source_path"]
+    if saved:
+        path = saved["path"]
+        disk_bytes = saved["size_bytes"]
+        stored = _facts(path, None, epoch)
+        weights = weight_projection(stored, "keep", backend)
+        weights["bytes"] = weights["bytes"] or disk_bytes
+        weights["basis"] = "Verified saved copy · stored tensor bytes"
+    elif backend in kv_formats.GGUF:
+        entry = next((row for row in catalogue if row["value"] == precision), None)
+        disk_bytes = _disk_weights(model, gguf) if gguf else entry["size_bytes"] if entry else disk_bytes
+        weights.update(bytes=disk_bytes, basis="GGUF file bytes")
+    if weights["bytes"] is None and precision == "keep" and disk_bytes:
+        # no tensor headers to read (a .bin or .pt checkpoint): loading as stored costs about its file bytes
+        weights.update(bytes=disk_bytes, basis="Stored file bytes")
+    if backend in kv_formats.GGUF and Path(path).is_dir() and gguf:
+        path = str(Path(path) / gguf)
+    c = model.get("config", {})
+    hidden = model.get("hidden") or 0
+    inter = c.get("moe_intermediate_size") or c.get("intermediate_size") or 4 * hidden
+    prefill = min(context, 512)
+    runtime = prefill * (8 * hidden + 3 * inter) * _compute_bytes(model, precision, backend) + 128 * MIB
+    required = (weights["bytes"] + startup["peak_bytes"] + runtime
+                if weights["bytes"] is not None and startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
+    from .storage import choose_root, rows, storage_for
+
+    disk = storage_for(path, disk_bytes)
+    if disk["path"] is None and disk_bytes:
+        manifest = {f["name"]: f["bytes"] for f in model["files"] if f.get("bytes")}
+        try:
+            target = str(choose_root(manifest, "models", probe=False))
+        except ValueError:
+            target = None
+        if target:
+            volume = next((r for r in rows() if r["root"] == target), {})
+            disk = dict(volume, path=None, stored_bytes=disk_bytes, expected_read_s=None, prospective=True)
+    h = headroom.host()
+    live = read()
+    reclaim = int(live["memory"].get("weight_bytes") or 0) if live["loaded"] and not live.get("remote") else 0
+    device = (_cuda_limit(int(time.monotonic() / 5)) if backend in ("torch-cuda", "llama.cpp-cuda") else
+              _metal_limit() if backend in ("mlx", "mlx-vlm", "torch-mps", "llama.cpp", "llama.cpp-metal") else None)
+    if remote:
+        hardware = remote["hardware"]
+        total = hardware.get("host_total_bytes") or 0
+        h = dict(total=total, available=hardware.get("host_available_bytes", 0), reserve=headroom.spare_reserve(total),
+                 floor=headroom.floor_bytes(total))
+        reclaim = 0
+        gpu_total = hardware.get("device_total_bytes") or int((hardware.get("memory_gb") or 0) * GIB)
+        gpu_free = hardware.get("device_free_bytes") or gpu_total
+        device = max(0, gpu_free - max(256 * MIB, gpu_total // 50)) if gpu_free else None
+    memory = dict(total_bytes=h["total"], available_bytes=h["available"], reserve_bytes=h["reserve"],
+                  load_floor_bytes=h["floor"], reclaimable_loaded_weights_bytes=reclaim, device_budget_bytes=device)
+    budget = min(h["total"], h["available"] + reclaim) - h["floor"] if h["total"] else None
+    if device is not None:
+        budget = min(budget, device) if budget is not None else device
+    if remote:
+        memory["remote"] = remote
+        memory["disk_free_bytes"] = remote["hardware"].get("disk_free_bytes")
+    memory["budget_bytes"] = max(0, budget) if budget is not None else None
+    if (backend in kv_formats.GGUF and str(kv_settings.format or "auto") == "auto"
+            and memory["budget_bytes"] is not None and weights["bytes"] is not None):
+        room = memory["budget_bytes"] - runtime - weights["bytes"]
+        if kv_settings.resident_mb:
+            room = min(room, kv_settings.resident_mb * MIB)
+        kv_settings.format = gguf_automatic(model, backend, _compute_bytes(model, precision, backend), kv_settings,
+                                            room, context, source_tokens)
+        startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
+                                   source_tokens)
+        required = (weights["bytes"] + startup["peak_bytes"] + runtime
+                    if startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
+    elif kv_settings.auto_start and memory["budget_bytes"] is not None and weights["bytes"] is not None:
+        room = memory["budget_bytes"] - runtime - weights["bytes"]
+        kv_settings.start = adaptive_start(model, backend, _compute_bytes(model, precision, backend), kv_settings,
+                                           room, context, source_tokens)
+        startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
+                                   source_tokens)
+        required = (weights["bytes"] + startup["peak_bytes"] + runtime
+                    if startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
+    fit = _fit(model, backend, weights, memory, required, request)
+    speed = history.measured(repo, request, backend)
+    kv, safe_context, threshold = _cache_policy(model, backend, precision, context, kv_settings, memory,
+                                              weights, runtime, fit, speed, source_tokens)
+    fit["tight"] = fit["status"] == "fits" and required > .85 * budget
+    fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
+    return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(
+                repo, {"scheme": precision} if precision != "keep" else model.get("quantized")),
+                context=context, max_context=ceiling, memory_safe_context=safe_context,
+                requested=request, effective=dict(backend=backend, precision=precision, context=context, kv=kv),
+                weights=weights, precisions=catalogue,
+                saved_copies=list(copies.values()), kv=kv, runtime=dict(bytes=runtime, basis="Prefill activations and 128 MiB scratch estimate"),
+                memory=memory, required_bytes=required, fit=fit,
+                disk=disk, speed=speed, warnings=warnings)

@@ -1,0 +1,585 @@
+/* R3b (OVERRIDE 5) · Info core strip right of MENU / COURSE (or below on narrow windows) + unfolding pre-overhaul hover-over sheet.
+   Loaded dynamically by js/dock.js after design.css. */
+
+/* Legacy floating #tip is superseded by the strip + unfolded sheet. */
+#tip,
+.nx-tooltip {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Info strip container: pre-overhaul .nx-tooltip look, slightly transparent */
+.nx-dock {
+  position: relative;
+  min-width: 0;
+  font-family: var(--nx-text);
+  font-size: .95rem;
+  font-weight: 400;
+  font-size-adjust: none;
+  letter-spacing: normal;
+  line-height: 1.32;
+  color: var(--nx-ink);
+  background: rgba(13, 14, 16, .93);   /* no backdrop blur: the strip is always on screen (idle GPU) */
+  border: 1px solid var(--nx-gilt-dim);
+  border-top: 2px solid var(--nx-vermilion);
+  border-radius: 0;
+  box-shadow: 0 .35rem 1.1rem rgba(0, 0, 0, .35);
+  overflow: visible;
+}
+
+.nx-dock.frozen {
+  border-color: var(--nx-gilt);
+  border-top-color: var(--nx-vermilion);
+}
+
+@media (min-width: 769px) {
+  body.nx-dock-on #bars {
+    position: relative;
+    z-index: 80;
+  }
+  body.nx-dock-on #bars:has(.nx-dock.unfolded) {
+    z-index: 360;
+  }
+  body.nx-dock-on #bars:not(.nx-info-below) #nx-dock {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    justify-self: stretch;
+    align-self: stretch;
+    min-width: 0;
+    min-height: 5.75rem;
+  }
+  body.nx-dock-on #bars.nx-info-below #nx-dock {
+    grid-column: 1;
+    grid-row: 3;
+    width: 100%;
+    min-width: 0;
+    min-height: var(--nx-info-h, 5.75rem);
+    height: var(--nx-info-h, auto);
+  }
+}
+
+@media (max-width: 768px) {
+  body.nx-dock-on #bars {
+    position: relative;
+    z-index: 80;
+  }
+  body.nx-dock-on #bars:has(.nx-dock.unfolded) {
+    z-index: 360;
+  }
+  body.nx-dock-on #nx-dock {
+    width: 100%;
+    min-width: 0;
+    min-height: var(--nx-info-h, 5.75rem);
+    height: var(--nx-info-h, auto);
+  }
+}
+
+/* Resting 3-line core strip */
+.nx-info-strip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  height: 100%;
+  min-height: 0;
+  padding: .24rem .6rem .3rem;
+  cursor: pointer;
+  touch-action: pan-x;
+}
+
+.nx-info-head {
+  display: flex;
+  align-items: center;
+  gap: .3rem;
+  min-height: 1.25rem;
+  margin-bottom: .1rem;
+  min-width: 0;
+}
+
+.nx-info-dot {
+  width: 5px;
+  height: 5px;
+  background: var(--nx-gilt-dim);
+  flex: none;
+  transition: background .15s ease, box-shadow .15s ease;
+}
+
+.nx-dock.frozen .nx-info-dot {
+  background: var(--nx-gilt);
+  box-shadow: 0 0 .35rem rgba(201, 162, 39, .7);
+}
+
+.nx-dock .tt-h {
+  font-family: var(--nx-bars);
+  font-size: 1.02rem;
+  letter-spacing: .1em;
+  color: var(--nx-gilt);
+  line-height: 1.05;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 2.2rem;
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.nx-info-opt,
+.nx-info-range {
+  font-family: var(--nx-mono);
+  font-size: .9rem;
+  color: var(--nx-sepia);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 3 auto;
+}
+
+.nx-info-opt {
+  color: var(--nx-teal);
+}
+
+.nx-info-ctl {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+  flex: none;
+}
+
+.nx-info-btn {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--nx-bars);
+  font-size: .9rem;
+  letter-spacing: .06em;
+  line-height: 1;
+  padding: .1rem .28rem;
+  min-height: 1.2rem;
+  color: var(--nx-sepia);
+  background: rgba(255, 255, 255, .04);
+  border: 1px solid var(--nx-line);
+  border-radius: 0;
+  transition: color .12s ease, border-color .12s ease, background .12s ease;
+}
+
+.nx-info-btn:hover:not([disabled]) {
+  color: var(--nx-parch);
+  border-color: var(--nx-gilt-dim);
+  background: rgba(255, 255, 255, .08);
+}
+
+.nx-info-btn:focus-visible {
+  outline: 1px solid var(--nx-teal);
+  outline-offset: 1px;
+}
+
+.nx-info-btn[disabled] {
+  opacity: .38;
+  cursor: default;
+  pointer-events: none;
+}
+
+.nx-info-btn[aria-pressed="true"],
+.nx-info-btn.on {
+  color: #15130c;
+  background: var(--nx-gilt);
+  border-color: var(--nx-gilt);
+}
+
+.nx-info-btn.copied {
+  color: var(--nx-viridian);
+  border-color: rgba(63, 208, 127, .65);
+}
+
+.nx-info-fold {
+  min-width: 1.35rem;
+}
+
+.nx-info-core {
+  font-family: var(--nx-text);
+  font-size: .95rem;
+  font-weight: 400;
+  line-height: 1.32;
+  color: var(--nx-ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.nx-info-core.is-empty {
+  color: var(--nx-sepia);
+}
+
+.nx-info-core p {
+  margin: 0;
+}
+
+.nx-info-core .katex-display {
+  display: inline;
+  margin: 0 .2rem;
+  padding: 0;
+}
+
+.nx-info-grip {
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  transform: translateX(-50%);
+  width: 2.2rem;
+  height: 2px;
+  background: rgba(201, 162, 39, .28);
+  cursor: ns-resize;
+  transition: background .15s ease, width .15s ease;
+}
+
+.nx-info-strip:hover .nx-info-grip,
+.nx-dock.unfolded .nx-info-grip {
+  background: rgba(201, 162, 39, .78);
+  width: 3.2rem;
+}
+
+/* Pre-overhaul inline prose accents shared by strip, unfolded sheet, and peek */
+.nx-dock code,
+.nx-peek code {
+  font-family: var(--nx-mono);
+  font-size: .9em;
+  color: var(--nx-teal);
+  background: rgba(255, 255, 255, .05);
+  padding: 0 .2em;
+}
+
+.nx-dock em,
+.nx-peek em {
+  color: var(--nx-amber);
+  font-style: normal;
+}
+
+.nx-dock strong,
+.nx-dock b,
+.nx-peek strong,
+.nx-peek b {
+  color: var(--nx-parch);
+  font-weight: 700;
+}
+
+.nx-dock .katex,
+.nx-peek .katex {
+  font-size: 1.02em;
+  color: #f4ecd6;
+}
+
+/* Unfolded full-note overlay over #work in pre-overhaul .nx-tooltip style */
+.nx-info-sheet {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  z-index: 3500;
+  width: min(38rem, calc(100vw - 1.866rem));
+  max-width: min(38rem, calc(100vw - 1.866rem));
+  max-height: min(70vh, calc(100dvh - var(--nx-sheet-top, 11rem) - 1rem));
+  overflow: auto;
+  padding: 0.65rem 0.9rem 0.8rem;
+  font-family: var(--nx-text);
+  font-size: .95rem;
+  font-weight: 400;
+  line-height: 1.48;
+  color: var(--nx-ink);
+  overflow-wrap: anywhere;
+  background: rgba(13, 14, 16, .95);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--nx-gilt-dim);
+  border-top: 2px solid var(--nx-vermilion);
+  border-radius: 0;
+  box-shadow: 0 0.8rem 2rem rgba(0, 0, 0, .55);
+}
+
+.nx-info-sheet[hidden] {
+  display: none !important;
+}
+
+.nx-info-sheet-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .3rem .55rem;
+  margin-bottom: .4rem;
+  padding-bottom: .32rem;
+  border-bottom: 1px solid var(--nx-line2);
+}
+
+.nx-info-sheet-opt {
+  font-family: var(--nx-mono);
+  font-size: .9rem;
+  color: var(--nx-teal);
+}
+
+.nx-info-sheet-range {
+  font-family: var(--nx-mono);
+  font-size: .9rem;
+  color: var(--nx-sepia);
+  margin-left: auto;
+}
+
+.nx-info-sheet p {
+  margin: 0 0 .45rem;
+}
+
+.nx-info-sheet p:last-child {
+  margin-bottom: 0;
+}
+
+.nx-info-sheet-core {
+  margin-bottom: .45rem;
+  color: var(--nx-parch);
+}
+
+.nx-info-sheet ul,
+.nx-info-sheet ol {
+  margin: .3rem 0 .5rem;
+  padding-left: 1.3rem;
+}
+
+.nx-info-sheet li {
+  margin: .22rem 0;
+}
+
+.nx-info-sheet pre {
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: .55rem .65rem;
+  margin: .45rem 0;
+  background: rgba(0, 0, 0, .28);
+  border: 1px solid var(--nx-line2);
+}
+
+.nx-info-sheet pre code {
+  padding: 0;
+  background: none;
+}
+
+.nx-info-sheet pre:has(.lang) {
+  padding-top: 1.5rem;
+}
+
+.nx-info-sheet pre .lang {
+  position: absolute;
+  top: .2rem;
+  right: .55rem;
+  font-family: var(--nx-bars);
+  font-size: .9rem;
+  letter-spacing: .08em;
+  color: var(--nx-sepia);
+}
+
+.nx-info-sheet table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: .45rem 0;
+  font-size: .92rem;
+}
+
+.nx-info-sheet th,
+.nx-info-sheet td {
+  border: 1px solid var(--nx-line2);
+  padding: .22rem .4rem;
+  text-align: left;
+}
+
+.nx-info-sheet th {
+  color: var(--nx-gilt);
+  font-family: var(--nx-bars);
+  font-weight: 400;
+  letter-spacing: .07em;
+}
+
+.nx-info-sheet a {
+  color: var(--nx-teal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-word;
+}
+
+.nx-info-sheet a:hover {
+  color: var(--nx-parch);
+}
+
+.nx-info-sheet .katex-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+  padding: .3rem 0;
+  margin: .55rem 0;
+}
+
+.nx-info-sheet .katex-display > .katex {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
+.nx-dock-figs {
+  margin: .5rem 0;
+}
+
+.nx-dock-fig {
+  margin: .45rem 0;
+  padding: .4rem;
+  background: rgba(12, 13, 16, .7);
+  border: 1px solid var(--nx-line2);
+  text-align: center;
+}
+
+.nx-dock-fig svg,
+.nx-dock-fig img {
+  display: block;
+  max-width: 100%;
+  max-height: 11rem;
+  height: auto;
+  margin: 0 auto;
+}
+
+.nx-dock-fig figcaption {
+  margin-top: .3rem;
+  font-size: .9rem;
+  color: var(--nx-sepia);
+}
+
+.nx-info-sheet .tt-range,
+.nx-info-sheet .tt-source {
+  margin-top: .45rem;
+  padding-top: .35rem;
+  border-top: 1px solid var(--nx-line2);
+  font-family: var(--nx-mono);
+  font-size: .9rem;
+  line-height: 1.45;
+  color: var(--nx-sepia);
+}
+
+.nx-info-sheet .tt-source {
+  font-family: var(--nx-text);
+  color: var(--nx-ink-soft);
+}
+
+.nx-info-sheet .tt-k {
+  font-family: var(--nx-bars);
+  font-size: .92rem;
+  letter-spacing: .1em;
+  color: var(--nx-gilt);
+  margin-right: .35rem;
+}
+
+.nx-info-sheet .tt-keys {
+  margin-top: .4rem;
+  font-family: var(--nx-mono);
+  font-size: .9rem;
+  color: var(--nx-sepia);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nx-info-sheet .tt-keys .kc {
+  font-family: 'Keycaps';
+  font-size: 1.15rem;
+  color: var(--nx-ink-soft);
+  line-height: 1;
+}
+
+/* Optional Peek card: core sentence only, never overlapping the control */
+.nx-peek {
+  position: fixed;
+  z-index: 4100;
+  pointer-events: none;
+  display: none;
+  padding: .42rem .66rem;
+  max-width: min(24rem, 86vw);
+  font-family: var(--nx-text);
+  font-size: .95rem;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: normal;
+  color: var(--nx-ink);
+  background: rgba(13, 14, 16, .92);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--nx-gilt-dim);
+  border-top: 2px solid var(--nx-vermilion);
+  border-radius: 0;
+  box-shadow: 0 .65rem 1.8rem rgba(0, 0, 0, .55);
+}
+
+.nx-peek-core p {
+  margin: 0;
+}
+
+@media (max-width: 768px) {
+  .nx-info-sheet {
+    left: 0;
+    right: 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: min(62dvh, 28rem);
+  }
+  .nx-info-range {
+    display: none;
+  }
+}
+
+/* Owner 2026-11-13: the folded strip has one fixed size for every note. Notes with several paragraphs, lists or
+   display maths used to grow it by half a line and shift the layout above. Content is flattened to inline runs and
+   clipped at exactly three lines; the strip's height never follows its content. */
+body.nx-dock-on #nx-dock { height: var(--nx-info-h, 6rem); max-height: var(--nx-info-h, 6rem); box-sizing: border-box; }
+body.nx-dock-on #nx-dock .nx-info-strip { overflow: hidden; }
+.nx-info-core > *, .nx-info-core p, .nx-info-core ul, .nx-info-core ol, .nx-info-core li, .nx-info-core blockquote,
+.nx-info-core h1, .nx-info-core h2, .nx-info-core h3, .nx-info-core h4, .nx-info-core figure, .nx-info-core pre {
+  display: inline; margin: 0; padding: 0; font-size: inherit; line-height: inherit; }
+.nx-info-core > * + *::before { content: ' '; }
+.nx-info-core br { display: none; }
+.nx-info-core .katex-display, .nx-info-core .katex-display > .katex { display: inline; margin: 0; padding: 0; }
+.nx-info-core img, .nx-info-core svg:not(.katex svg), .nx-info-core figure img { display: none; }
+/* Inline maths with sub/superscripts or \exp(…) (KLPO, group size …) must not raise a line; the head never wraps. */
+.nx-info-core .katex { line-height: 1; font-size: 1em; vertical-align: baseline; }
+.nx-info-core .katex .vlist-t, .nx-info-core .katex .base { max-height: 1.32em; }
+body.nx-dock-on #nx-dock:not(.unfolded) .nx-info-head { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; min-width: 0; }
+body.nx-dock-on #nx-dock:not(.unfolded) .nx-info-head > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+.nx-mastbox .nx-mast > .nx-tag { flex: 0 0 auto; }
+
+
+
+/* ── 2026-11-21, owner's third review ─────────────────────────────────────────────────────────────────────────────
+   The folded box keeps one size, folded or unfolded, and never extends. Its core fills what the head leaves and holds
+   a gist dock.js has measured to fit, cut at the nearest phrase-ending punctuation; the sheet continues from there.
+   One face for the box, the sheet and the peek: Georama at 90% width (fonts2), justified and hyphenated together. */
+.nx-dock, .nx-info-core, .nx-info-sheet, .nx-peek {
+  font-family: var(--nx-note); font-stretch: 90%; font-weight: 400; font-size: 1rem; font-size-adjust: none;
+  letter-spacing: 0; font-kerning: normal; font-variant-ligatures: common-ligatures; }
+.nx-info-core {
+  display: block; -webkit-line-clamp: unset; max-height: none; flex: 1 1 0; min-height: 0; overflow: hidden;
+  line-height: 1.3; overflow-wrap: normal; }
+/* three full lines under the head at every text size: tighter paddings, the head without a margin */
+body.nx-dock-on #nx-dock .nx-info-strip { padding: .2rem .6rem .22rem; }
+body.nx-dock-on #nx-dock .nx-info-head { margin-bottom: 0; }
+.nx-info-core, .nx-info-sheet p, .nx-info-sheet li, .nx-info-sheet-core, .nx-info-sheet-body, .nx-peek-core {
+  text-align: justify; text-justify: inter-word; -webkit-hyphens: auto; hyphens: auto; hyphenate-limit-chars: 6 3 2;
+  -webkit-hyphenate-limit-before: 3; -webkit-hyphenate-limit-after: 2; }
+.nx-info-sheet { line-height: 1.42; overflow-wrap: normal; }
+.nx-info-sheet .tt-source, .nx-info-sheet .tt-source p, .nx-info-sheet .tt-range, .nx-info-sheet pre, .nx-info-sheet td,
+.nx-info-sheet th { text-align: left; -webkit-hyphens: manual; hyphens: manual; overflow-wrap: anywhere; }
+.nx-info-sheet .tt-source { font-family: var(--nx-note); }
+.nx-info-core .katex, .nx-info-sheet .katex, .nx-peek .katex { text-align: initial; hyphens: manual; }
+.nx-info-fold:disabled { opacity: .35; cursor: default; }

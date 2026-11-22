@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-400 -400 800 800" width="800" height="800">
+  <defs>
+    <!-- Constructivist-Surrealist Gradients -->
+    <radialGradient id="voidBg" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#2a1115"/>
+      <stop offset="55%" stop-color="#151318"/>
+      <stop offset="100%" stop-color="#0d0c0f"/>
+    </radialGradient>
+    <linearGradient id="giltRay" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f0e7cd"/>
+      <stop offset="50%" stop-color="#c9a227"/>
+      <stop offset="100%" stop-color="#c1272d"/>
+    </linearGradient>
+    <linearGradient id="brioche" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f0a848"/>
+      <stop offset="50%" stop-color="#f0e7cd"/>
+      <stop offset="100%" stop-color="#c9a227"/>
+    </linearGradient>
+    <linearGradient id="petalRed" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#6e1f1a"/>
+      <stop offset="65%" stop-color="#c1272d"/>
+      <stop offset="100%" stop-color="#ff6b5e"/>
+    </linearGradient>
+    <linearGradient id="synapseTeal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3ecfe0"/>
+      <stop offset="100%" stop-color="#b39df1"/>
+    </linearGradient>
+
+    <!-- Single Sector (30 deg = 1/12th of Phenakistoscope): Botanical Flower Petal + Croissant/Pastry Node + Neural Dendrites -->
+    <g id="sector">
+      <!-- Constructivist radial ray -->
+      <polygon points="0,0 -11,-380 11,-380" fill="#c9a227" opacity="0.11"/>
+      <line x1="0" y1="-28" x2="0" y2="-370" stroke="url(#giltRay)" stroke-width="1.5" stroke-dasharray="6 5" opacity="0.65"/>
+
+      <!-- Surrealist Dahlia/Lotus Flower Petal (Inner->Mid Layer) -->
+      <path d="M 0,-42 C -26,-78 -30,-138 0,-182 C 30,-138 26,-78 0,-42 Z" fill="url(#petalRed)" stroke="#f0e7cd" stroke-width="1.2" opacity="0.9"/>
+      <!-- Inner cyan/heliotrope pistil vein -->
+      <path d="M 0,-52 C -12,-85 -12,-130 0,-164 C 12,-130 12,-85 0,-52 Z" fill="none" stroke="#3ecfe0" stroke-width="1.4" opacity="0.85"/>
+
+      <!-- Neural Axon Arcs linking Inner Flower to Mid Croissant Layer -->
+      <path d="M 0,-168 C -38,-192 -52,-225 -32,-256" fill="none" stroke="#3ecfe0" stroke-width="2" stroke-linecap="round"/>
+      <path d="M 0,-168 C 38,-192 52,-225 32,-256" fill="none" stroke="#f0a848" stroke-width="2" stroke-linecap="round"/>
+
+      <!-- Pastry Croissant / Brioche Crescent Neuron (Mid-Outer Layer) -->
+      <path d="M -44,-238 C -22,-276 22,-276 44,-238 C 28,-254 -28,-254 -44,-238 Z" fill="url(#brioche)" stroke="#c1272d" stroke-width="1.5"/>
+      <path d="M -28,-248 C -12,-268 12,-268 28,-248" fill="none" stroke="#6e1f1a" stroke-width="1.4"/>
+
+      <!-- Outer Tartlet Blossom & Synaptic Terminals -->
+      <path d="M 0,-266 C -22,-298 -34,-336 0,-366 C 34,-336 22,-298 0,-266 Z" fill="#17181b" stroke="#c9a227" stroke-width="1.6"/>
+      <path d="M 0,-278 C -14,-304 -18,-330 0,-352 C 18,-330 14,-304 0,-278 Z" fill="#c1272d" opacity="0.85"/>
+      <!-- Synaptic macaron/stamen nodes -->
+      <circle cx="0" cy="-96" r="5.5" fill="#f0e7cd" stroke="#c12727" stroke-width="1.5"/>
+      <circle cx="0" cy="-178" r="6.5" fill="#3ecfe0" stroke="#121315" stroke-width="1.5"/>
+      <circle cx="0" cy="-258" r="7.5" fill="#f0a848" stroke="#121315" stroke-width="1.5"/>
+      <circle cx="0" cy="-356" r="5.5" fill="#3fd07f" stroke="#121315" stroke-width="1.4"/>
+    </g>
+
+    <!-- Full 12-Fold Phenakistoscope Ring -->
+    <g id="wheel12">
+      <use xlink:href="#sector" transform="rotate(0)"/>
+      <use xlink:href="#sector" transform="rotate(30)"/>
+      <use xlink:href="#sector" transform="rotate(60)"/>
+      <use xlink:href="#sector" transform="rotate(90)"/>
+      <use xlink:href="#sector" transform="rotate(120)"/>
+      <use xlink:href="#sector" transform="rotate(150)"/>
+      <use xlink:href="#sector" transform="rotate(180)"/>
+      <use xlink:href="#sector" transform="rotate(210)"/>
+      <use xlink:href="#sector" transform="rotate(240)"/>
+      <use xlink:href="#sector" transform="rotate(270)"/>
+      <use xlink:href="#sector" transform="rotate(300)"/>
+      <use xlink:href="#sector" transform="rotate(330)"/>
+    </g>
+
+    <!-- Outward-Projecting Constructivist Square Lattice -->
+    <g id="sqRing">
+      <rect x="-360" y="-360" width="720" height="720" fill="none" stroke="#c1272d" stroke-width="6"/>
+      <rect x="-348" y="-348" width="696" height="696" fill="none" stroke="#3ecfe0" stroke-width="2.5" transform="rotate(7.5)"/>
+      <rect x="-332" y="-332" width="664" height="664" fill="none" stroke="#c9a227" stroke-width="2" transform="rotate(15)"/>
+    </g>
+  </defs>
+
+  <!-- Square Canvas Ground -->
+  <rect x="-400" y="-400" width="800" height="800" fill="url(#voidBg)"/>
+
+  <!-- Outer Square Optical Illusion Lattice -->
+  <use xlink:href="#sqRing" transform="scale(1.06)"/>
+  <use xlink:href="#sqRing" transform="rotate(-15) scale(0.86)"/>
+  <use xlink:href="#sqRing" transform="rotate(-30) scale(0.68)"/>
+  <use xlink:href="#sqRing" transform="rotate(-45) scale(0.52)"/>
+  <use xlink:href="#sqRing" transform="rotate(-60) scale(0.38)"/>
+  <use xlink:href="#sqRing" transform="rotate(-75) scale(0.26)"/>
+
+  <!-- Counter-rotated Inner & Outer Phenakistoscope Neural-Pastry-Flower Wheels -->
+  <use xlink:href="#wheel12" transform="scale(1.0)"/>
+  <use xlink:href="#wheel12" transform="rotate(15) scale(0.64)" opacity="0.92"/>
+  <use xlink:href="#wheel12" transform="rotate(7.5) scale(0.36)" opacity="0.88"/>
+
+  <!-- Central Constructivist-Surrealist Rosette Core -->
+  <circle cx="0" cy="0" r="46" fill="#121315" stroke="#c9a227" stroke-width="3"/>
+  <polygon points="0,-38 11,-11 38,0 11,11 0,38 -11,11 -38,0 -11,-11" fill="#c1272d" stroke="#f0e7cd" stroke-width="1.5"/>
+  <polygon points="0,-26 8,-8 26,0 8,8 0,26 -8,8 -26,0 -8,-8" fill="#3ecfe0" transform="rotate(45)"/>
+  <circle cx="0" cy="0" r="9" fill="#f0e7cd" stroke="#121315" stroke-width="2"/>
+</svg>

@@ -1,0 +1,27 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+torchaudio
+git+https://github.com/huggingface/transformers.git
+accelerate>=1.0.0
+gradio>=5.49.1
+huggingface_hub>=0.30.0
+safetensors>=0.4.5
+datasets>=3.0.0
+peft>=0.14.0
+bitsandbytes>=0.46.1
+gguf>=0.10.0
+trl>=0.14.0
+optimum-quanto>=0.2.4
+compressed-tensors
+pytorch-optimizer>=3.4.0
+sentencepiece
+protobuf
+tiktoken
+einops
+psutil>=6.0.0
+pillow>=10.4.0
+imageio>=2.36.0
+imageio-ffmpeg>=0.5.1
+numpy>=1.26.0
+scipy

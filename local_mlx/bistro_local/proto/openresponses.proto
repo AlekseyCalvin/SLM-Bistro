@@ -1,0 +1,65 @@
+// gRPC face of the SLM Bistro API server. Open Responses (https://www.openresponses.org) defines HTTP and
+// WebSocket transports only; this service carries the same objects as google.protobuf.Struct, so every field,
+// event and error is the one the spec defines (JSON numbers arrive as doubles).
+//
+// Regenerate the Python stubs after a change (from local_mlx/):
+//   .venv/bin/python -m grpc_tools.protoc -I bistro_local/proto --python_out=bistro_local/proto \
+//     --grpc_python_out=bistro_local/proto bistro_local/proto/openresponses.proto
+// then make the generated import relative (see grpc_api.py).
+//
+// Auth: when the server has an API key, send it as `authorization: Bearer <key>` or `x-api-key: <key>` metadata.
+// Errors: the gRPC status (INVALID_ARGUMENT, NOT_FOUND, UNAUTHENTICATED, RESOURCE_EXHAUSTED, INTERNAL) plus the
+// Open Responses error object as JSON in the `openresponses-error` trailing metadata.
+syntax = "proto3";
+
+package bistro.openresponses.v1;
+
+import "google/protobuf/struct.proto";
+
+// A JSON object: a request body (CreateResponseBody, CompactResponseBody, a chat completion request) or a result
+// (ResponseResource, CompactResource, a deletion or a list).
+message Body {
+  google.protobuf.Struct body = 1;
+}
+
+message ResponseId {
+  string id = 1;
+}
+
+// One streaming event: `type` and `sequence_number` repeated from `data`, the whole event object.
+// For a chat completion stream `type` is "chat.completion.chunk" and `sequence_number` counts the chunks.
+message Event {
+  string type = 1;
+  int64 sequence_number = 2;
+  google.protobuf.Struct data = 3;
+}
+
+message Empty {}
+
+service Responses {
+  // POST /v1/responses without stream: the ResponseResource (or the queued one, with background: true).
+  rpc Create(Body) returns (Body);
+  // POST /v1/responses with stream: true. The last event is response.completed, response.incomplete or
+  // response.failed.
+  rpc CreateStream(Body) returns (stream Event);
+  // WebSocket mode: each request is a `response.create` message; turns run in order and `store: false`
+  // responses can be continued on this stream with previous_response_id.
+  rpc Session(stream Body) returns (stream Event);
+  // POST /v1/responses/compact: a CompactResource whose output holds a compaction item.
+  rpc Compact(Body) returns (Body);
+  rpc Get(ResponseId) returns (Body);
+  rpc Delete(ResponseId) returns (Body);
+  rpc Cancel(ResponseId) returns (Body);
+  rpc InputItems(ResponseId) returns (Body);
+}
+
+// POST /v1/chat/completions.
+service ChatCompletions {
+  rpc Create(Body) returns (Body);
+  rpc CreateStream(Body) returns (stream Event);
+}
+
+// GET /v1/models.
+service Models {
+  rpc List(Empty) returns (Body);
+}

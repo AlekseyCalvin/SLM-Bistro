@@ -1,0 +1,20 @@
+task: arc_challenge
+metadata:
+  title: "ARC Challenge"
+  info: "The harder half of the grade-school science questions."
+  source: "https://huggingface.co/datasets/allenai/ai2_arc"
+dataset_path: allenai/ai2_arc
+dataset_name: ARC-Challenge
+output_type: multiple_choice
+training_split: train
+validation_split: validation
+test_split: test
+doc_to_text: "Question: {{question}}\nAnswer:"
+doc_to_target: "{{choices.label.index(answerKey)}}"
+doc_to_choice: "{{choices.text}}"
+num_fewshot: 0
+metric_list:
+  - {metric: acc, aggregation: mean, higher_is_better: true}
+  - {metric: acc_norm, aggregation: mean, higher_is_better: true}
+bistro:
+  scorer: choice

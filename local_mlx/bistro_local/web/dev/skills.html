@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MANAGER Skills Dev Page</title>
+<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/frame.css">
+<link rel="stylesheet" href="/web/design.css">
+<link rel="stylesheet" href="/web/harness.css">
+<style>
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100dvh; overflow: hidden; padding: 0; }
+  .dev-bar { display: flex; align-items: center; gap: .5rem; padding: .45rem .9rem; background: var(--nx-panel2); border-bottom: 1px solid var(--nx-line2); }
+  .dev-bar span { font-family: var(--nx-bars); font-size: 1.1rem; letter-spacing: .16em; color: var(--nx-gilt); margin-right: .5rem; }
+  #dev-stage { min-height: 0; height: 100%; padding: 1rem 1.25rem; overflow: hidden; }
+</style>
+</head>
+<body>
+<div class="dev-bar">
+  <span>H6 SKILLS DEV PAGE</span>
+  <button type="button" class="b sm" id="btn-demo">Demo Data</button>
+  <button type="button" class="b sm" id="btn-live">Live RPC</button>
+</div>
+<main id="dev-stage"></main>
+<div id="layer" class="nx-layer"></div>
+<div id="tip" class="nx-tooltip" role="tooltip"></div>
+<div id="toasts" class="nx-toasts"></div>
+
+<script type="module">
+import { mountSkills } from '/web/js/skills_page.js';
+import { rpc } from '/web/js/rpc.js';
+
+const stage = document.getElementById('dev-stage');
+let scriptsAllowed = false;
+const DEMO = [
+  {
+    id: 'sk_three', name: 'threejs-scene',
+    description: 'One self-contained HTML file with a Three.js scene, written in a single reply.',
+    path: '/bistro_local/skills_bundled/threejs-scene/SKILL.md',
+    location: 'Bundled', valid: true, error: '', enabled: true, resources_count: 1, scripts_count: 1,
+    body: '## Scene Rules\n\nLoad Three.js in one `<script type="module">`.\n\n```js\nconst scene = new THREE.Scene();\n```',
+    files: [
+      { path: 'references/primitives.md', bytes: 412, is_script: false },
+      { path: 'scripts/validate.py', bytes: 198, is_script: true },
+    ],
+    fileContents: {
+      'references/primitives.md': '# Primitives\n\nUse BoxGeometry, CylinderGeometry, and SphereGeometry.',
+      'scripts/validate.py': 'import sys\nprint("Validated:", sys.argv[1:])\n',
+    },
+  },
+  {
+    id: 'sk_audit', name: 'repo-audit',
+    description: 'Audit repository imports and report unused dependencies.',
+    path: '/Users/example/.bistro_local/skills/repo-audit/SKILL.md',
+    location: 'Personal', valid: true, error: '', enabled: false, resources_count: 0, scripts_count: 0,
+    body: 'Scan `pyproject.toml` and compare with top-level imports.',
+    files: [],
+    fileContents: {},
+  },
+  {
+    id: 'sk_bad', name: 'Broken Skill',
+    description: '',
+    path: '/Users/example/project/.agents/skills/broken/SKILL.md',
+    location: 'Project · demo', valid: false, error: 'missing YAML frontmatter; description must contain 1–1024 characters',
+    enabled: false, resources_count: 0, scripts_count: 0,
+    body: 'Unstructured markdown without frontmatter.',
+    files: [],
+    fileContents: {},
+  },
+];
+
+async function mockRpc(name, args = {}, { onAsk } = {}) {
+  if (name === 'harness.skills.list') {
+    return { skills: DEMO.map(({ body, files, fileContents, ...row }) => ({ ...row })), scripts_allowed: scriptsAllowed, library_dir: '/Users/example/.bistro_local/skills' };
+  }
+  if (name === 'harness.skills.toggle') {
+    const s = DEMO.find(x => x.id === args.id);
+    if (!s) throw new Error('Not found');
+    s.enabled = !!args.enabled;
+    return { id: s.id, name: s.name, enabled: s.enabled, selected_count: DEMO.filter(x => x.enabled).length };
+  }
+  if (name === 'harness.skills.set_scripts') {
+    scriptsAllowed = !!args.allow;
+    return { scripts_allowed: scriptsAllowed };
+  }
+  if (name === 'harness.skills.read') {
+    const s = DEMO.find(x => x.id === args.id);
+    if (!s) throw new Error('Not found');
+    const { body, files, fileContents, ...row } = s;
+    return { skill: { ...row }, markdown: body, body, frontmatter: { name: s.name, description: s.description }, files, scripts_allowed: scriptsAllowed };
+  }
+  if (name === 'harness.skills.read_resource') {
+    const s = DEMO.find(x => x.id === args.id);
+    const content = s?.fileContents?.[args.path] || '';
+    return { id: args.id, path: args.path, content, bytes: content.length };
+  }
+  if (name === 'harness.skills.run_script') {
+    if (!scriptsAllowed) throw new Error('Script calls are turned off.');
+    const ans = await onAsk?.({ title: 'Run skill_script', summary: `${args.id}/${args.path}`, detail: JSON.stringify(args, null, 2), tool: 'skill_script' });
+    if (!ans?.allow) return { allowed: false, exit_code: null, timeout: false, output: 'Denied by user', truncated: false };
+    return { allowed: true, exit_code: 0, timeout: false, output: `Validated: [${args.arguments || ''}]`, truncated: false };
+  }
+  if (name === 'harness.skills.create') {
+    const slug = String(args.name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const created = {
+      id: 'sk_' + slug, name: slug, description: args.description,
+      path: `/Users/example/.bistro_local/skills/${slug}/SKILL.md`,
+      location: 'Personal', valid: true, error: '', enabled: !!args.enable,
+      resources_count: 0, scripts_count: 0, body: args.instructions, files: [], fileContents: {},
+    };
+    DEMO.push(created);
+    const { body, files, fileContents, ...row } = created;
+    return { skill: row, library_dir: '/Users/example/.bistro_local/skills' };
+  }
+  return {};
+}
+
+const qp = new URLSearchParams(location.search);
+const mode = qp.get('mode') || 'demo';
+const sc = { add() {} };
+document.getElementById('btn-demo').onclick = () => mountSkills(stage, sc, { rpcCall: mockRpc });
+document.getElementById('btn-live').onclick = () => mountSkills(stage, sc, { rpcCall: rpc });
+mountSkills(stage, sc, { rpcCall: mode === 'live' ? rpc : mockRpc });
+
+if (qp.get('measure') === '1') {
+  setTimeout(async () => {
+    const out = document.createElement('pre');
+    out.id = 'measure-out';
+    out.style.display = 'none';
+    document.body.append(out);
+    const page = stage.querySelector('.hx-sk-page');
+    const pr = page.getBoundingClientRect();
+    const list = stage.querySelector('.hx-sk-list');
+    const detail = stage.querySelector('.hx-sk-detail');
+    // Click first resource file to verify in-place viewer
+    stage.querySelector('.hx-sk-file-row')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const viewerVisible = !!stage.querySelector('.hx-sk-viewer');
+    // Click New skill to verify plain form (no JSON/YAML)
+    const newBtn = Array.from(stage.querySelectorAll('.hx-sk-head button')).find(b => b.textContent.trim() === 'New skill');
+    newBtn?.click();
+    await new Promise(r => setTimeout(r, 50));
+    const formFields = Array.from(stage.querySelectorAll('.hx-sk-form .hx-ag-label')).map(x => x.textContent.trim());
+    out.textContent = JSON.stringify({
+      viewport: { w: window.innerWidth, h: window.innerHeight },
+      pageOverflowX: page.scrollWidth > page.clientWidth + 1,
+      listOverflowX: list.scrollWidth > list.clientWidth + 1,
+      detailOverflowX: detail.scrollWidth > detail.clientWidth + 1,
+      rowCount: stage.querySelectorAll('.hx-sk-row').length,
+      switchesCount: stage.querySelectorAll('.hx-sk-row .hx-switch').length,
+      viewerVisible,
+      formFields,
+      pageRect: { w: +pr.width.toFixed(1), h: +pr.height.toFixed(1) },
+    });
+  }, 220);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,212 @@
+[
+ {
+  "fixture": "DeepSeek-V4-Flash-0731-mic",
+  "revision": "debcb348d850d526fa31d632133740289d46cc78",
+  "model_type": "deepseek_v4"
+ },
+ {
+  "fixture": "DeepSeek-V3.2-mic",
+  "revision": "372977f40db695ffc57cada5d7c0a9a693ff3891",
+  "model_type": "deepseek_v32"
+ },
+ {
+  "fixture": "DeepSeek-R1-mic",
+  "revision": "0b4af0f24209d0b08c9f5927a4e0db0ef17f6f9c",
+  "model_type": "deepseek_v3"
+ },
+ {
+  "fixture": "Qwen3.8-Flash-Next-mic",
+  "revision": "b4da362310a446aa849d2fba86f4976c03d82851",
+  "model_type": "qwen4_exp"
+ },
+ {
+  "fixture": "Qwen3.8-1.0B-A0.6B-mic",
+  "revision": "dcf43bb6ba7706928ae8fa4034278233bc0ed5d4",
+  "model_type": "qwen3_5_moe_text"
+ },
+ {
+  "fixture": "Qwen3.5-35B-A3B-mic",
+  "revision": "7a79f19b17752e5a713196d5026fc55460e892e9",
+  "model_type": "qwen3_5_moe"
+ },
+ {
+  "fixture": "Qwen3.5-0.8B-text-only-mic",
+  "revision": "19672a67c2514a1d9d148f9c4f4713520416d8c0",
+  "model_type": "qwen3_5_text"
+ },
+ {
+  "fixture": "Qwen3.5-0.8B-mic",
+  "revision": "5b46c7c35b35d7a7173ab5bc609d7f4054ac49e1",
+  "model_type": "qwen3_5"
+ },
+ {
+  "fixture": "Qwen3-Next-80B-A3B-Instruct-mic",
+  "revision": "7eb57dd61582f58fc530063458ea6b53fc2e21a9",
+  "model_type": "qwen3_next"
+ },
+ {
+  "fixture": "Qwen3-30B-A3B-mic",
+  "revision": "770fd1fa927f6e229fb86961c631c85d24350419",
+  "model_type": "qwen3_moe"
+ },
+ {
+  "fixture": "Qwen3-0.6B-mic",
+  "revision": "6d5e5c5e3e0f0c2e11e4bd0563aa620f97d910b8",
+  "model_type": "qwen3"
+ },
+ {
+  "fixture": "gpt_oss-mic",
+  "revision": "1798eb4c32fbd7fe8ee1ddfec868ec42d8014d6e",
+  "model_type": "gpt_oss"
+ },
+ {
+  "fixture": "GLM-5.3-mic",
+  "revision": "8bb6d5037e716b2649f4e9bbf2754b8056ee768e",
+  "model_type": "glm_moe_dsa"
+ },
+ {
+  "fixture": "GLM-5.3-Flash-mic",
+  "revision": "c33f62c5e6f8186b66c2b809d0f51089dabc1ef3",
+  "model_type": "glm5_next"
+ },
+ {
+  "fixture": "GLM-4.7-Flash-mic",
+  "revision": "bf0197e4604ed583a2ea215a9a23507abe4ea226",
+  "model_type": "glm4_moe_lite"
+ },
+ {
+  "fixture": "GLM-4.5-Air-mic",
+  "revision": "406cdbb55102205d647b6b9bf765d5e1190af25d",
+  "model_type": "glm4_moe"
+ },
+ {
+  "fixture": "Kimi-K2.5-mic",
+  "revision": "4296ee548f733b2a08a11e41b3c566b936b37840",
+  "model_type": "kimi_k25"
+ },
+ {
+  "fixture": "MiniMax-M2.5-mic",
+  "revision": "2b1474d75e0b4801540ae688b8bb5291f1e4c79e",
+  "model_type": "minimax_m2"
+ },
+ {
+  "fixture": "gemma-4-E2B-it-mic",
+  "revision": "fe97e3da5b90ce22ef834483b778e4b36a4a4b64",
+  "model_type": "gemma4"
+ },
+ {
+  "fixture": "gemma-4-12B-it-mic",
+  "revision": "6bd13d605b238e7b4424c3a4b6d1809a983fa46b",
+  "model_type": "gemma4_unified"
+ },
+ {
+  "fixture": "gemma3-mic",
+  "revision": "7987697a4ca53c8cb7217b7f82c891cf5e6ad09a",
+  "model_type": "gemma3"
+ },
+ {
+  "fixture": "LFM2.5-230M-Base-mic",
+  "revision": "b4b6bf237fc99c35393e724c344a7a5c19570b2f",
+  "model_type": "lfm2"
+ },
+ {
+  "fixture": "LFM2-8B-A1B-mic",
+  "revision": "4479cd8c72d867ec0a4a23229c53a4338e958403",
+  "model_type": "lfm2_moe"
+ },
+ {
+  "fixture": "granite-4.0-h-350m-mic",
+  "revision": "748ec0738c5f067a80ba31bf2098dc221ade44d7",
+  "model_type": "granitemoehybrid"
+ },
+ {
+  "fixture": "NVIDIA-Nemotron-3-Nano-4B-BF16-mic",
+  "revision": "2a3e985aa58f58d2eccf03d33d17c6be71c67592",
+  "model_type": "nemotron_h"
+ },
+ {
+  "fixture": "Falcon-H1-Tiny-90M-Instruct-mic",
+  "revision": "9cc09b5f17d49ee237134da2e15b766d318a2bcb",
+  "model_type": "falcon_h1"
+ },
+ {
+  "fixture": "Jamba-tiny-dev-mic",
+  "revision": "b8cc86e62b94e0954ab3ec0e27e7afd44c05c8f6",
+  "model_type": "jamba"
+ },
+ {
+  "fixture": "mamba-130m-hf-mic",
+  "revision": "ba38c62c9ee6a5a25dd257276ac3ff10972cbe83",
+  "model_type": "mamba"
+ },
+ {
+  "fixture": "Llama-4-Scout-17B-16E-Instruct-mic",
+  "revision": "67dbacbc6fa067eebe86ba54ccccb5d8a080d79d",
+  "model_type": "llama4"
+ },
+ {
+  "fixture": "Hy-MT2-30B-A3B-mic",
+  "revision": "d291d570bac6bf342fef707f4cf92b454a5485e0",
+  "model_type": "hy_v3"
+ },
+ {
+  "fixture": "Seed-OSS-36B-Instruct-mic",
+  "revision": "1bd339a683e12d3f96a09398d070ee481b0128e1",
+  "model_type": "seed_oss"
+ },
+ {
+  "fixture": "Olmo-3-7B-Instruct-mic",
+  "revision": "de37528c4569d7064a96dfbecd99724636780b1c",
+  "model_type": "olmo3"
+ },
+ {
+  "fixture": "SmolLM3-3B-mic",
+  "revision": "0ed8071a0921c3cfcd2dfd5ef21129db4a59969d",
+  "model_type": "smollm3"
+ },
+ {
+  "fixture": "ERNIE-4.5-21B-A3B-PT-mic",
+  "revision": "c085962bd205c8dff848ba10a107a172152e9666",
+  "model_type": "ernie4_5_moe"
+ },
+ {
+  "fixture": "Mixtral-8x7B-Instruct-v0.1-mic",
+  "revision": "ed591c0820aee87381af56f40e3b4fc364e49839",
+  "model_type": "mixtral"
+ },
+ {
+  "fixture": "Ministral-3-3B-Instruct-2512-mic",
+  "revision": "5a857a2f2abe5fe8f928dda08ee69996adac0a28",
+  "model_type": "mistral3"
+ },
+ {
+  "fixture": "llama-mic",
+  "revision": "2ee65547dbce768d277cfb2bd4380d3ce7231172",
+  "model_type": "llama"
+ },
+ {
+  "fixture": "flint-mic",
+  "revision": "a56aa27515ab52ecc0a9e4775146bdd777ddbfda",
+  "model_type": "flint"
+ },
+ {
+  "fixture": "Inkling-mic",
+  "revision": "c151a5bc079b177020d6756ab930da63d40c6fa4",
+  "model_type": "inkling_mm_model"
+ },
+ {
+  "fixture": "Beam-1.0-501B-A23B-mic",
+  "revision": "34ce73bdb1a109743cbc5eea6396eeb2b44ad19f",
+  "model_type": "beam"
+ },
+ {
+  "fixture": "Laguna-XS.2-mic",
+  "revision": "11f467c94a32f46fe6665b0d08829d4e28604ed2",
+  "model_type": "laguna"
+ },
+ {
+  "fixture": "Muse-Glimmer-30B-mic",
+  "revision": "32dd47cfb1c761bb5d5cd4468273affe32f868f1",
+  "model_type": "muse_glimmer"
+ }
+]

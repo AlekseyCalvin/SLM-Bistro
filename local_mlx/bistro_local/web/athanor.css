@@ -1,0 +1,79 @@
+/* ATHANOR · MERGE & WEIGHTS: panel fitting, weight map, and run comparison. Colours and type stay the frame's. */
+.nx-mod.ath { --insp: min(46rem, 48vw); }
+
+.ath .nx-insp-b { display: flex; flex-direction: column; padding: .42rem .72rem; }
+.ath .sl-pane:not(.off) { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ath .ath-sec { display: flex; flex-direction: column; gap: .34rem; min-height: 0; }
+.ath .ath-sec-map { flex: 1 1 auto; min-height: 0; }
+
+/* Compact two/three-column groups without collapsing label clearance */
+.ath .f { gap: .16rem; }
+.ath .nx-grid { gap: .34rem .55rem; }
+.ath .ath-g3 .nx-grid.c2 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ath .ath-shared-box .nx-grid.c2 { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: end; }
+.ath .nx-insp .in, .ath .nx-insp .sel, .ath .nx-insp .nx-combo-btn { padding-top: .24rem; padding-bottom: .24rem; }
+
+/* Textareas: override the frame's 11.6em floor while preserving manual drag-resize */
+.ath .nx-insp .ta { min-height: 2.3em; padding: .24rem .45rem; line-height: 1.32; }
+.ath .ath-prog-box .ta { height: 4.8em; }
+.ath .ath-goal-box .ta { height: 3.6em; }
+.ath .ath-prompts { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: .4rem .55rem; align-items: start; }
+.ath .ath-prompts.with-len { grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr) 10.4rem; }
+.ath .ath-prompts.with-len .f-n, .ath .ath-agent-nums .f-n { white-space: nowrap; }
+.ath .ath-prompts .ta { height: 2.7em; min-height: 2.7em; }
+.ath .ath-agent-top { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: .4rem .55rem; align-items: end; }
+.ath .ath-agent-top .nx-grid.c2 { grid-template-columns: minmax(0, 1fr); }
+.ath .ath-agent-goal { display: grid; grid-template-columns: minmax(0, 1fr) 13.6rem; gap: .4rem .55rem; align-items: start; }
+.ath .ath-agent-nums .nx-grid.c2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+
+/* Repeating row tables (Models, Layer ranges, Concepts) scroll inside their own box */
+.ath .ath-rows-box .fx-rows { max-height: clamp(7.2rem, 17vh, 11.2rem); overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; padding-right: 2px; gap: .2rem; }
+.ath .ath-rows-box .fx-r.head { position: sticky; top: 0; background: var(--nx-panel); z-index: 1; padding-bottom: 1px; }
+
+/* Inline validation strips for Plan & Program */
+.ath .ath-plan, .ath .ath-check { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-height: 1.55rem; }
+.ath .ath-plan .at-err, .ath .ath-check .at-err { flex: 1 1 14rem; min-width: 0; }
+
+/* Weight map */
+.ath .ath-map { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.ath .ath-map-in { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: .38rem; }
+.ath .ath-map-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem; }
+.ath .ath-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem; font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-sepia); }
+.ath .ath-leg { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+.ath .ath-map-scroll { flex: 1 1 auto; min-height: 5rem; overflow-y: auto; scrollbar-width: thin; border: 1px solid var(--nx-line2); padding: .35rem .45rem; background: var(--nx-well); }
+.ath .ath-grid { display: grid; gap: 2px; align-items: center; }
+.ath .ath-h { position: sticky; top: 0; z-index: 1; background: var(--nx-well); padding: 1px 0 3px; font-family: var(--nx-bars); font-size: .9rem; letter-spacing: .12em; color: var(--nx-ink-soft); text-align: center; }
+.ath .ath-l { font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-sepia); text-align: right; padding-right: .35rem; }
+.ath .ath-c { all: unset; display: block; box-sizing: border-box; width: 100%; cursor: pointer; height: 1.1rem; background: color-mix(in srgb, var(--nx-teal) calc(var(--w, .3) * 72%), #17181b); border: 1px solid #24262c; }
+.ath .ath-c:hover, .ath .ath-c:focus-visible { border-color: var(--nx-ink); }
+.ath .ath-c.none { background: transparent; border-color: #202227; cursor: default; }
+.ath .ath-c.on { border-color: var(--nx-vermilion); box-shadow: inset 0 0 0 1px var(--nx-vermilion); background: color-mix(in srgb, var(--nx-vermilion) calc(var(--w, .3) * 75%), #17181b); }
+.ath .ath-sw { display: inline-block; flex: none; width: 1.15rem; height: .85rem; pointer-events: none; cursor: default; }
+.ath .ath-map-inspect { flex: 0 0 auto; font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-ink-soft); border-top: 1px solid var(--nx-line2); padding-top: .28rem; overflow-wrap: anywhere; }
+
+/* Stage: compare rows, agent rounds, artifact card */
+.ath .ath-cmp { display: flex; flex-direction: column; gap: .6rem; }
+.ath .ath-row { display: flex; flex-direction: column; gap: .35rem; padding: .5rem .6rem; border: 1px solid var(--nx-line2); background: var(--nx-well); }
+.ath .ath-row-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem; }
+.ath .ath-q { flex: 1 1 12rem; min-width: 0; font-family: var(--nx-ui); font-size: 1rem; color: var(--nx-ink); overflow-wrap: anywhere; }
+.ath .ath-kl { font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-gilt); margin-left: auto; }
+.ath .ath-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .55rem; }
+.ath .ath-col { display: flex; flex-direction: column; gap: .2rem; min-width: 0; padding: .35rem .5rem; border-left: 2px solid var(--nx-line); background: #121316; }
+.ath .ath-col.changed { border-left-color: var(--nx-teal); }
+.ath .ath-ans { font-family: var(--nx-ui); font-size: 1rem; line-height: 1.42; color: var(--nx-ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9.5em; overflow-y: auto; scrollbar-width: thin; }
+.ath .ath-col.changed .ath-ans { color: var(--nx-ink); }
+.ath .ath-round { border: 1px solid var(--nx-line2); padding: .4rem .6rem; margin-bottom: .4rem; }
+.ath .ath-round summary { cursor: pointer; font-family: var(--nx-mono); font-size: 1rem; color: var(--nx-ink-soft); }
+.ath .ath-prog, .ath .at-log { font-family: var(--nx-mono); font-size: 1rem; white-space: pre-wrap; color: var(--nx-ink); background: #121316; border: 1px solid var(--nx-line2); padding: .5rem .6rem; margin: .4rem 0; }
+.ath .ath-out .at-kv { margin: .35rem 0; }
+.ath .ath-out .at-row { margin-top: .45rem; }
+
+@media (max-width: 960px) {
+  .ath .ath-prompts, .ath .ath-prompts.with-len, .ath .ath-agent-goal, .ath .ath-pair { grid-template-columns: minmax(0, 1fr); }
+  .ath .ath-g3 .nx-grid.c2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+@media (max-width: 768px) {
+  .nx-mod.ath { --insp: 100%; }
+  .ath .nx-insp-b { height: auto; }
+  .ath .ath-g3 .nx-grid.c2, .ath .ath-agent-nums .nx-grid.c2 { grid-template-columns: minmax(0, 1fr); }
+}
