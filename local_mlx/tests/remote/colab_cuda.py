@@ -31,7 +31,8 @@ def main():
     ledger = Path(os.environ.get("BISTRO_SETTINGS_DIR", Path.home() / ".bistro_local")) / "compute.json"
     with TemporaryDirectory(prefix="bistro-colab-check-") as scratch:
         os.environ.update(BISTRO_SETTINGS_DIR=scratch, BISTRO_LOCAL_ROOT=scratch + "/data",
-                          BISTRO_FAST_DIR=scratch + "/fast", BISTRO_LLAMACPP_PORT="7888")
+                          BISTRO_FAST_DIR=scratch + "/fast", BISTRO_WORK_DIR=scratch + "/work",
+                          BISTRO_LLAMACPP_PORT="7888")
         try:
             check(args, ledger)
         except Exception as exc:
