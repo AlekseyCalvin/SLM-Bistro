@@ -26,8 +26,10 @@ def runpod() -> int:
 
 
 def colab() -> int:
+    from ..colab_transport import helper_command
+
     print("Colab signs in through Google in your browser; this shows your compute-unit balance once it is done.")
-    return subprocess.run(["colab", "usage"]).returncode
+    return subprocess.run(helper_command("cli", "usage")).returncode
 
 
 def hf() -> int:

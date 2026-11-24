@@ -307,8 +307,18 @@ memory events are described under Training core. They run in killable children, 
   loads missing experts into the lowest-priority slots (LCP: frequency × 0.25^(age / 128), mlx-moe), and runs the
   switch layer on slot indices. At decode sizes, the next layers' routers (as many as Read-ahead) applied to this
   layer's input predict their experts, which are read while the GPU works (Speculating Experts, training-free). A
-  chunk that needs more experts than there are slots (prefill) runs in groups of `slots` experts. Outputs match the
-  resident model's: same greedy tokens, logits within 1e-6 (batched expert kernels round differently). Experts are
+  chunk that needs more experts than there are slots (prefill) runs in groups of `slots` experts. Every cached call,
+  whole or grouped, takes the kernels the resident call would (`offload.same_kernel`, `exact_call`, `whole_call`).
+  MLX computes each (token, expert) pair alone unless the call is sorted, which mlx-lm does from 64 pairs. A sorted
+  call over plain weights then batches at once, while a sorted call over quantized weights batches only from 4 pairs
+  per expert row of the bank (MLX 0.32, measured 2026-11-23). Within either kernel a pair's output does not depend
+  on the call's other pairs or on the bank's size. A cache bank has `slots` rows, not the model's expert count, so
+  it crosses the batching start elsewhere: each call is padded with copies of its first pair or split, per
+  projection, to land on the resident call's side. Unmatched, OLMoE's prefill logits moved by up to 1.2 and greedy
+  output left the resident model's at token 90 (16 slots, 2026-11-22). `tests/kernels/test_expert_kernels.py`
+  checks the rule on the installed MLX, so an upgrade that moves it fails there. The pooled bank's calls use the same
+  helpers. Outputs match the resident model's: same greedy tokens; OLMoE's and Ling's grouped prefill logits
+  bit-identical; the synthetic check after a slot resize within 8.3e-7. Experts are
   read straight from the checkpoint shards, stacked (`switch_mlp.*`) or one tensor per expert (`experts.{e}.*`,
   which mlx-lm stacks on load; Mixtral's `w1` / `w2` / `w3` included), when shapes, dtypes and values (checked on the
   first MoE layer) match; otherwise each layer is copied once to the stream tier (the root when the fast folder's
@@ -550,20 +560,112 @@ and agents (`ops.py`). Stdlib only in the host; frameworks load in the job proce
 
 ## Remote machines
 
-`train/remote.py` bundles Bistro's code (0.3 MB, no UI) with the job and the local library versions, then runs the
-same `python -m bistro_local.train run` there. Verified 2026-11-08: RunPod RTX A5000, 81 s end to end, ≈ $0.006;
-Colab CPU, 10 steps.
+The Menu's **Setup → Backend** and ATELIER's **Runs on** open dedicated Colab and RunPod pickers. Choose an offer,
+preview the reservation, start it, then select the ready machine for the requested workload. The picker also
+releases the exact session. It collects missing Colab unit and price settings before previewing a paid reservation.
+A remote session overrides the previous backend or training target until release, when the picker restores that
+choice and names it. **MANAGER → Compute** holds the shared caps, default Colab idle limit and ledger. MANAGER's
+**Hardware** holds local runtime controls and **Cache** holds the prompt-reuse and sliding-window switches.
+`lean/server.py` registers the page routes at startup. `compute_remote.py` owns leases, meter readings and release.
+Its detached Colab watchdog applies the time and idle limits after the app closes or its settings folder is lost.
 
-- **RunPod**: Secure cloud (community pods lack a public SSH port), official template `runpod-torch-v280` (a custom
-  image tag waited > 7 min for its pull). `pod get` reports the container and SSH address minutes before `ssh info`
-  and `pod list` do. Ubuntu 24.04's Python is externally managed: the setup sets `PIP_BREAK_SYSTEM_PACKAGES` and pins
-  the image's CUDA torch with a constraint. The pod removes itself after the time limit if the app is gone.
-- **Colab**: one long `colab exec` dies on "Connection was lost", so the run is detached on the VM and read back
-  with short polls (`POLL`). Colab ships torchao 0.10, which current transformers refuses at import: the setup drops
-  it. The VM calls `runtime.unassign()` 20 minutes after the run ends, or at the time limit.
-- A remote run's own `done` is held back until the adapter is home, so `status` reads done only then.
-- Before paying for a pod, unpack a bundle and run it from its own code (`env -i`, `PYTHONPATH=<bundle>/code`): that
-  catches modules the bundle leaves out, as `bistro_local.dual` and `bistro.ui` were.
+**Sign in with Google** reuses the installed Colab CLI's Keychain credentials or existing Google ADC. For first consent, the CLI's
+OAuth flow opens in the system browser and the picker accepts the one-time code Google displays. The CLI owns
+exchange and credential storage. Bistro keeps the sign-in URL and tokens off the page and out of its logs.
+The account view uses Google's `v1/user-info` with a fallback to the raw consumer CCU response when the CLI's
+OAuth project cannot use that API. Both are filtered to account status, rate, quota and eligible hardware.
+Existing assignments are refreshed on open and exact releases are checked against the assignment list. The
+allocation request hash, deadlines and credential source go in a private watchdog record outside the settings
+folder before the request. Bistro waits for the watchdog to acknowledge that record before allocating. The
+provider endpoint is recorded there before the CLI saves its runtime receipt. If that first receipt is still
+pending, release looks up the exact allocation request hash. Allocate and release share a lock in the watchdog
+directory that the operating system releases when a helper exits. If the app ledger becomes unreadable, the
+watchdog uses its last recorded activity and deadlines and confirms release without recreating the settings folder.
+Free runtimes and TPUs open in Colab's notebook. Paid CPU and GPU runtimes prepare Bistro's inference and
+training workers on demand, using the packages already on the image where possible.
+
+New Colab sessions default to 13 idle minutes. The picker accepts a whole-minute override between 1 and 90.
+Release comes at the idle limit or the hard session deadline, whichever comes first. A starting allocation
+also expires at the idle limit if it never becomes ready. Active inference and
+training operations hold an activity lease. For notebook sessions the watchdog uses the kernel's reported busy
+state. Reading resource counters or querying accounts, spend and status does not extend the idle limit.
+
+The masthead subscribes to `remote_machine` on `/api/state`. The host samples resource counters separately from the
+budget loop. The Colab profile reads `/api/colab/resources`, using the Jupyter client's bearer and proxy headers,
+and the CLI library reads the account's consumption endpoint. A transient empty GPU sample keeps the previous
+GPU identity and memory reading. GPU utilization is the provider's fraction of active time in the sample. The
+startup fallback reads Linux and GPU counters through a reusable kernel connection. RunPod samples its machine over SSH.
+The masthead fits the readout into the unoccupied space around the wordmark and right-hand controls without
+changing their layout. It uses the local telemetry font size. At widths where only a compact status fits, the
+same button opens the full readings and controls for that session. The disk reading is for the runtime's root
+filesystem. The ledger starts with the account debit
+and integrates the sampled rate between readings. When the provider debit arrives late, it retains the preceding
+estimate so the readout can advance without resetting. Dollars use the same estimated units and the saved unit
+price. [Colab resource handler](../colabtools-main/google/colab/_serverextension/_handlers.py) ·
+[Resource counters](../colabtools-main/google/colab/_serverextension/_resource_monitor.py).
+
+### Colab transport measurements, 2026-11-22
+
+CLI 0.7.5 opens a Jupyter WebSocket for each `exec` and runs a working-directory cell before the requested
+cell. Bistro keeps the installed CLI's Jupyter client connected using `colab_transport.py`. The helper uses the
+CLI's authenticated session store and refreshes the connection on token renewal. Dropping it closes the client
+channels and leaves the kernel running. Bistro disables CLI 0.7.5's debug logging and avoids storing the application
+cells in CLI or Jupyter execution history. Allocation uses Google's CLI client. Training artifacts stream from
+the runtime, with a bounded Contents download fallback. Bistro verifies their size and hash before extraction
+and registration. Release uses the
+same CLI client to shut down the kernel and unassign the exact endpoint, then verifies it is gone.
+The initial CLI comparison used 0.7.5. The final L4 cold and warm load check used the approved CLI 0.8.0.
+[CLI runtime](../google-colab-cli-main/src/colab_cli/runtime.py) ·
+[CLI execution](../google-colab-cli-main/src/colab_cli/commands/execution.py) ·
+[Google's VS Code connector](https://github.com/googlecolab/colab-vscode).
+
+Each route sent a short request five times after attach, then delivered eight records flushed 180 ms apart.
+CLI and Jupyter execution shared an L4. The SSH and Comm probes used separate L4 assignments, so absolute
+latencies across those assignments include network and host variation. All timings are from the Mac.
+
+| Route | First execution or setup | Warm median | First of eight records | Recovery |
+|---|---:|---:|---:|---|
+| Fresh `colab exec` | 733 ms | 731 ms | 621 ms | 734 ms for the next fresh process |
+| Persistent Jupyter execution and IOPub | 487 ms | 76 ms | 75 ms | 4.53 s for the next ping after killing the helper |
+| OpenSSH over Colab WebSocket and loopback HTTP | 195 ms to start the server, then 2.39 s to first HTTP reply | 182 ms | 184 ms | 2.86 s to open a new tunnel and get the first reply |
+| Jupyter Comm target and custom reply | 8.65 s to attach and register the target, then 182 ms for the first ping | 188 ms | 189 ms | 1.72 s to the first new ping; the old reply stream had no replay for the new socket |
+
+All four delivered the timed records incrementally. The persistent Jupyter execution route had the fastest warm
+requests and first record in these samples. The SSH route works with a supported key and an enabled tunnel.
+The direct control-plane variant shares the same Jupyter data path. On CLI 0.8.0 the billing endpoint took a
+126 ms warm median over the reused HTTP client, versus 718 ms for fresh `colab usage` processes (five each).
+Allocation and teardown keep the CLI's broker operations, including its session-store bookkeeping.
+Google's CLI documents that some assignments return HTTP 404 and that SSH concurrency may be limited. Those
+provider conditions and hour-long token expiry were reviewed in source; the billed comparisons stayed within
+ten-minute limits. A cross-host gateway would still proxy the same kernel protocol. The Colab notebook port APIs
+and colab-mcp depend on a browser frontend. The local-runtime mode connects Colab's frontend to hardware you
+already control. [SSH access](../colab_docs/06_ssh_access.md) ·
+[Jupyter Comm protocol](https://jupyter-client.readthedocs.io/en/stable/messaging.html#custom-messages) ·
+[Colab's notebook port APIs](../colabtools-main/google/colab/output/_util.py) ·
+[colab-mcp](https://github.com/googlecolab/colab-mcp) ·
+[Colab local runtimes](https://research.google.com/colaboratory/local-runtimes.html).
+
+Inference keeps a detached worker with a request ID, cancellation marker and append-only event file per request.
+Jupyter executes bounded reads that flush new chunks over IOPub. On a drop the next read starts at the last
+delivered byte and the model continues on the VM. A one-second read window leaves regular opportunities for
+cancellation. On SmolLM2-135M-Instruct with the K8/V4 cache, a fresh L4 was ready 5.4 s after Start and load took
+57.75 s, including model retrieval and initialization. The earlier broad-install baseline took 181 s, with
+provider and cache conditions from a separate run. The live image had Transformers 5.22.1 and required zero wheel
+installs for this load. The test disconnected after its first text chunk at 753 ms and received the remaining
+chunks at 2.754 s. Their concatenation matched the final response (22 tokens, 15.8 tok/s on the VM). The resource
+endpoint returned GPU memory, RAM and disk while a separate kernel cell was still running. Colab reported zero
+active assignments after each run. In a separate uninterrupted run, the fresh load took 44.51 s and a 2,048-token
+context reload on the same worker took 1.56 s. The latter reused the installed image and the warm checkpoint.
+The uninterrupted run delivered 17 chunks from 0.739 to 2.035 s and ended at 22 tokens (15.6 tok/s on the VM).
+
+`remote_env.py` derives dependency requirements from the load settings/checkpoint or the training spec and
+installs required wheels only when absent or below the feature's floor. Constraints retain the image's torch,
+torchvision, torchaudio and NumPy. The tested image used torch 2.14.1+cu130 and carried an incompatible torchao
+0.10 add-on, which setup removed before import. The worker's unpacked code, installed libraries and model cache
+survive subsequent loads on its session. `train/remote.py` bundles the same trainer with its job and returns the
+adapter before the local job emits `done`. RunPod uses its existing Secure Cloud template and SSH path. Its last
+live training receipt was an RTX A5000 run on 2026-11-08 (81 s, about $0.006). The Colab CPU baseline ran ten steps.
+Before a paid test, unpack the bundle and run it from its own code using a clean environment.
 
 ## Terminal and operator API
 

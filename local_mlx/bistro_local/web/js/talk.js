@@ -203,7 +203,7 @@ function formatLoadStateLine(loadTopic, status, facts, chosenRepo) {
   }
   if (status?.loaded) {
     const bits = ['Loaded'];
-    const bk = status.backend ? String(status.backend).toUpperCase() : '';
+    const bk = status.remote?.label || (status.remote ? status.remote.device || 'Remote machine' : String(status.backend || '').toUpperCase());
     const pr = status.precision ? String(status.precision) : '';
     if (bk && !(pr && pr.toUpperCase().startsWith(bk))) bits.push(bk);
     if (pr) bits.push(pr);

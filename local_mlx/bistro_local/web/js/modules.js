@@ -4,7 +4,8 @@ import { field, control } from './controls.js';
 import { UI, NATIVE, toast } from './ui.js';
 import { precisionPanel, modelDialog, startPrecision } from './modules/precision.js';
 import { findDialog, libraryPanel } from './modules/library.js';
-import { computePanel, cachePanel } from './modules/manager.js';
+import { hardwarePanel, cachePanel } from './modules/manager.js';
+import { mountComputeAccount } from './compute.js';
 import { mountSkills } from './skills_page.js';
 import { mountLibraryRoots } from './storage_panel.js';
 function foldersPanel(items) {
@@ -74,7 +75,8 @@ export function installModules() {
   const folderItems = folders.flatMap(p => p.items);
   NATIVE.manager = [...(NATIVE.manager || []),
     { key: 'p7-library', title: 'Library', replace: 'Library', build: libraryPanel },
-    { key: 'p7-compute', title: 'Compute', replace: 'Compute', build: computePanel },
+    { key: 'p7-compute', title: 'Compute', replace: 'Compute', build: mountComputeAccount },
+    { key: 'p7-hardware', title: 'Hardware', before: 'Runtimes', build: hardwarePanel },
     { key: 'p7-cache', title: 'Cache', replace: 'Cache', build: cachePanel },
     { key: 'p7-skills', title: 'Skills', replace: 'Skills', hint: 'Discover, enable, read, create and run agent skills', build: mountSkills },
     { key: 'p7-folders', title: 'Folders', replace: 'Folders', hint: 'The library folder, the space to keep free on its disk, and where each kind of file goes', build: foldersPanel(folderItems) },

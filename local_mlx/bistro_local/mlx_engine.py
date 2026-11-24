@@ -488,7 +488,9 @@ class MLXEngine:
             model_config["rope_scaling"] = {"type": rope_mode, "rope_type": rope_mode, "factor": float(rope_factor),
                                             "original_max_position_embeddings": cfg.get("max_position_embeddings", 4096)}
         from .progress import stage
+        from . import mlx_compat
         stage("build")
+        mlx_compat.install(cfg)
         model, config = load_model(snap, lazy=True, model_config=model_config, trust_remote_code=True)
         if adapter_path:
             if adapter_path.startswith("mix:"):
@@ -513,7 +515,6 @@ class MLXEngine:
         if (q != "none" or artifact_precision) and not stored_q and not adapter_path:
             from .quantized_artifacts import mlx_save
             source_snap = snap
-            from . import paths
             from .quant_store import destination
             from .quantized_artifacts import source_stamp
             out = paths.quantized_destination(destination(artifact_source or repo_id, artifact_precision or q,

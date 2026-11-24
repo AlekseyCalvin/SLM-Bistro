@@ -244,7 +244,9 @@ body { font-family: var(--nx-ui); font-size: 1rem; font-size-adjust: none; }
 .jf-n, .jf-tool { font-family: var(--nx-ui); font-size: 1rem; font-size-adjust: .5; }
 #mast .nx-ico-t, .nx-ico-t { font-size: .9rem !important; }
 #mast .nx-voyage, .nx-voyage { font-size: .9rem !important; }
-#telem .nx-telem-bar, #telem .nx-t-pill, #telem .nx-t-model, #telem .nx-t-item, #telem .nx-t-sep { font-size: .9rem !important; }
+:root { --nx-telemetry-size: .9rem; }
+#telem .nx-telem-bar, #telem .nx-t-pill, #telem .nx-t-model, #telem .nx-t-item, #telem .nx-t-sep,
+#mast .nx-remote-status { font-size: var(--nx-telemetry-size) !important; }
 .html-out, .html-out p, .html-out li, .html-out td, .html-out th, .html-out a, .html-out h4 { font-size: 1rem !important; }
 .html-out .nx-dim, .html-out small, .html-out code { font-size: .9rem !important; }
 .chip-btn.b { font-family: var(--nx-mono); font-size: 1rem; font-size-adjust: none; letter-spacing: 0; text-transform: none; }
@@ -316,3 +318,44 @@ body .nx-mod.at4 .a-grip::before { content: ""; position: absolute; left: 50%; t
 body .nx-mod.at4 .a-grip::after { content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 2px; height: 2.6rem; background: var(--nx-vermilion); transition: background .12s, height .12s; }
 body .nx-mod.at4 .a-grip:hover::before, body .nx-mod.at4 .a-grip:focus-visible::before { background: rgba(193,39,45,.85); }
 body .nx-mod.at4 .a-grip:hover::after, body .nx-mod.at4 .a-grip:focus-visible::after { background: var(--nx-rubric); height: 4.5rem; }
+.nx-remote-telem { position: absolute; z-index: 2; inline-size: max-content; visibility: hidden; }
+#mast .nx-remote-status { inline-size: max-content; box-sizing: border-box; margin: 0;
+  display: grid; padding: .2rem .35rem !important; cursor: pointer;
+  text-align: left; line-height: 1.16; }
+#mast .nx-remote-status[hidden] { display: none; }
+#mast .nx-remote-status:is(:hover, :focus-visible) { border-color: var(--nx-gilt); }
+.nx-remote-full, .nx-remote-summary, .nx-remote-dot { display: none; }
+[data-view="full"] .nx-remote-full, :is([data-view="compact"], [data-view="short"]) .nx-remote-summary {
+  display: grid; gap: .12rem;
+}
+#mast [data-view="compact"] .nx-remote-status { padding-block: .1rem !important; line-height: 1.02; }
+[data-view="compact"] .nx-remote-summary { row-gap: .03rem; }
+#mast [data-view="short"] .nx-remote-summary .tl-n { display: none; }
+#mast [data-view="full"] .nx-remote-status { padding-block: .1rem !important; line-height: 1.06; }
+.nx-remote-full .nx-remote-readings { row-gap: .05rem; }
+#mast [data-view="short"] .nx-remote-status { padding-inline: .2rem !important; }
+#mast [data-view="dot"] .nx-remote-status {
+  inline-size: 1.075rem; block-size: 1.5rem; place-items: center; padding: 0 !important;
+}
+[data-view="dot"] .nx-remote-dot { display: block; inline-size: .4rem; block-size: .4rem;
+  border-radius: 50%; background: var(--nx-teal); }
+.nx-remote-telem .tl-line { display: flex; justify-content: space-between; gap: .55rem; }
+.nx-remote-telem .tl-chip { color: var(--nx-gilt); }
+.nx-remote-telem .tl-name { color: var(--nx-teal); }
+.nx-remote-telem :is(.tl-seg, .nx-remote-summary) { white-space: nowrap; }
+.nx-remote-summary .tl-n { text-align: left; }
+.nx-remote-readings { display: grid; grid-template-columns: repeat(2, max-content); gap: .12rem .6rem; }
+.nx-remote-full .tl-seg:nth-child(2) { grid-area: 1 / 2; }
+.nx-remote-full .tl-seg:nth-child(3) { grid-area: 2 / 2; }
+.nx-remote-full .tl-seg:nth-child(4) { grid-area: 3 / 2; }
+.nx-remote-full .tl-seg:last-child { grid-column: 1 / -1; }
+.nx-remote-fields { display: grid; gap: .55rem; min-width: 0; }
+.nx-remote-fields[hidden] { display: none; }
+.nx-remote-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.dk-backend-options { display: flex; flex-direction: column; gap: .3rem; }
+.nx-remote-actions .b, .dk-backend-options > .b { white-space: nowrap; }
+.nx-remote-feedback { color: var(--nx-ink-soft); overflow-wrap: anywhere; }
+.nx-remote-feedback:empty { display: none; }
+@media (max-width: 29rem) {
+  .nx-remote-fields > .nx-remote-readings { grid-template-columns: max-content; }
+}

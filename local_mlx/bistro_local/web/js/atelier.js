@@ -17,6 +17,7 @@ import { arena } from './atelier/arena.js';
 import { parameter } from './atelier/params.js';
 import { requestLane } from './atelier/requests.js';
 import { runCharts, memoryChart } from './atelier/run_charts.js';
+import { machineButton, noteRestoredBackend, watchCompute } from './compute.js';
 const BASE = 900000, A = { cat: null, ids: {}, F: {}, method: 'sft', view: null, pin: '', info: null, roles: null, jobs: [], ev: [], offset: 0, job: null, jobSpec: null, check: null, components: null, facts: null, budget: null, lengths: null, optimizers: [], curves: null };
 const LIVE = new Set(['queued', 'start', 'running', 'load', 'data', 'train', 'stopping', 'provisioning', 'uploading', 'setup', 'downloading', 'preflight', 'validating']);
 const SECTIONS = [['method', 'Method', 'S'], ['model', 'Model', 'o'], ['data', 'Data', 'm'], ['steps', 'Steps', 'z'], ['optimizer', 'Optimizer', 'h'], ['output', 'Output', 'n']];
@@ -516,28 +517,37 @@ export async function mountAtelier() {
         optimizerSoon();
     }
     const refreshSoon = debounce(refresh, 40);
+    function budgetSummary(b) {
+        let room = `Available ${b.memory_kind} not reported`;
+        if (b.total_gb != null && b.other_gb != null) {
+            const free = b.total_gb - b.reserve_gb - b.other_gb - b.peak_gb;
+            room = free >= 0 ? `${free.toFixed(2)} GiB free after` : `${Math.abs(free).toFixed(2)} GiB over`;
+        } else if (b.total_gb != null) room = `${b.total_gb.toFixed(1)} GiB ${b.memory_kind} capacity · free unknown`;
+        return [`${b.peak_gb.toFixed(2)} GiB run`, room, b.basis].join(' · ');
+    }
     function openBudgetBreakdown() {
         const b = A.budget;
+        const title = b?.machine ? `${b.machine} · ${b.memory_kind} breakdown` : 'Memory breakdown';
         if (!b || b.peak_gb == null) {
-            popover(budgetHost, 'Memory breakdown', read('Choose a model with readable headers to inspect the memory breakdown.'), { width: 460 });
+            popover(budgetHost, title, read('Choose a model with readable headers to inspect the memory breakdown.'), { width: 460 });
             return;
         }
-        const free = b.total_gb - (b.reserve_gb || 0) - (b.other_gb || 0) - b.peak_gb;
         const dl = h('dl', { class: 'a-sheet' });
         for (const p of b.parts || [])
             dl.append(h('dt', null, p.label), h('dd', null, `${p.gb?.toFixed(3)} GiB${p.note ? ' · ' + p.note : ''}`));
         dl.append(
-            h('dt', null, 'Everything else running'), h('dd', null, `${(b.other_gb || 0).toFixed(3)} GiB`),
-            h('dt', null, 'OS reserve'), h('dd', null, `${(b.reserve_gb || 0).toFixed(3)} GiB`),
-            h('dt', null, 'Physical RAM'), h('dd', null, `${b.total_gb.toFixed(1)} GiB`),
+            h('dt', null, 'Everything else running'), h('dd', null, b.other_gb == null ? 'Not reported' : `${b.other_gb.toFixed(3)} GiB`),
+            h('dt', null, b.machine ? 'Reserve' : 'OS reserve'), h('dd', null, `${(b.reserve_gb || 0).toFixed(3)} GiB`),
+            h('dt', null, b.machine ? `Total ${b.memory_kind}` : 'Physical RAM'),
+            h('dd', null, b.total_gb == null ? 'Not reported' : `${b.total_gb.toFixed(1)} GiB`),
         );
         const notes = [
             b.error_pct != null ? `Calibration-set maximum error ${b.error_pct.toFixed(1)}%. ${b.error_basis || ''}` : '',
-            b.offload_note || '',
+            b.machine ? b.host_basis : '', b.offload_note || '',
             ...(b.warnings || []),
         ].filter(Boolean).join(' ');
-        popover(budgetHost, 'Memory breakdown', h('div', { class: 'a-page' },
-            values(`${b.peak_gb.toFixed(2)} GiB run · ${free >= 0 ? free.toFixed(2) + ' GiB free after' : Math.abs(free).toFixed(2) + ' GiB over'} · ${b.basis}`),
+        popover(budgetHost, title, h('div', { class: 'a-page' },
+            values(budgetSummary(b)),
             h('div', { class: 'a-scroll', style: { maxHeight: '22rem' } }, dl),
             notes ? read(notes) : null,
         ), { width: 540 });
@@ -555,24 +565,38 @@ export async function mountAtelier() {
                 return;
             }
             // Reference strata geometry expects the whole-machine peak; P2 supplies incremental run memory.
-            budget.set({ ...b, peak_gb: b.peak_gb + b.other_gb, error_pct: null, offload_gb: 0 });
-            const free = b.total_gb - (b.reserve_gb || 0) - (b.other_gb || 0) - b.peak_gb;
-            const freeText = free >= 0 ? `${free.toFixed(2)} GiB free after` : `${Math.abs(free).toFixed(2)} GiB over`;
-            budgetHost.querySelector('.st-sum').textContent = `${b.peak_gb.toFixed(2)} GiB run · ${freeText} · ${b.basis}`;
+            if (b.total_gb != null) budget.set({ ...b, peak_gb: b.peak_gb + (b.other_gb || 0), error_pct: null, offload_gb: 0 });
+            else budgetHost.querySelector('.st-segs').replaceChildren();
+            budgetHost.querySelector('.st-sum').textContent = budgetSummary(b);
             const amounts = [...b.parts, { label: 'Everything else running', gb: b.other_gb }, { label: 'OS reserve', gb: b.reserve_gb }];
             const cal = [b.error_pct != null ? `Calibration max error ${b.error_pct.toFixed(1)}%. ${b.error_basis || ''}` : '', b.offload_note || '', ...(b.warnings || [])].filter(Boolean).join(' ');
-            budgetHost.dataset.tipmd = amounts.map(p => `- **${p.label}**: ${p.gb?.toFixed(3)} GiB${p.note ? ' · ' + p.note : ''}`).join('\n') + (cal ? '\n\n' + cal : '');
-            budgetHost.dataset.tip = amounts.map(p => `${p.label}: ${p.gb?.toFixed(3)} GiB`).join('\n');
+            const quantity = gb => gb == null ? 'Not reported' : `${gb.toFixed(3)} GiB`;
+            budgetHost.dataset.tipmd = amounts.map(p => `- **${p.label}**: ${quantity(p.gb)}${p.note ? ' · ' + p.note : ''}`).join('\n') + (cal ? '\n\n' + cal : '');
+            budgetHost.dataset.tip = amounts.map(p => `${p.label}: ${quantity(p.gb)}`).join('\n');
             refreshSelection();
         },
         error(e) { budgetHost.querySelector('.st-sum').textContent = 'Budget unavailable: ' + fail(e); },
     });
+    let budgetCompute = null, budgetTarget;
     function budgetSoon() {
         const s = spec();
+        if (s.target !== budgetTarget) {
+            budgetTarget = s.target;
+            A.budget = null;
+            budgetHost.querySelector('.st-sum').textContent = 'Estimating memory for the selected machine…';
+            budgetHost.querySelector('.st-segs').replaceChildren();
+            delete budgetHost.dataset.tipmd;
+            budgetHost.dataset.tip = 'Memory parts and their sizes. Click for a full breakdown.';
+        }
         // Measured lengths are an input to the estimate. Its own response is
         // not: a budget redraw must never schedule another identical budget.
         const lengths = A.lengths ? { tokens: A.lengths.tokens, sample: A.lengths.sample } : null;
-        budgetRequest.set(s.model ? { spec: { ...s, lengths } } : null);
+        const session = budgetCompute?.sessions.find(row => s.target === `${row.provider}:session/${row.id}`);
+        const offer = budgetCompute?.offers.find(row => row.id === (session?.target || s.target));
+        const hw = session?.hardware;
+        const sample = session || offer ? [session?.state, offer?.memory_gb, hw?.device_total_bytes,
+            hw?.device_free_bytes, hw?.host_total_bytes, hw?.host_available_bytes] : null;
+        budgetRequest.set(s.model ? { spec: { ...s, lengths }, sample } : null);
         if (!s.model) {
             A.budget = null;
             budgetHost.querySelector('.st-sum').textContent = 'Choose a model to estimate memory.';
@@ -617,15 +641,32 @@ export async function mountAtelier() {
         const entries = [{ id: 'auto', name: 'Auto → ' + describe(resolve({ ...s, target: 'auto' }).t), framework: null }, ...(A.cat.targets.local || []), ...(A.cat.targets.remote || []).map(t => ({ ...t, framework: 'torch' }))];
         for (const b of panel.querySelectorAll('[data-target]'))
             b.setAttribute('aria-pressed', String(b.dataset.target === s.target));
-        if (targets.dataset.key === JSON.stringify([s.method, entries]))
+        const key = JSON.stringify([s.method, s.target, entries]);
+        if (targets.dataset.key === key)
             return;
-        targets.dataset.key = JSON.stringify([s.method, entries]);
+        targets.dataset.key = key;
         const local = entries.filter(t => !t.remote);
         targets.replaceChildren(...local.map(t => { const why = t.framework && !m.backends[t.framework] ? `${m.label} does not run on ${t.framework}.` : ''; return btn(t.id === 'auto' ? t.name : describe(t), () => put('target', t.id), 'tog', { 'data-target': t.id, 'aria-pressed': String(s.target === t.id), disabled: !!why, 'data-tip': why || t.name }); }));
-        const remote = entries.filter(t => t.remote);
-        if (remote.length) {
-            const selected = remote.find(t => t.id === s.target), choose = btn(selected ? describe(selected) : 'Remote device…', () => menu(choose, remote.map(t => ({ label: describe(t) + (t.price_hr ? ` · $${t.price_hr}/h` : ''), disabled: !m.backends.torch, run: () => put('target', t.id) }))), 'open');
-            choose.classList.add('a-remote-target'); targets.append(choose);
+        const selected = entries.find(t => t.remote && t.id === s.target);
+        const select = session => {
+            const previous = get(idOf('target')) || 'auto';
+            if (!previous.includes(':session/')) store('atelier.local-target', previous);
+            put('target', `${session.provider}:session/${session.id}`);
+        };
+        for (const provider of ['colab', 'runpod']) {
+            const current = selected?.remote === provider;
+            const choose = machineButton(select, { provider, selected: current,
+                label: current ? describe(selected) + '…' : undefined,
+                canUse: session => Boolean(m.backends.torch && session?.state === 'ready'),
+                async estimate(offer) {
+                    const s = spec();
+                    if (!s.model) return '';
+                    const b = await api('/api/train/budget', { spec: { ...s, target: offer.id } });
+                    return b.peak_gb == null ? '' : budgetSummary(b);
+                },
+            });
+            choose.classList.add('a-remote-target');
+            targets.append(choose);
         }
     }
     let splitsDataset = '';
@@ -1060,7 +1101,8 @@ export async function mountAtelier() {
         } if (f.key === 'optimizer') {
             optKey = '';
             put('optimizer_params', {});
-        } drawSample(); refreshSoon(); });
+        } if (f.key === 'target') budgetSoon();
+        drawSample(); refreshSoon(); });
     }
     const chooser = Object.keys(S.comps).find(k => S.comps[k].p?.elem_id === 'nx-model-chooser');
     let previousMenu = menuModel();
@@ -1091,6 +1133,21 @@ export async function mountAtelier() {
     } }));
     sc.add(effect(() => { const ws = topic('workspace').value, runtime = topic('runtime').value; A.runtime = runtime; runtimeFacts.dataset.runtime = runtime?.status || 'idle'; if (ws)
         A.workspace = ws; refreshSoon(); }));
+    sc.add(watchCompute(compute => {
+        if (disposed) return;
+        budgetCompute = compute;
+        A.cat.targets.remote = compute.targets;
+        const target = get(idOf('target'));
+        if (target?.includes(':session/') && compute.sessions.some(s => target === `${s.provider}:session/${s.id}` && s.state === 'stopped')) {
+            const previous = (A.cat.targets.local || []).find(t => t.id === store('atelier.local-target') && byId(spec().method).backends[t.framework]);
+            put('target', previous?.id || 'auto');
+            const label = previous ? describe(previous) : 'Auto';
+            noteRestoredBackend(target.split(':session/', 2)[1], label);
+            toast({ kind: 'ok', text: 'Runs on restored to ' + label });
+        }
+        drawTargets();
+        budgetSoon();
+    }));
     // Draft changes have no state topic yet; the existing page/operator bridge remains isolated to this view.
     let followTimer, draftDelay = 250;
     async function followDraft() { if (disposed)

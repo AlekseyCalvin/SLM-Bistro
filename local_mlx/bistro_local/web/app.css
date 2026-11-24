@@ -735,10 +735,10 @@ html.nx-calm *, html.nx-calm *::before, html.nx-calm *::after { animation-play-s
 #telem .tl-line { flex-wrap: nowrap !important; white-space: nowrap; overflow: hidden; column-gap: .5rem; row-gap: 0; font-size: .9rem !important; min-height: 1.867rem; }
 #telem .tl-seg { flex: none; }
 #telem .tl-seg b, #telem .tl-chip { color: var(--nx-gilt); font-weight: 600; }
-#telem .tl-n { display: inline-block; text-align: right; font-variant-numeric: tabular-nums; color: var(--nx-ink); }
-#telem .tl-backend { all: unset; cursor: pointer; flex: none; font-family: var(--nx-mono); font-size: .9rem; color: var(--nx-gilt);
+:is(#telem, .nx-remote-telem) .tl-n { display: inline-block; text-align: right; font-variant-numeric: tabular-nums; color: var(--nx-ink); }
+#telem .tl-backend { all: unset; cursor: pointer; flex: none; font: inherit; color: var(--nx-gilt);
   border: 1px solid var(--nx-gilt-dim, #5a4a1c); padding: 0 .4rem; line-height: 1.4; }
-#telem .tl-backend:hover, #telem .tl-backend:focus-visible { color: var(--nx-ink); border-color: var(--nx-gilt); }
+#telem .tl-backend:is(:hover, :focus-visible) { color: var(--nx-ink); border-color: var(--nx-gilt); }
 #telem .tl-model { flex: 1 1 auto; min-width: 4rem; overflow: hidden; text-overflow: ellipsis; color: var(--nx-teal); }
 #telem .tl-quant { color: var(--nx-ink-soft); }
 #telem .tl-act { flex: 0 1 auto; max-width: 42%; overflow: hidden; text-overflow: ellipsis; margin-left: auto; color: var(--nx-ink-soft); text-align: right; }

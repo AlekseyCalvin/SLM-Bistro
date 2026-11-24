@@ -31,7 +31,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
 
-from . import headroom, paths
+from . import headroom, mlx_compat, paths
 from .headroom import log_space
 
 MB, GB = 1 << 20, 1 << 30
@@ -391,6 +391,103 @@ def _switch_types() -> tuple:
     return tuple(c for c in (getattr(SL, "SwitchGLU", None), getattr(SL, "SwitchMLP", None)) if c is not None)
 
 
+_SORT_MIN: list = []
+
+
+def _sort_min() -> float:
+    """The pair count from which mlx-lm's switch layers sort their (token, expert) pairs and so take another matmul
+    kernel (`do_sort = indices.size >= 64`); inf when the wrapped classes do not state one plainly."""
+    if not _SORT_MIN:
+        import inspect
+        import math
+        import re
+        found: set[int] = set()
+        try:
+            for c in _switch_types():
+                found |= {int(n) for n in re.findall(r"indices\.size\s*>=\s*(\d+)", inspect.getsource(c.__call__))}
+        except (OSError, TypeError):
+            found = set()
+        _SORT_MIN.append(found.pop() if len(found) == 1 else math.inf)
+    return _SORT_MIN[0]
+
+
+def _projections(sw: nn.Module) -> list[nn.Module]:
+    return [m for m in sw.children().values()
+            if isinstance(m, nn.Module) and getattr(m, "weight", None) is not None and m.weight.ndim == 3]
+
+
+def _starts(sw: nn.Module, experts: int) -> list[float]:
+    """Per projection of switch layer `sw`, the pair count from which a call over a bank of `experts` weight rows
+    takes MLX's batched kernel (MLX 0.32, measured 2026-11-23): mlx-lm sorts the pairs from `_sort_min()`, and a
+    sorted call batches at once for plain weights (gather_mm) but only from 4 pairs per expert for quantized ones
+    (gather_qmm). Below its start a call computes each pair alone. Within either kernel a pair's output does not
+    depend on the call's other pairs or on the bank's size, so a cached call that takes the resident call's kernels
+    gives the resident call's bits (tests/kernels/test_expert_kernels.py checks all of this on the installed MLX)."""
+    from mlx_lm.models import switch_layers as SL
+    quantized = getattr(SL, "QuantizedSwitchLinear", ())
+    lo = max(_sort_min(), 16)
+    return [max(lo, 4 * experts) if isinstance(m, quantized) else lo for m in _projections(sw)]
+
+
+def _bank(sw: nn.Module) -> int:
+    return int(_projections(sw)[0].weight.shape[0])
+
+
+def same_kernel(sw: nn.Module, total: int, experts: int) -> bool:
+    """Whether a whole call of `total` pairs on the cached bank in `sw` takes the kernels the resident call over the
+    model's `experts` takes. A bank smaller or larger than the model crosses the batching start elsewhere: OLMoE at
+    16 slots (2026-11-22) left the resident greedy text at token 90 when they differed."""
+    if total < _sort_min():
+        return True
+    return [total >= t for t in _starts(sw, experts)] == [total >= t for t in _starts(sw, _bank(sw))]
+
+
+_MIXED_WARNED: list = []
+
+
+def exact_call(sw: nn.Module, call, xf: mx.array, rows: np.ndarray, slots: np.ndarray, total: int,
+               experts: int) -> mx.array:
+    """`call(x, indices)` of switch layer `sw` on some of one call's (token, expert) pairs: pair j is token row
+    rows[j] of xf through bank slot slots[j]; the whole call has `total` pairs over the model's `experts`. Each
+    piece runs at a size that takes the whole resident call's kernels (`_starts`): padded with copies of its first
+    pair, or split. Returns the pairs' outputs in order."""
+    import math
+    n = len(rows)
+    want = [total >= t for t in _starts(sw, experts)]
+    have = _starts(sw, _bank(sw))
+    lo = max([t for t, w in zip(have, want) if w], default=1)
+    hi = min([t for t, w in zip(have, want) if not w], default=math.inf)
+    if lo >= hi:   # projections of mixed precision over a small bank: no single call size gives every kernel
+        if not _MIXED_WARNED:
+            _MIXED_WARNED.append(True)
+            import warnings
+            warnings.warn("Expert cache: these mixed-precision experts cannot match the resident kernels exactly")
+        lo, hi = 1, math.inf
+    lo = int(lo)
+    step = n if n < hi else int(hi) - 1
+    out = []
+    for i in range(0, n, step):
+        r, s = rows[i:i + step], slots[i:i + step]
+        m = len(r)
+        if m < lo:
+            r = np.concatenate([r, np.full(lo - m, r[0], dtype=r.dtype)])
+            s = np.concatenate([s, np.full(lo - m, s[0], dtype=s.dtype)])
+        ys = call(xf[mx.array(r)], mx.array(s.astype(np.uint32))[:, None]).reshape(len(r), -1)
+        out.append(ys[:m] if len(r) > m else ys)
+    return out[0] if len(out) == 1 else mx.concatenate(out)
+
+
+def whole_call(sw: nn.Module, call, x: mx.array, slot_ids: np.ndarray, experts: int) -> mx.array:
+    """A whole switch call through the cached bank (`slot_ids` shaped like the call's indices), on the resident
+    call's kernels."""
+    if same_kernel(sw, slot_ids.size, experts):
+        return call(x, mx.array(slot_ids.astype(np.uint32)))
+    k = slot_ids.shape[-1]
+    flat = slot_ids.reshape(-1)
+    ys = exact_call(sw, call, x.reshape(-1, x.shape[-1]), np.arange(flat.size) // k, flat, flat.size, experts)
+    return ys.reshape(*slot_ids.shape, ys.shape[-1])
+
+
 def moe_switches(model) -> dict[int, list[tuple[str, nn.Module, nn.Module]]]:
     """Per block: (path inside the block, switch module, its parent) for every routed-expert layer."""
     types = _switch_types()
@@ -405,12 +502,71 @@ def moe_switches(model) -> dict[int, list[tuple[str, nn.Module, nn.Module]]]:
     return out
 
 
+class _NestedRouter:
+    """Adapter for structured MoE router modules (e.g. `bailing_hybrid.Gate` with `gate_proj`,
+    `bailing_moe_v3.BailingGate` with raw 2D `weight`, or DeepSeek `MoEGate`) so both legacy
+    and pooled caches get accurate router-ahead predictions."""
+
+    def __init__(self, mod, linear=None):
+        self.mod = mod
+        self.linear = linear
+
+    def __call__(self, x):
+        if self.linear is not None:
+            g = self.linear(x)
+        else:
+            w = getattr(self.mod, "weight")
+            g = x.astype(mx.float32) @ w.astype(mx.float32).T
+        bias = getattr(self.mod, "expert_bias", None)
+        if bias is None:
+            return g
+        gf = g.astype(mx.float32)
+        if getattr(self.mod, "score_function", "sigmoid") == "sigmoid":
+            return mx.sigmoid(gf) + bias
+        return mx.softmax(gf, axis=-1) + bias
+
+    def predict_topk(self, x, k: int):
+        try:
+            res = self.mod(x)
+            if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], mx.array):
+                inds = res[0]
+                if inds.ndim >= 1 and int(inds.shape[-1]) == int(k) and inds.dtype in (
+                    mx.int32, mx.uint32, mx.int64, mx.uint64,
+                ):
+                    return inds
+        except Exception:
+            pass
+        return mx.argpartition(-self(x), kth=k - 1, axis=-1)[..., :k]
+
+
+def _predict_topk(router, x, k: int):
+    if hasattr(router, "predict_topk"):
+        return router.predict_topk(x, k)
+    return mx.argpartition(-router(x), kth=k - 1, axis=-1)[..., :k]
+
+
 def _router(parent, E: int):
-    """The parent's Linear with E outputs (the gate), used to predict the next layer's experts."""
+    """The parent's router with E outputs (direct Linear, nested Gate with Linear, or Gate module
+    holding a raw 2D `[E, D]` weight such as `bailing_moe_v3.BailingGate`), used for router-ahead prefetch."""
     for _, m in parent.items():
         if isinstance(m, (nn.Linear, nn.QuantizedLinear)) and getattr(m, "weight", None) is not None \
                 and m.weight.shape[0] == E:
             return m
+    # Nested gate modules (bailing_hybrid.Gate, bailing_moe_v3.BailingGate, DeepSeek MoEGate)
+    for _, m in parent.items():
+        if not isinstance(m, nn.Module):
+            continue
+        gp = getattr(m, "gate_proj", None)
+        if isinstance(gp, (nn.Linear, nn.QuantizedLinear)) and getattr(gp, "weight", None) is not None \
+                and gp.weight.shape[0] == E:
+            return _NestedRouter(m, gp)
+        w = getattr(m, "weight", None)
+        if isinstance(w, mx.array) and w.ndim == 2 and int(w.shape[0]) == E:
+            return _NestedRouter(m, None)
+        for _, sub in m.named_modules():
+            if isinstance(sub, (nn.Linear, nn.QuantizedLinear)) and getattr(sub, "weight", None) is not None \
+                    and sub.weight.shape[0] == E:
+                return _NestedRouter(m, sub)
     return None
 
 
@@ -452,13 +608,20 @@ class Experts:
         self.ahead: list[Experts] = []    # the next layers whose experts this layer's input predicts
         self.hits = self.misses = self.prefetched = self.pf_used = 0
         self.read_bytes = 0
+        self.prof: dict[str, float] | None = None
 
     def expert_bytes(self) -> int:
         return sum(self.row.values())
 
-    def _settle(self, need: set):
+    def _settle(self, need: set, *, track_read: bool = False):
+        prof = self.prof if track_read else None
         for e, (s, futs) in list(self.pending.items()):
-            wait(futs)
+            if prof is not None:
+                t0 = time.perf_counter()
+                wait(futs)
+                prof["read_s"] += time.perf_counter() - t0
+            else:
+                wait(futs)
             if self.owner[s] == e:
                 self.lookup[e] = s
                 self.pf_used += e in need
@@ -479,32 +642,55 @@ class Experts:
         self.read_bytes += self.expert_bytes()
         return read_async([(self.views[n][s * r:(s + 1) * r],) + self.loc[n][e] for n, r in self.row.items()])
 
-    def ensure(self, ids: np.ndarray, counts: np.ndarray | None = None):
+    def ensure(self, ids: np.ndarray, counts: np.ndarray | None = None, *, is_decode: bool = False):
+        prof = self.prof if is_decode else None
+        t_start = time.perf_counter() if prof is not None else 0.0
+        r0 = prof["read_s"] if prof is not None else 0.0
         need = set(int(e) for e in ids)
-        self._settle(need)
+        self._settle(need, track_read=is_decode)
         miss = [e for e in need if self.lookup[e] < 0]
         self.hits += len(need) - len(miss)
         self.misses += len(miss)
         if miss:
             slots = self._victims(len(miss), need)
-            futs = []
-            for e, s in zip(miss, slots):
-                futs += self._load(e, s)
-            wait(futs)
+            if prof is not None:
+                t_io = time.perf_counter()
+                futs = []
+                for e, s in zip(miss, slots):
+                    futs += self._load(e, s)
+                wait(futs)
+                prof["read_s"] += time.perf_counter() - t_io
+            else:
+                futs = []
+                for e, s in zip(miss, slots):
+                    futs += self._load(e, s)
+                wait(futs)
             for e, s in zip(miss, slots):
                 self.lookup[e] = s
         self.step += 1
         idx = np.asarray(ids, np.int64)
         self.freq[idx] += 1 if counts is None else counts
         self.last[idx] = self.step
+        if prof is not None:
+            prof["plan_s"] += max(0.0, (time.perf_counter() - t_start) - (prof["read_s"] - r0))
 
-    def prefetch(self, ids: np.ndarray):
+    def prefetch(self, ids: np.ndarray, *, is_decode: bool = False):
+        prof = self.prof if is_decode else None
+        t0 = time.perf_counter() if prof is not None else 0.0
         cand = [int(e) for e in ids if self.lookup[int(e)] < 0 and int(e) not in self.pending]
         if not cand:
+            if prof is not None:
+                prof["plan_s"] += time.perf_counter() - t0
             return
-        for e, s in zip(cand, self._victims(len(cand), set(int(x) for x in ids))):
+        victims = self._victims(len(cand), set(int(x) for x in ids))
+        if prof is not None:
+            t1 = time.perf_counter()
+            prof["plan_s"] += t1 - t0
+        for e, s in zip(cand, victims):
             self.pending[e] = (s, self._load(e, s))
             self.prefetched += 1
+        if prof is not None:
+            prof["read_s"] += time.perf_counter() - t1
 
     def resize(self, cap: int, sw: nn.Module):
         """New slot tables of `cap` rows, keeping the highest-priority experts already loaded."""
@@ -546,20 +732,41 @@ def _switch_class(cls: type) -> type:
 
     def __call__(self, x, indices):
         C: Experts = self._bx
+        prof = C.prof
+        is_dec = bool(indices.size <= 64)
+        t0 = time.perf_counter() if (prof is not None and is_dec) else 0.0
         preds = []
-        if C.k and indices.size <= 64:   # decode-sized calls: the next layers' routers on this layer's input
+        if C.k and is_dec:   # decode-sized calls: the next layers' routers on this layer's input
             for T in C.ahead:
                 if T.router is not None:
-                    preds.append((T, mx.argpartition(-T.router(x), kth=C.k - 1, axis=-1)[..., :C.k]))
+                    preds.append((T, _predict_topk(T.router, x, C.k)))
         mx.eval([indices] + [p for _, p in preds])
+        if prof is not None and is_dec:
+            t1 = time.perf_counter()
+            prof["router_sync_s"] += t1 - t0
+            prof["decode_calls"] += 1
         ids = np.array(indices)
         C.k = int(ids.shape[-1])
         uniq, counts = np.unique(ids, return_counts=True)
+        if prof is not None and is_dec:
+            prof["plan_s"] += time.perf_counter() - t1
         if len(uniq) <= C.cap:
-            C.ensure(uniq, counts)
+            C.ensure(uniq, counts, is_decode=is_dec)
             for T, p in preds:
-                T.prefetch(np.unique(np.array(p)))
-            return super(new, self).__call__(x, mx.array(C.lookup[ids].astype(np.uint32)))
+                if prof is not None and is_dec:
+                    tp0 = time.perf_counter()
+                    pu = np.unique(np.array(p))
+                    prof["plan_s"] += time.perf_counter() - tp0
+                    T.prefetch(pu, is_decode=True)
+                else:
+                    T.prefetch(np.unique(np.array(p)))
+            ts0 = time.perf_counter() if (prof is not None and is_dec) else 0.0
+            out = whole_call(self, lambda a, b: super(new, self).__call__(a, b), x, C.lookup[ids], C.E)
+            if prof is not None and is_dec:
+                prof["switch_s"] += time.perf_counter() - ts0
+            return out
+        if prof is not None:
+            prof["prefill_calls"] += 1
         # more experts than slots (a prefill chunk): run the (token, expert) pairs in groups of `cap` experts
         k = ids.shape[-1]
         flat = ids.reshape(-1)
@@ -569,8 +776,8 @@ def _switch_class(cls: type) -> type:
             grp = uniq[g0:g0 + C.cap]
             C.ensure(grp, counts[g0:g0 + C.cap])
             sel = np.nonzero(np.isin(flat, grp))[0]
-            ys = super(new, self).__call__(xf[mx.array(sel // k)], mx.array(C.lookup[flat[sel]].astype(np.uint32))[:, None])
-            ys = ys.reshape(len(sel), -1)
+            ys = exact_call(self, lambda a, b: super(new, self).__call__(a, b), xf, sel // k, C.lookup[flat[sel]],
+                            flat.size, C.E)
             if y is None:
                 y = mx.zeros((flat.size, ys.shape[-1]), dtype=ys.dtype)
             y[mx.array(sel)] = ys
@@ -621,7 +828,10 @@ def expert_sources(model, snap: Path, files: Files, copy_dir: Path | None, sw_ma
             base = f"{prefix}{i}.{name.rsplit('.', 1)[0]}" if "." in name else f"{prefix}{i}"
             d = {}
             for n, v in params.items():
-                s = shard.get(f"{prefix}{i}.{name}.{n}")
+                key = f"{prefix}{i}.{name}.{n}"
+                s = shard.get(key)
+                if s is None:   # stored under another conversion's module names (mlx_compat.ALIASES)
+                    s = next((x for a in mlx_compat.stored_names(key) if (x := shard.get(a)) is not None), None)
                 if s is not None and s.shape == tuple(v.shape) and s.dtype == v.dtype:
                     d[n] = s
                     continue
@@ -738,9 +948,36 @@ class Offload:
         self.files = Files()
         self.streamer: Streamer | None = None
         self.experts: list[tuple[Experts, nn.Module]] = []
+        self._pooled_banks: list = []
+        self._io_pool = None
+        self.expert_mode = "legacy"
         self.src = ""
         self.drafted = self.accepted = 0
         self.last_rebalance = 0.0
+        self.prof: dict[str, float] | None = None
+
+    def reset_profile(self, enabled: bool = True) -> dict[str, float] | None:
+        """Enable/reset (or disable) lightweight per-token stage timing across legacy or pooled caches."""
+        p: dict[str, float] | None = (
+            {
+                "router_sync_s": 0.0,
+                "plan_s": 0.0,
+                "read_s": 0.0,
+                "switch_s": 0.0,
+                "decode_calls": 0.0,
+                "prefill_calls": 0.0,
+            }
+            if enabled
+            else None
+        )
+        self.prof = p
+        for C, _ in self.experts:
+            if hasattr(C, "prof"):
+                C.prof = p
+        for b in self._pooled_banks:
+            b.prof = p
+            b.directory.prof = p
+        return p
 
     # dense
     def install_layers(self, snap: Path, copy_dir: Path, n_resident: int, depth: int, tokenizer=None, probe=True):
@@ -777,7 +1014,20 @@ class Offload:
 
     # MoE
     def install_experts(self, snap: Path, copy_dir: Path | None, capacity: int, predict: bool = True, srcs=None,
-                        depth: int = 1):
+                        depth: int = 1, mode: str | None = None, conveyor_slots: int = 8, forced_window: int = 0,
+                        force_direct_io: bool | None = None):
+        chosen_mode = (mode or os.environ.get("BISTRO_EXPERT_CACHE", "legacy")).strip().lower()
+        if chosen_mode == "pooled":
+            from . import expert_pool
+            self.expert_mode = "pooled"
+            expert_pool.install_pooled_experts(
+                self, snap, copy_dir, capacity,
+                predict=predict, srcs=srcs, depth=depth,
+                conveyor_slots=conveyor_slots, forced_window=forced_window,
+                force_direct_io=force_direct_io,
+            )
+            return
+        self.expert_mode = "legacy"
         t0 = time.perf_counter()
         sw_map = moe_switches(self.model)
         if srcs is None:
@@ -840,6 +1090,17 @@ class Offload:
             self.kind = "experts"
             self.install_experts(None, None, cap, srcs=self._expert_srcs)
             return f"expert cache installed: {cap}/{E} slots per layer"
+        if self._pooled_banks:
+            bank = self._pooled_banks[0]
+            per_slot = bank.expert_bytes()
+            gran = bank.directory.granule_slots
+            cur_hot = bank.directory.hot_cap
+            delta_slots = self._delta(room, margin, max(1, per_slot * gran)) * gran
+            target_hot = max(bank.L, min(bank.L * bank.E, cur_hot + delta_slots))
+            if target_hot == cur_hot or (delta_slots > 0 and target_hot - cur_hot < gran):
+                return ""
+            bank.resize_hot_slots(target_hot, constrained=headroom.constrained())
+            return f"pooled expert slots {cur_hot} → {bank.directory.hot_cap}"
         if self.experts:
             per = sum(C.expert_bytes() for C, _ in self.experts)
             cap0 = self.experts[0][0].cap
@@ -860,6 +1121,20 @@ class Offload:
             d = f" · drafts accepted {self.accepted}/{self.drafted}" if self.drafted else ""
             return (f"{s['streamed']} blocks streamed ({s['stream_bytes'] / MB:.0f} MB/pass from {self.src}) · "
                     f"read {s['read_gb']:.2f} GB · waited {s['wait_s']:.1f}s{d}")
+        if self._pooled_banks:
+            h = sum(C.hits for C, _ in self.experts)
+            m = sum(C.misses for C, _ in self.experts)
+            pf = sum(C.prefetched for C, _ in self.experts)
+            pu = sum(C.pf_used for C, _ in self.experts)
+            rd = sum(C.read_bytes for C, _ in self.experts)
+            b0 = self._pooled_banks[0]
+            wc = b0.window_ctrl
+            conv = sum(b.directory.conveyor_reads for b in self._pooled_banks)
+            win_info = f" · W={wc.window_size} (saved {wc.syncs_saved} syncs)"
+            conv_info = f" · conveyor {conv}" if conv else ""
+            return (f"pooled bank {b0.directory.hot_cap}+{b0.directory.conv_cap}/{b0.L * b0.E} · "
+                    f"hits {h / max(1, h + m):.0%} · prefetched {pf} (used {pu / max(1, pf):.0%}){win_info}{conv_info} · "
+                    f"read {rd / GB:.2f} GB from {self.src}")
         if self.experts:
             h = sum(C.hits for C, _ in self.experts)
             m = sum(C.misses for C, _ in self.experts)
@@ -878,6 +1153,24 @@ class Offload:
             for ring in self.streamer.rings.values():
                 for b in ring:
                     futs += b.futs
+        if self._pooled_banks:
+            layers, _ = layers_of(self.model)
+            for b in self._pooled_banks:
+                b.close()
+                for bidx in b.block_indices:
+                    blk = layers[bidx]
+                    orig = getattr(blk, "_bx_pool_orig_cls", None)
+                    if orig is not None:
+                        blk.__class__ = orig
+                for sw in b.switches:
+                    orig_sw = getattr(sw, "_bx_orig_cls", None)
+                    if orig_sw is not None:
+                        sw.__class__ = orig_sw
+            if self._io_pool is not None:
+                self._io_pool.close()
+                self._io_pool = None
+            self.files.close()
+            return
         for C, _ in self.experts:
             for _, f in C.pending.values():
                 futs += f

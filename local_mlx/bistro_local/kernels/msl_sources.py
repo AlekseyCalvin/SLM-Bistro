@@ -26,8 +26,171 @@ INNER_BLOCK = 32  # BN for online softmax tiling
 
 _COMMON_HEADER = """
 constant constexpr float BISTRO_PI = 3.14159265358979323846f;
+constant constexpr float BISTRO_LOG2E = 1.4426950408889634074f;
 constant constexpr int BISTRO_BN = 32;
 constant constexpr int BISTRO_SIMD = 32;
+"""
+
+_GQA_V2_HEADER = _COMMON_HEADER + """
+#define BISTRO_UNROLL _Pragma("clang loop unroll(full)")
+
+// Clean-room LUT-free uint8/uint4 -> float unpack using IEEE fp16(1024.0) mantissa injection (0x6400, ULP=1).
+inline float4 bistro_byte4_floats(uint32_t w) {
+  half2 even = as_type<half2>((w & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  half2 odd  = as_type<half2>(((w >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  return float4(float(even.x), float(odd.x), float(even.y), float(odd.y));
+}
+
+inline float2 bistro_byte2_floats(uchar2 p) {
+  uint32_t u = (uint32_t(p.x) | (uint32_t(p.y) << 16)) | 0x64006400u;
+  half2 h = as_type<half2>(u) - half2(1024.0h);
+  return float2(float(h.x), float(h.y));
+}
+
+inline float2 bistro_nibble2_floats(uint8_t b) {
+  uint32_t u = (uint32_t(b & 0x0fu) | (uint32_t((b >> 4) & 0x0fu) << 16)) | 0x64006400u;
+  half2 h = as_type<half2>(u) - half2(1024.0h);
+  return float2(float(h.x), float(h.y));
+}
+
+inline float4 bistro_nibble4_floats(uchar2 p) {
+  float2 a = bistro_nibble2_floats(p.x);
+  float2 b = bistro_nibble2_floats(p.y);
+  return float4(a.x, a.y, b.x, b.y);
+}
+
+// Legacy 4-value halving-exchange helper kept for direct reference checks.
+inline float4 bistro_reduce4(float v0, float v1, float v2, float v3, uint lane) {
+  bool hi16 = (lane & 16u) != 0u;
+  float r0 = metal::simd_shuffle_xor(hi16 ? v0 : v2, ushort(16));
+  float r1 = metal::simd_shuffle_xor(hi16 ? v1 : v3, ushort(16));
+  float a = (hi16 ? v2 : v0) + r0;
+  float b = (hi16 ? v3 : v1) + r1;
+
+  bool hi8 = (lane & 8u) != 0u;
+  float r2 = metal::simd_shuffle_xor(hi8 ? a : b, ushort(8));
+  float c = (hi8 ? b : a) + r2;
+
+  c += metal::simd_shuffle_xor(c, ushort(4));
+  c += metal::simd_shuffle_xor(c, ushort(2));
+  c += metal::simd_shuffle_xor(c, ushort(1));
+
+  return float4(
+      metal::simd_broadcast(c, ushort(0)),
+      metal::simd_broadcast(c, ushort(8)),
+      metal::simd_broadcast(c, ushort(16)),
+      metal::simd_broadcast(c, ushort(24)));
+}
+
+// Transposed halving-exchange simdgroup reductions for H x 4 scores (H in {1, 2, 3, 4}).
+// Every loop bound and array index is a compile-time constant so Metal keeps y[] purely in registers.
+inline void bistro_score_sums4_1(thread float (&sc)[1][4], uint lane) {
+  float4 r = bistro_reduce4(sc[0][0], sc[0][1], sc[0][2], sc[0][3], lane);
+  sc[0][0] = r.x; sc[0][1] = r.y; sc[0][2] = r.z; sc[0][3] = r.w;
+}
+
+inline void bistro_score_sums4_2(thread float (&sc)[2][4], uint lane) {
+  float y[8];
+  y[0] = sc[0][0]; y[1] = sc[0][1]; y[2] = sc[0][2]; y[3] = sc[0][3];
+  y[4] = sc[1][0]; y[5] = sc[1][1]; y[6] = sc[1][2]; y[7] = sc[1][3];
+  bool hi16 = (lane & 16u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 4u; ++i) {
+    float keep = hi16 ? y[i + 4u] : y[i];
+    float send = hi16 ? y[i] : y[i + 4u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(16));
+  }
+  bool hi8 = (lane & 8u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 2u; ++i) {
+    float keep = hi8 ? y[i + 2u] : y[i];
+    float send = hi8 ? y[i] : y[i + 2u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(8));
+  }
+  bool hi4 = (lane & 4u) != 0u;
+  float keep4 = hi4 ? y[1] : y[0];
+  float send4 = hi4 ? y[0] : y[1];
+  float acc = keep4 + metal::simd_shuffle_xor(send4, ushort(4));
+  acc += metal::simd_shuffle_xor(acc, ushort(2));
+  acc += metal::simd_shuffle_xor(acc, ushort(1));
+  BISTRO_UNROLL
+  for (uint j = 0u; j < 8u; ++j) {
+    sc[j >> 2][j & 3u] = metal::simd_shuffle(acc, ushort(j << 2));
+  }
+}
+
+inline void bistro_score_sums4_3(thread float (&sc)[3][4], uint lane) {
+  float y[16];
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 12u; ++i) y[i] = sc[i >> 2][i & 3u];
+  y[12] = 0.0f; y[13] = 0.0f; y[14] = 0.0f; y[15] = 0.0f;
+  bool hi16 = (lane & 16u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 8u; ++i) {
+    float keep = hi16 ? y[i + 8u] : y[i];
+    float send = hi16 ? y[i] : y[i + 8u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(16));
+  }
+  bool hi8 = (lane & 8u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 4u; ++i) {
+    float keep = hi8 ? y[i + 4u] : y[i];
+    float send = hi8 ? y[i] : y[i + 4u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(8));
+  }
+  bool hi4 = (lane & 4u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 2u; ++i) {
+    float keep = hi4 ? y[i + 2u] : y[i];
+    float send = hi4 ? y[i] : y[i + 2u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(4));
+  }
+  bool hi2 = (lane & 2u) != 0u;
+  float keep2 = hi2 ? y[1] : y[0];
+  float send2 = hi2 ? y[0] : y[1];
+  float acc = keep2 + metal::simd_shuffle_xor(send2, ushort(2));
+  acc += metal::simd_shuffle_xor(acc, ushort(1));
+  BISTRO_UNROLL
+  for (uint j = 0u; j < 12u; ++j) {
+    sc[j >> 2][j & 3u] = metal::simd_shuffle(acc, ushort(j << 1));
+  }
+}
+
+inline void bistro_score_sums4_4(thread float (&sc)[4][4], uint lane) {
+  float y[16];
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 16u; ++i) y[i] = sc[i >> 2][i & 3u];
+  bool hi16 = (lane & 16u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 8u; ++i) {
+    float keep = hi16 ? y[i + 8u] : y[i];
+    float send = hi16 ? y[i] : y[i + 8u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(16));
+  }
+  bool hi8 = (lane & 8u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 4u; ++i) {
+    float keep = hi8 ? y[i + 4u] : y[i];
+    float send = hi8 ? y[i] : y[i + 4u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(8));
+  }
+  bool hi4 = (lane & 4u) != 0u;
+  BISTRO_UNROLL
+  for (uint i = 0u; i < 2u; ++i) {
+    float keep = hi4 ? y[i + 2u] : y[i];
+    float send = hi4 ? y[i] : y[i + 2u];
+    y[i] = keep + metal::simd_shuffle_xor(send, ushort(4));
+  }
+  bool hi2 = (lane & 2u) != 0u;
+  float keep2 = hi2 ? y[1] : y[0];
+  float send2 = hi2 ? y[0] : y[1];
+  float acc = keep2 + metal::simd_shuffle_xor(send2, ushort(2));
+  acc += metal::simd_shuffle_xor(acc, ushort(1));
+  BISTRO_UNROLL
+  for (uint j = 0u; j < 16u; ++j) {
+    sc[j >> 2][j & 3u] = metal::simd_shuffle(acc, ushort(j << 1));
+  }
+}
 """
 
 
@@ -437,6 +600,790 @@ def splitk_reduce_body(head_dim: int) -> tuple[str, str]:
     }}
     """
     return _COMMON_HEADER, body
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1b. Multi-Simdgroup Zero-Spill GQA-Shared Affine K/V SDPA v2 + Prefill Dequant
+# ─────────────────────────────────────────────────────────────────────────────
+
+def gqa_v2_config(head_dim: int, gqa_ratio: int) -> tuple[int, int, int, int]:
+    """Return `(simds, slices, heads_per_simd, head_tiles)` for a zero-spill cooperative threadgroup.
+
+    Enforces `H * (D / 32) <= 8` (`q + out <= 16` floats/lane) so Apple GPU keeps 100% of
+    query/output accumulators in registers with zero stack spilling, while `GROUPS = SIMDS / SLICES`
+    simdgroups cooperatively split KV and merge in threadgroup SRAM.
+    """
+    ept = head_dim // SIMD_SIZE
+    max_h = 4 if ept <= 2 else (2 if ept == 4 else 1)
+    g = max(1, int(gqa_ratio))
+    if g <= max_h:
+        return 4, 1, g, 1
+    if g <= 2 * max_h:
+        return 4, 2, (g + 1) // 2, 1
+    if g <= 4 * max_h:
+        return 8, 4, (g + 3) // 4, 1
+    head_tiles = (g + 4 * max_h - 1) // (4 * max_h)
+    return 8, 4, max_h, head_tiles
+
+
+def gqa_v2_tile_size(head_dim: int, gqa_ratio: int) -> int:
+    """Heads per simdgroup slice for `head_dim` and `gqa_ratio` (backwards-compatible helper)."""
+    return gqa_v2_config(head_dim, gqa_ratio)[2]
+
+
+def choose_split_k_v2(
+    batch: int,
+    hkv: int,
+    head_tiles: int,
+    sq: int,
+    skv: int,
+    simds: int,
+    slices: int,
+    window_size: int = 0,
+) -> tuple[bool, int, int]:
+    """Occupancy-aware Split-K planner for cooperative multi-simdgroup decode.
+
+    Targets >= 128 threadgroups (>= 512 active simdgroups on Apple M3) at long contexts
+    while ensuring at least 64 keys per KV-splitting simdgroup and at most 64 global partitions.
+    """
+    eff_kv = min(int(skv), int(window_size)) if window_size > 0 else int(skv)
+    groups = max(1, int(simds) // max(1, int(slices)))
+    base_tgs = max(1, int(batch) * int(hkv) * int(head_tiles) * int(sq))
+    target_tgs = 128
+    min_part_keys = max(64, 64 * groups)
+    if eff_kv < 2 * min_part_keys or base_tgs >= target_tgs:
+        return False, 1, max(1, eff_kv)
+    max_parts = min(64, max(1, eff_kv // min_part_keys))
+    want_parts = max(1, (target_tgs + base_tgs - 1) // base_tgs)
+    parts = min(max_parts, want_parts)
+    if parts <= 1:
+        return False, 1, max(1, eff_kv)
+    chunk_size = (eff_kv + parts - 1) // parts
+    return True, parts, chunk_size
+
+
+def can_use_affine_gqa_v2(head_dim: int, k_bits: int, v_bits: int, group_size: int) -> bool:
+    """True when zero-dequant single-group-per-lane GQA v2 applies cleanly."""
+    if k_bits not in (8, 4) or v_bits not in (8, 4, 2):
+        return False
+    if head_dim <= 0 or head_dim % SIMD_SIZE != 0:
+        return False
+    ept = head_dim // SIMD_SIZE
+    return ept in (1, 2, 4, 8) and group_size >= ept and (group_size % ept == 0) and (head_dim % group_size == 0)
+
+
+def can_use_affine_dequant_fp16(head_dim: int, bits: int, group_size: int) -> bool:
+    """True when 1-launch coalesced MSL `affine_dequant_fp16` applies cleanly."""
+    if bits not in (8, 4, 2):
+        return False
+    if head_dim <= 0 or head_dim % SIMD_SIZE != 0:
+        return False
+    ept = head_dim // SIMD_SIZE
+    return ept in (1, 2, 4, 8) and group_size >= ept and (group_size % ept == 0) and (head_dim % group_size == 0)
+
+
+def _unpack_codes_v2_snippet(prefix: str, bits: int, head_dim: int, ept: int, dst: str, q_buf: str | None = None) -> str:
+    """Emit zero-dequant code-only load into `float {dst}[{ept}]` using mantissa half2 unpack."""
+    p_upper = q_buf if q_buf is not None else f"{prefix.upper()}_q"
+    packed_w = _packed_bytes_per_vec(head_dim, bits)
+    lines: list[str] = []
+    if bits == 8:
+        lines.append(f"const uint32_t {prefix}_off = kv_vec * {packed_w}u + uint32_t(start_elem);")
+        if ept == 1:
+            lines.append(f"{dst}[0] = float({p_upper}[{prefix}_off]);")
+        elif ept == 2:
+            lines.append(f"uchar2 {prefix}_b2 = *(device const uchar2*)({p_upper} + {prefix}_off);")
+            lines.append(f"float2 {prefix}_f2 = bistro_byte2_floats({prefix}_b2);")
+            lines.append(f"{dst}[0] = {prefix}_f2.x; {dst}[1] = {prefix}_f2.y;")
+        elif ept == 4:
+            lines.append(f"uint32_t {prefix}_w = *(device const uint32_t*)({p_upper} + {prefix}_off);")
+            lines.append(f"float4 {prefix}_f4 = bistro_byte4_floats({prefix}_w);")
+            lines.append(f"{dst}[0] = {prefix}_f4.x; {dst}[1] = {prefix}_f4.y; {dst}[2] = {prefix}_f4.z; {dst}[3] = {prefix}_f4.w;")
+        elif ept == 8:
+            lines.append(f"uint2 {prefix}_w2 = *(device const uint2*)({p_upper} + {prefix}_off);")
+            lines.append(f"float4 {prefix}_f0 = bistro_byte4_floats({prefix}_w2.x);")
+            lines.append(f"float4 {prefix}_f1 = bistro_byte4_floats({prefix}_w2.y);")
+            lines.append(f"{dst}[0] = {prefix}_f0.x; {dst}[1] = {prefix}_f0.y; {dst}[2] = {prefix}_f0.z; {dst}[3] = {prefix}_f0.w;")
+            lines.append(f"{dst}[4] = {prefix}_f1.x; {dst}[5] = {prefix}_f1.y; {dst}[6] = {prefix}_f1.z; {dst}[7] = {prefix}_f1.w;")
+        return "\n          ".join(lines)
+
+    if bits == 4:
+        lines.append(f"const uint32_t {prefix}_off = kv_vec * {packed_w}u + uint32_t(start_elem >> 1);")
+        if ept == 1:
+            lines.append(f"uint8_t {prefix}_b = {p_upper}[{prefix}_off];")
+            lines.append(f"{dst}[0] = float((start_elem & 1) ? (({prefix}_b >> 4) & 0xFu) : ({prefix}_b & 0xFu));")
+        elif ept == 2:
+            lines.append(f"uint8_t {prefix}_b = {p_upper}[{prefix}_off];")
+            lines.append(f"float2 {prefix}_f2 = bistro_nibble2_floats({prefix}_b);")
+            lines.append(f"{dst}[0] = {prefix}_f2.x; {dst}[1] = {prefix}_f2.y;")
+        elif ept == 4:
+            lines.append(f"uchar2 {prefix}_b2 = *(device const uchar2*)({p_upper} + {prefix}_off);")
+            lines.append(f"float4 {prefix}_f4 = bistro_nibble4_floats({prefix}_b2);")
+            lines.append(f"{dst}[0] = {prefix}_f4.x; {dst}[1] = {prefix}_f4.y; {dst}[2] = {prefix}_f4.z; {dst}[3] = {prefix}_f4.w;")
+        elif ept == 8:
+            lines.append(f"uchar4 {prefix}_b4 = *(device const uchar4*)({p_upper} + {prefix}_off);")
+            lines.append(f"float4 {prefix}_f0 = bistro_nibble4_floats(uchar2({prefix}_b4.x, {prefix}_b4.y));")
+            lines.append(f"float4 {prefix}_f1 = bistro_nibble4_floats(uchar2({prefix}_b4.z, {prefix}_b4.w));")
+            lines.append(f"{dst}[0] = {prefix}_f0.x; {dst}[1] = {prefix}_f0.y; {dst}[2] = {prefix}_f0.z; {dst}[3] = {prefix}_f0.w;")
+            lines.append(f"{dst}[4] = {prefix}_f1.x; {dst}[5] = {prefix}_f1.y; {dst}[6] = {prefix}_f1.z; {dst}[7] = {prefix}_f1.w;")
+        return "\n          ".join(lines)
+
+    # bits == 2
+    lines.append(f"const uint32_t {prefix}_row = kv_vec * {packed_w}u;")
+    for e in range(ept):
+        lines.append(f"{{ uint32_t idx = uint32_t(start_elem + {e}); uint8_t b = {p_upper}[{prefix}_row + (idx >> 2)]; {dst}[{e}] = float((b >> ((idx & 3u) * 2u)) & 0x3u); }}")
+    return "\n          ".join(lines)
+
+
+def _affine_gqa_v2_loop_body(
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    simds: int,
+    slices: int,
+    heads_per_simd: int,
+    *,
+    is_partial: bool,
+) -> str:
+    """Multi-simdgroup cooperative zero-spill GQA-shared affine SDPA body (single-pass or Split-K Phase 1).
+
+    Threadgroup layout (`SIMDS * 32` threads):
+      - `slice_id = simd_id % SLICES` owns compile-time constant `H` heads in this KV head group.
+      - `group_id = simd_id / SLICES` owns contiguous sub-range `group_id` of `GROUPS = SIMDS / SLICES`
+        over the partition's KV tokens; all `GROUPS` merge in `threadgroup` SRAM before writing ONE
+        global output/partial per `(head, partition)`.
+    """
+    ept = head_dim // SIMD_SIZE
+    n_groups = head_dim // group_size
+    if heads_per_simd not in (1, 2, 3, 4):
+        raise ValueError(f"heads_per_simd must be in 1..4, got {heads_per_simd}")
+    if simds % slices != 0:
+        raise ValueError(f"simds ({simds}) must be divisible by slices ({slices})")
+    groups = simds // slices
+    heads_per_tg = slices * heads_per_simd
+    k_unpack = _unpack_codes_v2_snippet("k", k_bits, head_dim, ept, "k_code")
+    v_unpack = _unpack_codes_v2_snippet("v", v_bits, head_dim, ept, "v_code")
+    reduce_fn = f"bistro_score_sums4_{heads_per_simd}"
+
+    if not is_partial:
+        setup = f"""
+    const int Hq = params[0];
+    const int Hkv = params[1];
+    const int Sq = params[2];
+    const int Skv = params[3];
+    const int q_offset = params[4];
+    const int is_causal = params[5];
+    const int window_size = params[6];
+    const int kv_stride = params[7];
+    const float scale = fparams[0];
+    const float sparse_thresh = fparams[1];
+
+    const uint lane_u = thread_index_in_simdgroup;
+    const uint simd_u = simdgroup_index_in_threadgroup;
+    const int lane_id = int(lane_u);
+    const uint slice_id = simd_u % {slices}u;
+    const uint group_id = simd_u / {slices}u;
+
+    const int batch_idx = int(threadgroup_position_in_grid.y);
+    const int flat = int(threadgroup_position_in_grid.x);
+    const int gqa_ratio = Hq / Hkv;
+    const int head_tiles = (gqa_ratio + {heads_per_tg} - 1) / {heads_per_tg};
+
+    const int q_pos = flat % Sq;
+    const int tmp = flat / Sq;
+    const int h_tile = tmp % head_tiles;
+    const int kv_head = tmp / head_tiles;
+    if (kv_head >= Hkv) return;
+
+    const int kv_head_end = (kv_head + 1) * gqa_ratio;
+    const int q_head_base = kv_head * gqa_ratio + h_tile * {heads_per_tg} + int(slice_id) * {heads_per_simd};
+    const int start_elem = lane_id * {ept};
+    const int grp_idx = start_elem / {group_size};
+
+    const int q_abs = q_offset + q_pos;
+    int part_end = is_causal ? metal::min(Skv, q_abs + 1) : Skv;
+    int part_start = (window_size > 0) ? metal::max(0, q_abs - window_size + 1) : 0;
+    if (part_end < part_start) part_end = part_start;
+        """
+        empty_return = ""
+    else:
+        setup = f"""
+    const int Hq = params[0];
+    const int Hkv = params[1];
+    const int Sq = params[2];
+    const int Skv = params[3];
+    const int q_offset = params[4];
+    const int is_causal = params[5];
+    const int window_size = params[6];
+    const int kv_stride = params[7];
+    const int num_chunks = params[8];
+    const float scale = fparams[0];
+    const float sparse_thresh = fparams[1];
+
+    const uint lane_u = thread_index_in_simdgroup;
+    const uint simd_u = simdgroup_index_in_threadgroup;
+    const int lane_id = int(lane_u);
+    const uint slice_id = simd_u % {slices}u;
+    const uint group_id = simd_u / {slices}u;
+
+    const int batch_idx = int(threadgroup_position_in_grid.y);
+    const int flat = int(threadgroup_position_in_grid.x);
+    const int gqa_ratio = Hq / Hkv;
+    const int head_tiles = (gqa_ratio + {heads_per_tg} - 1) / {heads_per_tg};
+
+    const int chunk_idx = flat % num_chunks;
+    const int tmp0 = flat / num_chunks;
+    const int q_pos = tmp0 % Sq;
+    const int tmp1 = tmp0 / Sq;
+    const int h_tile = tmp1 % head_tiles;
+    const int kv_head = tmp1 / head_tiles;
+    if (kv_head >= Hkv) return;
+
+    const int kv_head_end = (kv_head + 1) * gqa_ratio;
+    const int q_head_base = kv_head * gqa_ratio + h_tile * {heads_per_tg} + int(slice_id) * {heads_per_simd};
+    const int start_elem = lane_id * {ept};
+    const int grp_idx = start_elem / {group_size};
+
+    const int q_abs = q_offset + q_pos;
+    int kv_hi = is_causal ? metal::min(Skv, q_abs + 1) : Skv;
+    int kv_lo = (window_size > 0) ? metal::max(0, q_abs - window_size + 1) : 0;
+    if (kv_hi < kv_lo) kv_hi = kv_lo;
+    const int active_kv = kv_hi - kv_lo;
+    const int p_span = (active_kv + num_chunks - 1) / num_chunks;
+    int part_start = kv_lo + chunk_idx * p_span;
+    int part_end = metal::min(kv_hi, part_start + p_span);
+        """
+        empty_return = f"""
+    if (part_start >= part_end) {{
+      if (group_id == 0u) {{
+        BISTRO_UNROLL
+        for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+          const int qh = q_head_base + int(h);
+          if (qh < kv_head_end) {{
+            const int ps_base = ((batch_idx * Hq + qh) * Sq + q_pos) * num_chunks + chunk_idx;
+            const int po_base = ps_base * {head_dim} + start_elem;
+            BISTRO_UNROLL
+            for (uint e = 0u; e < {ept}u; ++e) partial_out[po_base + int(e)] = 0.0f;
+            if (lane_u == 0u) {{
+              partial_max[ps_base] = -INFINITY;
+              partial_sum[ps_base] = 0.0f;
+            }}
+          }}
+        }}
+      }}
+      return;
+    }}
+        """
+
+    if groups == 1:
+        if not is_partial:
+            publish = f"""
+    BISTRO_UNROLL
+    for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+      const int qh = q_head_base + int(h);
+      if (qh < kv_head_end) {{
+        const float inv_sum = (sum_exp[h] > 0.0f) ? (1.0f / sum_exp[h]) : 0.0f;
+        const int out_base = ((batch_idx * Hq + qh) * Sq + q_pos) * {head_dim} + start_elem;
+        const float vb = v_bias[h];
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) {{
+          O[out_base + int(e)] = (out_accum[h][e] + vb) * inv_sum;
+        }}
+      }}
+    }}
+            """
+        else:
+            publish = f"""
+    BISTRO_UNROLL
+    for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+      const int qh = q_head_base + int(h);
+      if (qh < kv_head_end) {{
+        const int ps_base = ((batch_idx * Hq + qh) * Sq + q_pos) * num_chunks + chunk_idx;
+        const int po_base = ps_base * {head_dim} + start_elem;
+        const float vb = v_bias[h];
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) {{
+          partial_out[po_base + int(e)] = out_accum[h][e] + vb;
+        }}
+        if (lane_u == 0u) {{
+          partial_max[ps_base] = max_score[h];
+          partial_sum[ps_base] = sum_exp[h];
+        }}
+      }}
+    }}
+            """
+    else:
+        if not is_partial:
+            store_merged = f"""
+        const int qh = q_head_base + int(h);
+        if (qh < kv_head_end) {{
+          const float inv_sum = (slice_sum > 0.0f) ? (1.0f / slice_sum) : 0.0f;
+          const int out_base = ((batch_idx * Hq + qh) * Sq + q_pos) * {head_dim} + start_elem;
+          BISTRO_UNROLL
+          for (uint e = 0u; e < {ept}u; ++e) {{
+            O[out_base + int(e)] = merged[e] * inv_sum;
+          }}
+        }}
+            """
+        else:
+            store_merged = f"""
+        const int qh = q_head_base + int(h);
+        if (qh < kv_head_end) {{
+          const int ps_base = ((batch_idx * Hq + qh) * Sq + q_pos) * num_chunks + chunk_idx;
+          const int po_base = ps_base * {head_dim} + start_elem;
+          BISTRO_UNROLL
+          for (uint e = 0u; e < {ept}u; ++e) {{
+            partial_out[po_base + int(e)] = merged[e];
+          }}
+          if (lane_u == 0u) {{
+            partial_max[ps_base] = slice_max;
+            partial_sum[ps_base] = slice_sum;
+          }}
+        }}
+            """
+        tg_decls = f"""
+    threadgroup float tg_max[{simds * heads_per_simd}];
+    threadgroup float tg_sum[{simds * heads_per_simd}];
+    threadgroup float tg_out[{simds * head_dim}];
+        """
+        publish = f"""
+    if (lane_u == 0u) {{
+      BISTRO_UNROLL
+      for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+        tg_max[simd_u * {heads_per_simd}u + h] = max_score[h];
+        tg_sum[simd_u * {heads_per_simd}u + h] = sum_exp[h];
+      }}
+    }}
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    BISTRO_UNROLL
+    for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+      const float vb = v_bias[h];
+      BISTRO_UNROLL
+      for (uint e = 0u; e < {ept}u; ++e) {{
+        tg_out[simd_u * {head_dim}u + uint(start_elem) + e] = out_accum[h][e] + vb;
+      }}
+      metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      if (group_id == 0u) {{
+        float slice_max = -INFINITY;
+        BISTRO_UNROLL
+        for (uint g = 0u; g < {groups}u; ++g) {{
+          const uint s_idx = (g * {slices}u + slice_id) * {heads_per_simd}u + h;
+          if (tg_sum[s_idx] > 0.0f) {{
+            slice_max = metal::max(slice_max, tg_max[s_idx]);
+          }}
+        }}
+        float slice_sum = 0.0f;
+        float merged[{ept}];
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) merged[e] = 0.0f;
+        BISTRO_UNROLL
+        for (uint g = 0u; g < {groups}u; ++g) {{
+          const uint sg_g = g * {slices}u + slice_id;
+          const uint s_idx = sg_g * {heads_per_simd}u + h;
+          const float dg = tg_sum[s_idx];
+          if (dg > 0.0f) {{
+            const float wg = metal::fast::exp2(tg_max[s_idx] - slice_max);
+            slice_sum = metal::fma(dg, wg, slice_sum);
+            const uint col_off = sg_g * {head_dim}u + uint(start_elem);
+            BISTRO_UNROLL
+            for (uint e = 0u; e < {ept}u; ++e) {{
+              merged[e] = metal::fma(tg_out[col_off + e], wg, merged[e]);
+            }}
+          }}
+        }}
+        {store_merged}
+      }}
+      if (h + 1u < {heads_per_simd}u) {{
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      }}
+    }}
+        """
+
+    if groups == 1:
+        tg_decls = ""
+
+    return f"""
+    {tg_decls}
+    {setup}
+    {empty_return}
+
+    const float scale_log2e = scale * BISTRO_LOG2E;
+    float q_local[{heads_per_simd}][{ept}];
+    float q_sum[{heads_per_simd}];
+    float max_score[{heads_per_simd}];
+    float sum_exp[{heads_per_simd}];
+    float v_bias[{heads_per_simd}];
+    float out_accum[{heads_per_simd}][{ept}];
+
+    BISTRO_UNROLL
+    for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+      max_score[h] = -INFINITY;
+      sum_exp[h] = 0.0f;
+      v_bias[h] = 0.0f;
+      float qs = 0.0f;
+      const int qh = q_head_base + int(h);
+      if (qh < kv_head_end) {{
+        const int q_base = ((batch_idx * Hq + qh) * Sq + q_pos) * {head_dim} + start_elem;
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) {{
+          float qv = Q[q_base + int(e)] * scale_log2e;
+          q_local[h][e] = qv;
+          qs += qv;
+        }}
+      }} else {{
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) q_local[h][e] = 0.0f;
+      }}
+      q_sum[h] = qs;
+      BISTRO_UNROLL
+      for (uint e = 0u; e < {ept}u; ++e) out_accum[h][e] = 0.0f;
+    }}
+
+    const int part_len = part_end - part_start;
+    const int grp_span = (part_len + {groups} - 1) / {groups};
+    const int sub_start = part_start + int(group_id) * grp_span;
+    const int sub_end = metal::min(part_end, sub_start + grp_span);
+    const int main_end = (sub_end > sub_start) ? (sub_start + ((sub_end - sub_start) & ~3)) : sub_start;
+    const uint32_t kv_base = uint32_t((batch_idx * Hkv + kv_head) * kv_stride);
+
+    // ── Hot loop: fixed 4-key batches, 100% compile-time unrolled indices (zero stack spill!) ──
+    for (int t = sub_start; t < main_end; t += 4) {{
+      float score[{heads_per_simd}][4];
+
+      // 1. Load each K vector ONCE and score all H slice heads with zero-dequant algebraic absorption
+      BISTRO_UNROLL
+      for (uint j = 0u; j < 4u; ++j) {{
+        const uint32_t kv_vec = kv_base + uint32_t(t) + j;
+        const uint32_t ks_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
+        const float k_sc = float(K_scales[ks_idx]);
+        const float k_bi = float(K_biases[ks_idx]);
+        float k_code[{ept}];
+        {k_unpack}
+        BISTRO_UNROLL
+        for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+          float dot = 0.0f;
+          BISTRO_UNROLL
+          for (uint e = 0u; e < {ept}u; ++e) dot = metal::fma(q_local[h][e], k_code[e], dot);
+          score[h][j] = metal::fma(k_sc, dot, k_bi * q_sum[h]);
+        }}
+      }}
+
+      // 2. Transposed halving-exchange simdgroup reduction of all H x 4 scores
+      {reduce_fn}(score, lane_u);
+
+      // 3. Online softmax in exp2 domain (in-place overwrite of score[h][j] with probabilities)
+      BISTRO_UNROLL
+      for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+        const float bmax = metal::max(metal::max(score[h][0], score[h][1]), metal::max(score[h][2], score[h][3]));
+        const float nmax = metal::max(max_score[h], bmax);
+        const float carry = (sum_exp[h] > 0.0f) ? metal::fast::exp2(max_score[h] - nmax) : 0.0f;
+        sum_exp[h] *= carry;
+        v_bias[h] *= carry;
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) out_accum[h][e] *= carry;
+
+        float bsum = 0.0f;
+        BISTRO_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {{
+          const float p = metal::fast::exp2(score[h][j] - nmax);
+          score[h][j] = p;
+          bsum += p;
+        }}
+        sum_exp[h] += bsum;
+        max_score[h] = nmax;
+      }}
+
+      // 4. Load active V vectors ONCE across all H slice heads with algebraic bias carry
+      BISTRO_UNROLL
+      for (uint j = 0u; j < 4u; ++j) {{
+        bool active_j = (sparse_thresh <= 0.0f);
+        if (!active_j) {{
+          BISTRO_UNROLL
+          for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+            if (score[h][j] >= sparse_thresh * metal::max(1.0f, sum_exp[h])) active_j = true;
+          }}
+        }}
+        if (active_j) {{
+          const uint32_t kv_vec = kv_base + uint32_t(t) + j;
+          const uint32_t vs_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
+          const float v_sc = float(V_scales[vs_idx]);
+          const float v_bi = float(V_biases[vs_idx]);
+          float v_code[{ept}];
+          {v_unpack}
+          BISTRO_UNROLL
+          for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+            const float p = score[h][j];
+            v_bias[h] = metal::fma(p, v_bi, v_bias[h]);
+            const float ws = p * v_sc;
+            BISTRO_UNROLL
+            for (uint e = 0u; e < {ept}u; ++e) out_accum[h][e] = metal::fma(ws, v_code[e], out_accum[h][e]);
+          }}
+        }}
+      }}
+    }}
+
+    // ── Tail loop: remaining 0..3 tokens ──
+    for (int t = main_end; t < sub_end; ++t) {{
+      const uint32_t kv_vec = kv_base + uint32_t(t);
+      const uint32_t ks_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
+      const float k_sc = float(K_scales[ks_idx]);
+      const float k_bi = float(K_biases[ks_idx]);
+      float k_code[{ept}];
+      {k_unpack}
+
+      float prob[{heads_per_simd}];
+      bool active_t = (sparse_thresh <= 0.0f);
+      BISTRO_UNROLL
+      for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+        float dot = 0.0f;
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) dot = metal::fma(q_local[h][e], k_code[e], dot);
+        const float sc = metal::simd_sum(metal::fma(k_sc, dot, k_bi * q_sum[h]));
+        const float nmax = metal::max(max_score[h], sc);
+        const float carry = (sum_exp[h] > 0.0f) ? metal::fast::exp2(max_score[h] - nmax) : 0.0f;
+        sum_exp[h] *= carry;
+        v_bias[h] *= carry;
+        BISTRO_UNROLL
+        for (uint e = 0u; e < {ept}u; ++e) out_accum[h][e] *= carry;
+        const float p = metal::fast::exp2(sc - nmax);
+        sum_exp[h] += p;
+        max_score[h] = nmax;
+        prob[h] = p;
+        if (sparse_thresh > 0.0f && p >= sparse_thresh * metal::max(1.0f, sum_exp[h])) active_t = true;
+      }}
+      if (active_t) {{
+        const uint32_t vs_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
+        const float v_sc = float(V_scales[vs_idx]);
+        const float v_bi = float(V_biases[vs_idx]);
+        float v_code[{ept}];
+        {v_unpack}
+        BISTRO_UNROLL
+        for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
+          const float p = prob[h];
+          v_bias[h] = metal::fma(p, v_bi, v_bias[h]);
+          const float ws = p * v_sc;
+          BISTRO_UNROLL
+          for (uint e = 0u; e < {ept}u; ++e) out_accum[h][e] = metal::fma(ws, v_code[e], out_accum[h][e]);
+        }}
+      }}
+    }}
+
+    {publish}
+    """
+
+
+def affine_gqa_v2_single_body(
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    heads_per_simd: int,
+    simds: int = 4,
+    slices: int = 1,
+) -> tuple[str, str]:
+    """Return `(header, body)` for single-pass cooperative multi-simdgroup GQA affine SDPA v2.
+
+    Grid: threadgroups `(Hkv * head_tiles * Sq, B, 1)`, threadgroup `(simds * 32, 1, 1)`.
+    """
+    if not can_use_affine_gqa_v2(head_dim, k_bits, v_bits, group_size):
+        raise ValueError(f"affine_gqa_v2 unsupported for D={head_dim}, k={k_bits}, v={v_bits}, g={group_size}")
+    return _GQA_V2_HEADER, _affine_gqa_v2_loop_body(
+        head_dim, k_bits, v_bits, group_size, int(simds), int(slices), int(heads_per_simd), is_partial=False
+    )
+
+
+def affine_gqa_v2_partial_body(
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    heads_per_simd: int,
+    simds: int = 4,
+    slices: int = 1,
+) -> tuple[str, str]:
+    """Return `(header, body)` for Split-K Phase 1 cooperative multi-simdgroup GQA affine SDPA v2.
+
+    Grid: threadgroups `(Hkv * head_tiles * Sq * num_chunks, B, 1)`, threadgroup `(simds * 32, 1, 1)`.
+    Pairs with `splitk_reduce_exp2_body(head_dim)` for Phase 2 (exp2 domain).
+    """
+    if not can_use_affine_gqa_v2(head_dim, k_bits, v_bits, group_size):
+        raise ValueError(f"affine_gqa_v2 unsupported for D={head_dim}, k={k_bits}, v={v_bits}, g={group_size}")
+    return _GQA_V2_HEADER, _affine_gqa_v2_loop_body(
+        head_dim, k_bits, v_bits, group_size, int(simds), int(slices), int(heads_per_simd), is_partial=True
+    )
+
+
+def splitk_reduce_exp2_body(head_dim: int) -> tuple[str, str]:
+    """Fast exp2-domain Split-K Phase 2 reduction (cooperative 32-lane weights in SRAM, <= 64 chunks).
+
+    Inputs:
+      partial_out: float32 [B, Hq, Sq, num_chunks, D]
+      partial_max: float32 [B, Hq, Sq, num_chunks]  (log2 domain)
+      partial_sum: float32 [B, Hq, Sq, num_chunks]
+      rparams: int32 [3] = {Hq, Sq, num_chunks}
+    Outputs:
+      O: float32 [B, Hq, Sq, D]
+    Grid: threadgroups `(Hq * Sq, B, 1)`, threadgroup `(32, 1, 1)`.
+    """
+    ept = _elems_per_thread(head_dim)
+    body = f"""
+    threadgroup float w_buf[64];
+
+    const int Hq = rparams[0];
+    const int Sq = rparams[1];
+    const int num_chunks = rparams[2];
+
+    const uint lane_u = thread_index_in_simdgroup;
+    const int lane_id = int(lane_u);
+    const int batch_idx = int(threadgroup_position_in_grid.y);
+    const int flat_qh = int(threadgroup_position_in_grid.x);
+    const int q_head = flat_qh / Sq;
+    const int q_pos = flat_qh % Sq;
+    if (q_head >= Hq) return;
+
+    const int start_elem = lane_id * {ept};
+    const int ps_base = ((batch_idx * Hq + q_head) * Sq + q_pos) * num_chunks;
+    const int po_base = ps_base * {head_dim};
+
+    float lmax = -INFINITY;
+    for (int c = lane_id; c < num_chunks; c += 32) {{
+      if (partial_sum[ps_base + c] > 0.0f) {{
+        lmax = metal::max(lmax, partial_max[ps_base + c]);
+      }}
+    }}
+    const float global_max = metal::simd_max(lmax);
+
+    float lsum = 0.0f;
+    for (int c = lane_id; c < num_chunks; c += 32) {{
+      const float ps = partial_sum[ps_base + c];
+      float w = 0.0f;
+      if (ps > 0.0f) {{
+        w = metal::fast::exp2(partial_max[ps_base + c] - global_max);
+        lsum = metal::fma(ps, w, lsum);
+      }}
+      w_buf[c] = w;
+    }}
+    const float total_sum = metal::simd_sum(lsum);
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    float combined[{ept}];
+    BISTRO_UNROLL
+    for (uint e = 0u; e < {ept}u; ++e) combined[e] = 0.0f;
+
+    if (total_sum > 0.0f) {{
+      for (int c = 0; c < num_chunks; ++c) {{
+        const float w = w_buf[c];
+        if (w > 0.0f) {{
+          const int chunk_out = po_base + c * {head_dim} + start_elem;
+          BISTRO_UNROLL
+          for (uint e = 0u; e < {ept}u; ++e) {{
+            if (start_elem + int(e) < {head_dim}) {{
+              combined[e] = metal::fma(partial_out[chunk_out + int(e)], w, combined[e]);
+            }}
+          }}
+        }}
+      }}
+    }}
+
+    const float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
+    const int out_base = ((batch_idx * Hq + q_head) * Sq + q_pos) * {head_dim} + start_elem;
+    BISTRO_UNROLL
+    for (uint e = 0u; e < {ept}u; ++e) {{
+      if (start_elem + int(e) < {head_dim}) {{
+        O[out_base + int(e)] = combined[e] * inv_sum;
+      }}
+    }}
+    """
+    return _GQA_V2_HEADER, body
+
+
+def affine_dequant_fp16_body(
+    head_dim: int,
+    bits: int,
+    group_size: int,
+    *,
+    out_dtype: str = "float16",
+) -> tuple[str, str]:
+    """1-launch coalesced Metal dequantization kernel (`uint8` packed affine -> contiguous `half` or `bfloat`).
+
+    Used by the fused-format prefill fork to materialize one ephemeral layer of FP16/BF16 K/V at
+    memory-bandwidth speed (~0.07 ms/layer at 4K) before calling hardware-tiled Flash SDPA.
+    Direct `bfloat` output avoids an extra full-tensor FP16->BF16 allocation & copy on BF16 models.
+
+    Inputs:
+      packed: uint8 [B, Hkv, kv_stride, packed_w]
+      scales: half [B, Hkv, kv_stride, n_groups]
+      biases: half [B, Hkv, kv_stride, n_groups]
+      dparams: int32 [4] = {B_Hkv, kv_stride, t_start, t_len}
+    Outputs:
+      out: half (or bfloat) [B, Hkv, t_len, D]
+    Grid: threadgroups `(ceil(B_Hkv * t_len / 4), 1, 1)`, threadgroup `(128, 1, 1)`.
+    """
+    if not can_use_affine_dequant_fp16(head_dim, bits, group_size):
+        raise ValueError(f"affine_dequant_fp16 unsupported for D={head_dim}, bits={bits}, g={group_size}")
+    if out_dtype not in ("float16", "bfloat16"):
+        raise ValueError(f"affine_dequant_fp16 unsupported out_dtype={out_dtype!r}")
+    ept = head_dim // SIMD_SIZE
+    n_groups = head_dim // group_size
+    unpack_code = _unpack_codes_v2_snippet("x", bits, head_dim, ept, "c_val", q_buf="packed")
+
+    st_s = "bfloat" if out_dtype == "bfloat16" else "half"
+    st_2 = f"{st_s}2"
+    st_4 = f"{st_s}4"
+
+    if ept == 1:
+        store_lines = f"out[out_off] = {st_s}(metal::fma(c_val[0], sc, bi));"
+    elif ept == 2:
+        store_lines = (
+            f"*(device {st_2}*)(out + out_off) = "
+            f"{st_2}({st_s}(metal::fma(c_val[0], sc, bi)), {st_s}(metal::fma(c_val[1], sc, bi)));"
+        )
+    elif ept == 4:
+        store_lines = (
+            f"*(device {st_4}*)(out + out_off) = {st_4}("
+            f"{st_s}(metal::fma(c_val[0], sc, bi)), {st_s}(metal::fma(c_val[1], sc, bi)), "
+            f"{st_s}(metal::fma(c_val[2], sc, bi)), {st_s}(metal::fma(c_val[3], sc, bi)));"
+        )
+    else:  # ept == 8
+        store_lines = (
+            f"*(device {st_4}*)(out + out_off) = {st_4}("
+            f"{st_s}(metal::fma(c_val[0], sc, bi)), {st_s}(metal::fma(c_val[1], sc, bi)), "
+            f"{st_s}(metal::fma(c_val[2], sc, bi)), {st_s}(metal::fma(c_val[3], sc, bi)));\n"
+            f"    *(device {st_4}*)(out + out_off + 4u) = {st_4}("
+            f"{st_s}(metal::fma(c_val[4], sc, bi)), {st_s}(metal::fma(c_val[5], sc, bi)), "
+            f"{st_s}(metal::fma(c_val[6], sc, bi)), {st_s}(metal::fma(c_val[7], sc, bi)));"
+        )
+
+    body = f"""
+    const uint b_hkv = uint(dparams[0]);
+    const uint kv_stride = uint(dparams[1]);
+    const uint t_start = uint(dparams[2]);
+    const uint t_len = uint(dparams[3]);
+    const uint total_vecs = b_hkv * t_len;
+
+    const uint vec_idx = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+    if (vec_idx >= total_vecs) return;
+
+    const uint lane_u = thread_index_in_simdgroup;
+    const uint bh = vec_idx / t_len;
+    const uint t_rel = vec_idx % t_len;
+    const uint kv_vec = bh * kv_stride + t_start + t_rel;
+    const int start_elem = int(lane_u * {ept}u);
+    const uint grp_idx = uint(start_elem) / {group_size}u;
+
+    const uint s_idx = kv_vec * {n_groups}u + grp_idx;
+    const float sc = float(scales[s_idx]);
+    const float bi = float(biases[s_idx]);
+
+    float c_val[{ept}];
+    {unpack_code}
+
+    const uint out_off = vec_idx * {head_dim}u + uint(start_elem);
+    {store_lines}
+    """
+    return _GQA_V2_HEADER, body
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1129,6 +2076,8 @@ def wrap_for_compile_shader(
         "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
         "    uint3 thread_position_in_grid [[thread_position_in_grid]]",
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]",
     ])
     sig = ",\n".join(arg_lines)
     return (

@@ -6,8 +6,7 @@ import { rpc } from './rpc.js';
 import { pickPaths } from './native.js';
 import { AGENT_MARKS } from './sigils.js';
 
-let computeMount = null, refreshOpen = null, started = false;
-export function registerComputePanel(mount) { computeMount = mount; refreshOpen?.(); }
+let started = false;
 const TIP = {
   off: 'Disconnect agents and reject their calls.',
   observe: 'Inspect controls, methods, models and results. Changing values or starting work requires Operate.',
@@ -88,12 +87,11 @@ export async function openAgents() {
   const dialog = h('dialog', { id:'r8-dialog', 'aria-labelledby':'r8-title' });
   const body = h('div', { class:'r8-body' });
   const agentHost = h('section', { 'aria-label':'Agents' });
-  const computeHost = h('section', { id:'r8-compute', 'aria-label':'Remote compute' });
-  let offCompute = null, stopped = false, refreshTimer = null;
-  const close = () => { dialog.close(); dialog.remove(); stopped = true; clearTimeout(refreshTimer); if(typeof offCompute==='function')offCompute(); else offCompute?.dispose?.(); offTopic(); refreshOpen = null; };
-  dialog.append(h('div', { class:'r8-head' }, h('h2', { id:'r8-title' }, 'Agents & Compute'),
-    h('button', { class:'b quiet', 'aria-label':'Close Agents & Compute', onclick:close }, 'Close')), body);
-  body.append(agentHost, computeHost);
+  let stopped = false, refreshTimer = null;
+  const close = () => { dialog.close(); dialog.remove(); stopped = true; clearTimeout(refreshTimer); offTopic(); };
+  dialog.append(h('div', { class:'r8-head' }, h('h2', { id:'r8-title' }, 'Agents'),
+    h('button', { class:'b quiet', 'aria-label':'Close Agents', onclick:close }, 'Close')), body);
+  body.append(agentHost);
   dialog.addEventListener('cancel', e => { e.preventDefault(); close(); });
   document.body.append(dialog); dialog.showModal();
   let state;
@@ -202,41 +200,18 @@ export async function openAgents() {
       h('strong',null,new Date(r.t*1000).toLocaleTimeString()+' · '+r.client),
       h('p',null,(r.calls||[]).join(' · ')||'No host calls'),r.ok?null:h('p',{class:'r8-error'},r.error))));
   }
-  refreshOpen=refresh;
   const offTopic=effect(()=>{ const data=topic('agent_link').value; if(data?.sessions) drawSessions(data.sessions); });
   await perform(refresh);
-  async function mountCompute() {
-    try {
-      if(!computeMount) {
-        // R7 owns compute.js. Avoid a console/network error while that package is absent.
-        const r=await fetch('/web/js/compute.js',{method:'HEAD'});
-        if(r.ok) { const m=await import('./compute.js'); computeMount=m.mountCompute||m.mountComputePanel||m.default; }
-      }
-      if(stopped)return;
-      if(computeMount) {
-        offCompute=await computeMount(computeHost,{api,h,toast,refresh});
-        if(stopped){if(typeof offCompute==='function')offCompute();else offCompute?.dispose?.();}
-      }
-      else computeHost.append(h('h3',null,'Remote compute'),h('p',{class:'r8-muted'},'Colab and RunPod will appear here when the compute connector is installed.'));
-    } catch(e) { computeHost.append(h('h3',null,'Remote compute'),h('p',{class:'r8-error'},e.message)); }
-  }
-  await mountCompute();
   refreshTimer=setTimeout(function poll(){ if(stopped)return; perform(refresh).finally(()=>{if(!stopped)refreshTimer=setTimeout(poll,2000);}); },2000);
 }
 
 export function initAgents() {
   if(started) return;
   started=true; style();
-  const button=h('button',{id:'r8-icon','aria-label':'Agents & Compute','data-tip':'Connect a CLI agent or OpenRouter model, review its activity, and stop it. Colab and RunPod share this menu.',onclick:()=>openAgents().catch(e=>toast({kind:'err',text:e.message}))},
+  const button=h('button',{id:'r8-icon','aria-label':'Agents','data-tip':'Connect a CLI agent or OpenRouter model, review its activity, and stop it.',onclick:()=>openAgents().catch(e=>toast({kind:'err',text:e.message}))},
     h('span',{html:'<svg viewBox="0 0 28 28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="14" cy="6" r="3"/><circle cx="6" cy="21" r="3"/><circle cx="22" cy="21" r="3"/><path d="M12.4 8.5 7.5 18.4M15.6 8.5l4.9 9.9M9 21h10"/></svg>'}),h('span',null,'Agents'));
   const place=()=>{const slot=document.querySelector('#nx-icon-slot'); if(slot&&!slot.contains(button))slot.append(button);};
   place();
-  const openFromCompute=()=>openAgents().catch(e=>toast({kind:'err',text:e.message}));
-  document.addEventListener('bistro:agents-compute',openFromCompute);
-  // Initialize R7's telemetry even before the menu is opened.
-  fetch('/web/js/compute.js',{method:'HEAD'}).then(async r=>{
-    if(r.ok){const m=await import('./compute.js');m.initCompute?.();computeMount=m.mountCompute||m.mountComputePanel||m.default;}
-  }).catch(()=>{});
   const observer=new MutationObserver(place);
   const mast=document.getElementById('mast'); if(mast)observer.observe(mast,{childList:true,subtree:true});
   let seq=0;
@@ -259,7 +234,7 @@ export function initAgents() {
   const offPresence=effect(()=>{
     const p=topic('presence').value;
     button.classList.toggle('active',!!p?.agent);
-    button.setAttribute('aria-label',p?.agent?`Agents & Compute · ${p.agent.name} in control`:'Agents & Compute');
+    button.setAttribute('aria-label',p?.agent?`Agents · ${p.agent.name} in control`:'Agents');
     document.dispatchEvent(new CustomEvent('bistro:presence',{detail:p}));
   });
   // Preserve the person's current unsubmitted dials in the operator's desk session too.
@@ -274,7 +249,6 @@ export function initAgents() {
   };
   document.addEventListener('input',mirror);document.addEventListener('change',mirror);
   return ()=>{observer.disconnect();offControl();offPresence();button.remove();started=false;
-    document.removeEventListener('bistro:agents-compute',openFromCompute);
     document.removeEventListener('input',mirror);document.removeEventListener('change',mirror);
     for(const timer of pending.values())clearTimeout(timer);
   };

@@ -1,187 +1,446 @@
-// R7: the compute portion of Agents & Compute. Same page API and state topic as operators.
-import { S, h, api, set, get } from './core.js';
-import { effect, topic } from './rx.js';
-import { spec as atelierSpec } from './atelier.js';
+import { h, api } from './core.js';
+import { effect, signal, topic } from './rx.js';
+import { rpc } from './rpc.js';
+import { openDialog, toast } from './ui.js';
+import { openTerm } from './term.js';
+import { field, table } from './modules/common.js';
 
-const money = n => '$' + Number(n || 0).toFixed(3);
-const live = s => ['starting', 'ready', 'busy', 'stopping', 'release_failed'].includes(s.state);
 const call = (action, body = {}) => api('/api/compute/' + action, body);
-let current = null, initialized = null;
-
-function style() {
-  if (document.getElementById('r7-style')) return;
-  document.head.append(h('style', { id: 'r7-style' }, `
-.r7-compute {display:flex;flex-direction:column;gap:.65rem;min-width:0;font:1rem var(--nx-text);}
-.r7-row {display:flex;flex-wrap:wrap;gap:.45rem;align-items:end;min-width:0;}
-.r7-compute label {display:flex;flex-direction:column;gap:.2rem;min-width:0;flex:1 1 7rem;}
-.r7-compute label>span,.r7-compute h3 {font-family:var(--nx-bars);letter-spacing:.06em;}
-.r7-compute h3 {margin:0;font-size:1.25rem;color:var(--nx-gilt);}
-.r7-compute input,.r7-compute select {width:100%;min-width:0;box-sizing:border-box;}
-.r7-compute .r7-offer {flex:1 1 22rem;}
-.r7-compute .r7-duration {flex:0 0 5.5rem;}
-.r7-compute select {font-size:.9rem;}
-.r7-compute .r7-message {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.35;}
-.r7-session {border-top:1px solid var(--nx-line);padding-top:.5rem;display:flex;flex-direction:column;gap:.35rem;}
-.r7-session strong {font-family:var(--nx-bars);font-size:1.15rem;}
-.r7-cost {font-family:var(--nx-mono);}
-#r7-telem {color:var(--nx-teal);white-space:normal;font:inherit;cursor:pointer;flex:none;max-width:100%;}
-.r7-targets {display:flex;flex-wrap:wrap;gap:.4rem;padding-top:.3rem;}
-`));
-}
-
+const money = n => '$' + Number(n || 0).toFixed(3);
+const status = s => ({ starting: 'Starting', ready: 'Ready', busy: 'In use', stopping: 'Stopping',
+  release_failed: 'Release pending', stopped: 'Released' })[s] || 'Unknown';
+const available = s => s?.state === 'ready';
+const set = (el, value) => { if (el.textContent !== value) el.textContent = value; };
 const button = (text, action, kind = '') => h('button', { type: 'button', class: 'b ' + kind, onclick: action }, text);
-function label(text, input, note) {
-  return h('label', { 'data-tip': note }, h('span', null, text), input);
-}
+const number = (label, props) => h('input', { type: 'number', class: 'in', 'aria-label': label, ...props });
+const providerNames = { colab: 'Colab', runpod: 'RunPod' };
+const colabCaps = {
+  colab_max_units: ['Colab compute-unit cap', { min: 0, max: 100, step: .1 }],
+  colab_usd_per_unit: ['Colab USD per unit', { min: 0, max: 10, step: .001 }],
+};
+const colabCapKeys = Object.keys(colabCaps);
+const idleSetting = ['Colab idle minutes', { min: 1, max: 90, step: 1, value: 13, required: true }];
+const spend = s => s.units == null ? money(s.cost_usd) : Number(s.units).toFixed(3) + ' CU · ' + money(s.cost_usd);
+const clock = sec => Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+const remaining = s => clock(s.seconds_left);
+const idle = s => s.idle_active ? 'Idle paused' : s.idle_seconds_left == null ? '' : 'Idle ' + clock(s.idle_seconds_left);
+const utilization = hw => hw.gpu_utilization == null ? '—' : Math.round(hw.gpu_utilization * 100) + '%';
+const restoredTargets = signal(null);
 
-export function mountCompute(container) {
-  style();
-  initCompute();
-  const root = h('section', { class: 'r7-compute', 'aria-label': 'Remote compute' });
-  let disposed = false, quote = null, working = false;
-  const message = h('div', { class: 'r7-message r7-feedback', role: 'status', 'aria-live': 'polite' });
-  const providers = h('div', { class: 'r7-row' });
-  const dollars = h('input', { class: 'in', type: 'number', min: 0, max: 2, step: .1, 'aria-label': 'Spending cap in dollars' });
-  const minutes = h('input', { class: 'in', type: 'number', min: 1, max: 120, step: 1, 'aria-label': 'Session time cap in minutes' });
-  const units = h('input', { class: 'in', type: 'number', min: 0, max: 100, step: .1, 'aria-label': 'Colab compute-unit cap' });
-  const unitPrice = h('input', { class: 'in', type: 'number', min: 0, max: 10, step: .001, 'aria-label': 'Colab dollars per compute unit' });
-  const offers = h('select', { class: 'in', 'aria-label': 'Remote machine' });
-  const duration = h('input', { class: 'in', type: 'number', min: 1, max: 120, step: 1, value: 10, 'aria-label': 'Session minutes' });
-  const sessions = h('div');
-  const preview = h('div', { class: 'r7-message', role: 'status' });
-  const start = button('Start machine', () => act(async () => {
-    if (!quote) return;
-    const q = quote; invalidate();
-    await call('start', { target: q.offer.id, minutes: q.minutes, reserved_usd: q.reserved_usd, dry_run: false });
-    message.textContent = 'Starting the selected machine…';
-    await read();
-  }), 'run');
-  start.disabled = true;
-  function invalidate() { quote = null; start.disabled = true; preview.textContent = ''; }
-  offers.addEventListener('change', invalidate); duration.addEventListener('input', invalidate);
-  async function act(fn) {
-    if (working || disposed) return;
-    working = true; root.setAttribute('aria-busy', 'true');
-    root.querySelectorAll('button').forEach(b => { b.disabled = true; });
-    try { await fn(); } catch (e) { message.textContent = e.message || String(e); }
-    finally { working = false; root.removeAttribute('aria-busy'); root.querySelectorAll('button').forEach(b => { b.disabled = b === start && (!quote || current?.sessions.some(live)); }); }
-  }
-  async function read() { const s = await call('status'); if (!disposed) draw(s); return s; }
+function machineReadings(masthead = false) {
+  const labels = ['GPU', 'VRAM', 'RAM', 'Disk', masthead ? '' : 'Time left', 'Spent'];
+  const metrics = labels.map(label =>
+    h('span', { class: 'tl-seg' }, label, ' ', h('span', { class: 'tl-n' })));
+  const el = h('span', { class: 'nx-remote-readings' }, metrics);
+  const gib = bytes => (bytes / 2 ** 30).toFixed(1);
+  const used = (free, total) => free == null || !total ? '—' : gib(Math.max(0, total - free)) + '/' + gib(total) + ' GiB';
   function draw(s) {
-    if (disposed || !s) return;
-    current = s;
-    if (document.activeElement !== dollars) dollars.value = s.caps.max_usd;
-    if (document.activeElement !== minutes) minutes.value = s.caps.max_minutes;
-    if (document.activeElement !== units) units.value = s.caps.colab_max_units || 0;
-    if (document.activeElement !== unitPrice) unitPrice.value = s.caps.colab_usd_per_unit || 0;
-    duration.max = s.caps.max_minutes;
-    const active = s.sessions.some(live);
-    const k = JSON.stringify(s.providers);
-    if (providers.dataset.key !== k) {
-      providers.dataset.key = k;
-      providers.replaceChildren(...['colab', 'runpod'].map(id => {
-        const p = s.providers.find(p => p.id === id), name = id === 'colab' ? 'Colab' : 'RunPod';
-        const b = button((p?.connected ? 'Reconnect ' : 'Connect ') + name, () => act(async () => {
-          message.textContent = 'Checking ' + name + ' sign-in…';
-          draw(await call('connect', { provider: id }));
-          message.textContent = current.providers.find(p => p.id === id)?.detail || 'Connected';
-        }), 'open');
-        b.dataset.tip = id === 'colab' ? 'Uses the Colab CLI sign-in. Free mode requires zero paid compute units; Set a unit budget to use paid compute; CPU and GPU availability comes from Colab.' : 'Uses the RunPod CLI sign-in. Reads current Secure Cloud offers; Preview shows GPU and scratch cost before Start.';
-        return b;
-      }));
-    }
-    const offerKey = JSON.stringify(s.offers);
-    if (offers.dataset.key !== offerKey) {
-      const old = offers.value; offers.dataset.key = offerKey;
-      offers.replaceChildren(h('option', { value: '' }, 'Connect a provider, then choose…'), ...s.offers.map(o => h('option', { value: o.id }, `${o.name}${o.memory_gb ? ' · ' + o.memory_gb + ' GB' : ''} · ${o.provider === 'colab' ? (s.caps.colab_max_units ? 'unit budget' : 'free mode') : money(o.price_hr) + '/h'}`)));
-      if (s.offers.some(o => o.id === old)) offers.value = old;
-    }
-    sessions.replaceChildren(...s.sessions.slice().reverse().map(s => {
-      const hw = s.hardware || {};
-      const row = h('article', { class: 'r7-session', 'data-session': s.id },
-        h('strong', null, `${s.name} · ${s.state.replaceAll('_', ' ')}`),
-        h('div', null, [hw.gpu || hw.cpu, hw.memory_gb ? hw.memory_gb + ' GiB GPU' : '', hw.cpu_count ? hw.cpu_count + ' CPU threads' : ''].filter(Boolean).join(' · ')),
-        h('div', { class: 'r7-cost', 'data-tip': s.cost_basis }, `${money(s.cost_usd)} estimated · ${s.unit_cap ? (s.unit_rate || 0) + ' CU/h · ' + Number(s.units_used || 0).toFixed(2) + ' / ' + s.unit_cap + ' CU' : money(s.price_hr) + '/h'} · ${live(s) ? 'ends ' + new Date(s.deadline * 1000).toLocaleTimeString() : 'released'}`),
-        s.job ? h('div', null, 'Training · ' + s.job) : null,
-        s.error ? h('div', { class: 'r7-message' }, s.error) : null);
-      if (live(s)) row.append(button(s.state === 'release_failed' ? 'Retry Stop machine' : 'Stop machine', () => act(async () => {
-        draw(await call('stop', { id: s.id })); message.textContent = 'Release requested for ' + s.name;
-      }), 'stop'));
-      return row;
-    }));
-    offers.disabled = active; duration.disabled = active;
-    if (active) start.disabled = true;
+    const hw = s.hardware || {};
+    const values = [utilization(hw), used(hw.device_free_bytes, hw.device_total_bytes),
+      used(hw.host_available_bytes, hw.host_total_bytes), used(hw.disk_free_bytes, hw.disk_total_bytes),
+      masthead ? (idle(s) || 'Left ' + remaining(s)) : remaining(s), spend(s)];
+    metrics.forEach((metric, i) => set(metric.lastElementChild, values[i]));
+    metrics.at(-1).dataset.tip = s.cost_basis;
+    return values.map((value, i) => [labels[i], value].filter(Boolean).join(' '));
   }
-  const machineField = label('Machine', offers, 'RunPod uses one exact GPU; no more expensive fallback. Colab CPU and T4 work in free mode; other GPUs require a unit budget.'); machineField.classList.add('r7-offer');
-  const durationField = label('Minutes', duration, 'Shorter sessions reserve less of the spending cap. Start only after previewing the current quote.'); durationField.classList.add('r7-duration');
-  root.append(h('h3', null, 'Remote compute'), providers,
-    h('div', { class: 'r7-row' },
-      label('Spending cap · USD', dollars, 'Cumulative estimate for Bistro sessions, including GPU and scratch. Default $2. Stop active machines before changing caps.'),
-      label('Time cap · minutes', minutes, 'Includes startup, setup, training and retrieval. A separate local watchdog requests release at the deadline; the host must remain online.'),
-      button('Save caps', () => act(async () => { draw(await call('caps', { set: { max_usd: Number(dollars.value), max_minutes: Number(minutes.value), colab_max_units: Number(units.value), colab_usd_per_unit: Number(unitPrice.value) } })); invalidate(); message.textContent = 'Caps saved'; }))),
-    h('div', { class: 'r7-row' }, label('Colab unit cap', units, 'Zero keeps free mode. To use a paid balance, set a compute-unit allowance and the dollar price you paid per unit. Account consumption drives the guard; other account activity counts conservatively.'), label('Colab USD / unit', unitPrice, 'Enter your own purchase price per compute unit. The unit cap times this price must fit the remaining dollar cap. The displayed dollar cost is an estimate, not a Colab invoice.')),
-    h('div', { class: 'r7-row' }, machineField, durationField),
-    h('div', { class: 'r7-row' }, button('Preview start', () => act(async () => {
-      invalidate(); const r = await call('start', { target: offers.value, minutes: Number(duration.value), dry_run: true });
-      quote = r.quote; start.disabled = false;
-      preview.textContent = `${quote.offer.name} · ${quote.minutes} ${quote.minutes === 1 ? 'minute' : 'minutes'} · ${money(quote.reserved_usd)} reserved · ${money(quote.max_usd - quote.spent_usd)} budget remaining`;
-      preview.dataset.tip = quote.basis;
-      message.textContent = 'Preview ready · Start machine allocates this session';
-    }), 'open'), start, button('Refresh machines', () => act(async () => { draw(await call('refresh')); message.textContent = 'Machines refreshed'; }))),
-    preview, message, sessions);
-  container.append(root);
-  const off = effect(() => { const s = topic('compute').value; if (s) draw(s); });
-  act(read);
-  const dispose = () => { disposed = true; off(); root.remove(); };
-  dispose.root = root; dispose.dispose = dispose;
-  return dispose;
+  return { el, draw };
 }
 
-// R8 calls once after mountFrame. Mutation observers only restore our small
-// additive nodes when the existing telemetry/module renderer replaces its DOM.
-export function initCompute() {
-  if (initialized) return initialized;
-  style();
-  let dead = false, pending = false;
-  const targetId = () => Object.keys(S.comps).find(k => S.comps[k].p?.note_key === 'atelier.target');
-  function paint() {
-    pending = false; if (dead) return;
-    const sessions = (current?.sessions || []).filter(live), telem = document.querySelector('#telem');
-    let tele = document.querySelector('#r7-telem');
-    if (sessions.length && telem) {
-      if (!tele) { tele = h('span', { id: 'r7-telem', role: 'status', onclick: e => { e.stopPropagation(); document.dispatchEvent(new CustomEvent('bistro:agents-compute')); } }); (telem.querySelector('.nx-telem-bar') || telem).append(tele); }
-      const s = sessions[0], hw = s.hardware || {};
-      const text = ` · ${s.provider === 'colab' ? 'Colab' : 'RunPod'} · ${hw.gpu || hw.cpu || s.name} · ${hw.memory_gb ? hw.memory_gb + ' GiB · ' : ''}${s.state} · ${money(s.cost_usd)} est.`;
-      if (tele.textContent !== text) tele.textContent = text;
-      tele.dataset.tip = s.cost_basis;
-    } else tele?.remove();
-    const host = document.querySelector('.a-targets');
-    if (!host) return;
-    let row = host.querySelector('.r7-targets');
-    const ready = (current?.targets || []).filter(t => !t.session || current.sessions.some(s => s.id === t.session && s.state === 'ready'));
-    const key = JSON.stringify([ready, targetId() && get(+targetId())]);
-    if (!ready.length || host.querySelector('.a-remote-target')) { row?.remove(); return; }
-    if (!row) { row = h('div', { class: 'r7-targets', 'aria-label': 'Connected remote machines' }); host.append(row); }
-    if (row.dataset.key === key) return;
-    row.dataset.key = key;
-    row.replaceChildren(...ready.map(t => button(t.name, async () => {
-      const id = targetId(); if (!id) return;
-      // Honor the registry's backend restriction before changing the target.
-      const s = atelierSpec();
-      const cat = await api('/api/train/catalog');
-      if (!cat.methods.find(m => m.id === s.method)?.backends?.torch) return;
-      set(+id, t.id, { user: true }); schedule();
-    }, 'tog')));
-    row.querySelectorAll('button').forEach((b, i) => b.setAttribute('aria-pressed', String(get(+targetId()) === ready[i].id)));
+export function noteRestoredBackend(id, label) {
+  const last = restoredTargets.value;
+  const labels = last?.id === id ? last.labels : [];
+  if (!labels.includes(label)) restoredTargets.value = { id, labels: [...labels, label] };
+}
+
+export function watchCompute(handler) {
+  const receipt = e => handler(e.detail);
+  window.addEventListener('bistro:compute-released', receipt);
+  const stop = effect(() => {
+    const state = topic('compute').value;
+    if (state) handler(state);
+  });
+  return () => { stop(); window.removeEventListener('bistro:compute-released', receipt); };
+}
+
+export function machineButton(onSelect, { provider, label = providerNames[provider] + '…', selected = false, canUse = available, estimate } = {}) {
+  const pick = button(label, () => openMachines(onSelect, canUse, null, provider, estimate), selected ? 'tog on' : 'open');
+  pick.setAttribute('aria-haspopup', 'dialog');
+  if (selected) pick.setAttribute('aria-pressed', 'true');
+  return pick;
+}
+
+function openMachines(onSelect, canUse = available, sessionId = null, provider = 'colab', estimate) {
+  const title = providerNames[provider] + ' machines';
+  const colab = provider === 'colab';
+  openDialog('nx-remote-machines', {
+    title,
+    build(body, scope, dialog, close) {
+      dialog.setAttribute('aria-label', title);
+      dialog.style.setProperty('--dw', '37rem');
+      dialog.classList.add('fit');
+      const selection = h('select', { class: 'in', 'aria-label': 'Machine' });
+      const minutes = number('Session minutes', { min: 1, step: 1, value: 10 });
+      const idleMinutes = number(...idleSetting);
+      const idleError = h('div', { id: 'nx-colab-idle-error', role: 'status', class: 'nx-remote-feedback', hidden: true },
+        'Whole minutes from 1 to 90');
+      let idleEdited = false;
+      const preview = h('div', { role: 'status', class: 'nx-remote-feedback' });
+      const memoryPreview = estimate && h('div', { role: 'status', class: 'nx-remote-feedback' });
+      const statusLine = h('div', { role: 'status', class: 'nx-remote-feedback' });
+      const details = h('div', { class: 'nx-remote-feedback' });
+      const identity = h('strong'), phase = h('span');
+      const accountInfo = h('div', { class: 'nx-remote-feedback' });
+      const idleInfo = h('div', { class: 'nx-remote-feedback' });
+      const assignments = h('div', { class: 'nx-remote-fields', hidden: true });
+      const readings = machineReadings();
+      let state, active, quote, stoppingId, busy = false, gone = false, offerKey = '';
+      scope.add(() => { gone = true; });
+
+      async function act(action) {
+        if (busy || gone) return;
+        busy = true; update();
+        try { await action(); }
+        catch (error) { set(statusLine, error.message); }
+        finally { busy = false; if (!gone) update(); }
+      }
+      function clearPreview() {
+        quote = null;
+        set(preview, '');
+        if (memoryPreview) set(memoryPreview, '');
+      }
+      function invalidate() { clearPreview(); update(); }
+      selection.onchange = invalidate; minutes.oninput = invalidate;
+      idleMinutes.oninput = () => { idleEdited = true; invalidate(); };
+
+      const use = button('Use this machine', () => {
+        if (!canUse(active) || !onSelect) return;
+        onSelect(active);
+        close();
+      }, 'run');
+      const notebook = button('Open Colab notebook', () => act(async () => {
+        await call('notebook', { id: active.id });
+      }), 'open');
+      const stop = button('Stop machine', () => act(async () => {
+        const id = active?.id;
+        if (!id) return;
+        stoppingId = id;
+        set(statusLine, 'Releasing the machine…');
+        const loaded = topic('engine').value?.remote?.session_id === id;
+        const next = loaded ? await rpc('engine.remote_disconnect', { session_id: id }) : await call('stop', { id });
+        if (next.sessions.some(s => s.id === id && s.state === 'stopped')) {
+          window.dispatchEvent(new CustomEvent('bistro:compute-released', { detail: next }));
+        }
+        draw(next);
+      }), 'stop');
+      const connect = button(colab ? 'Refresh Colab account' : 'Find RunPod machines', () => act(async () => {
+        set(statusLine, 'Checking ' + providerNames[provider] + '…');
+        draw(await call('connect', { provider }));
+        set(statusLine, '');
+      }), 'open');
+      const signin = button('Sign in with Google', () => act(async () => {
+        set(statusLine, '');
+        draw(await call('signin'));
+      }), 'open');
+      const code = h('input', { type: 'password', class: 'in', autocomplete: 'off', 'aria-label': 'Google authorization code' });
+      const sendCode = button('Complete Google sign-in', () => act(async () => {
+        const value = code.value.trim();
+        code.value = '';
+        draw(await call('signin-code', { code: value }));
+      }), 'run');
+      const consent = h('div', { class: 'nx-remote-fields', hidden: true },
+        field('Google authorization code', code, 'Paste the one-time code Google displays after consent.'), sendCode);
+      const quoteButton = button('Preview start', () => act(async () => {
+        const target = selection.value, duration = Number(minutes.value);
+        const idleDuration = colab ? idleMinutes.valueAsNumber : null;
+        invalidate();
+        const result = await call('quote', { target, minutes: duration, ...(colab ? { idle_minutes: idleDuration } : {}) });
+        if (selection.value !== target || Number(minutes.value) !== duration || colab && idleMinutes.valueAsNumber !== idleDuration) return;
+        quote = result.quote;
+        set(preview, quote.offer.name + ' · ' + quote.minutes + ' min · ' + money(quote.reserved_usd) + ' reserved' +
+          (quote.offer.notebook_only ? ' · Opens as a Colab notebook' : ''));
+        preview.dataset.tip = quote.basis;
+        set(statusLine, '');
+        const shown = quote;
+        if (estimate && shown.offer.memory_gb && !shown.offer.notebook_only) {
+          const drawMemory = text => { if (!gone && quote === shown) set(memoryPreview, text); };
+          estimate(shown.offer).then(drawMemory, () => drawMemory('Training memory estimate unavailable.'));
+        }
+      }));
+      const start = button('Start machine', () => act(async () => {
+        const q = quote;
+        if (!q || active) return;
+        stoppingId = null;
+        invalidate();
+        set(statusLine, 'Requesting the selected machine…');
+        draw(await call('start', { target: q.offer.id, minutes: q.minutes, reserved_usd: q.reserved_usd,
+          ...(colab ? { idle_minutes: q.idle_minutes } : {}), dry_run: false }));
+        set(statusLine, '');
+      }), 'run');
+      const inputs = Object.fromEntries(Object.entries(colabCaps).map(([key, [label, props]]) => [key, number(label, props)]));
+      const save = button('Save Colab spending settings', () => act(async () => {
+        const values = Object.fromEntries(colabCapKeys.map(key => [key, Number(inputs[key].value)]));
+        draw(await call('caps', { set: values }));
+        set(statusLine, 'Colab spending settings saved');
+      }));
+      const budget = h('div', { class: 'nx-remote-fields', hidden: true },
+        h('div', { class: 'nx-remote-feedback' }, 'This machine needs a compute-unit cap and the price you paid per unit.'),
+        field(colabCaps.colab_max_units[0], inputs.colab_max_units, 'Maximum compute units reserved for one session.'),
+        field(colabCaps.colab_usd_per_unit[0], inputs.colab_usd_per_unit, 'The price you paid for one compute unit.'),
+        h('div', { class: 'nx-remote-actions' }, save));
+      for (const input of Object.values(inputs)) input.oninput = update;
+      const choose = h('div', { class: 'nx-remote-fields' },
+        h('div', { class: 'nx-remote-actions' }, signin, connect), consent,
+        field('Machine', selection, 'Choose the exact hardware to reserve.'),
+        field('Session minutes', minutes, 'Includes startup, idle time and teardown. The session is capped in Compute settings.'),
+        colab ? h('div', {}, field(idleSetting[0], idleMinutes,
+          'Release after this many minutes without compute activity, or at the session time cap if it comes first.'), idleError) : null,
+        budget, h('div', { class: 'nx-remote-actions' }, quoteButton, start), preview, memoryPreview);
+      const session = h('div', { class: 'nx-remote-fields', hidden: true },
+        h('div', { class: 'nx-remote-actions' }, identity, phase), details, readings.el, idleInfo,
+        h('div', { class: 'nx-remote-actions' }, use, notebook, stop));
+      body.append(h('div', { class: 'nx-remote-fields' }, accountInfo, choose, session, assignments, statusLine));
+      function update() {
+        choose.hidden = !!active || !!sessionId;
+        session.hidden = !active;
+        const offer = state?.offers.find(o => o.id === selection.value);
+        const account = state?.providers.find(p => p.id === provider);
+        const signing = state?.colab_signin;
+        const needsBudget = offer?.requires_paid_budget && colabCapKeys.some(k => !state.caps[k]);
+        if (needsBudget && budget.hidden) {
+          for (const key of colabCapKeys) inputs[key].value = state.caps[key] || '';
+        }
+        budget.hidden = !needsBudget;
+        for (const input of Object.values(inputs)) input.disabled = busy;
+        save.disabled = busy || !colabCapKeys.every(k => {
+          const input = inputs[k];
+          return input.valueAsNumber > 0 && input.valueAsNumber <= Number(input.max);
+        });
+        signin.hidden = !colab || !!account?.connected;
+        signin.disabled = busy || signing === 'waiting' || signing === 'code';
+        consent.hidden = !colab || signing !== 'code';
+        sendCode.disabled = busy;
+        connect.hidden = colab && !account?.connected;
+        connect.disabled = busy;
+        const value = idleMinutes.valueAsNumber;
+        const invalidIdle = colab && (!Number.isInteger(value) || value < Number(idleMinutes.min) || value > Number(idleMinutes.max));
+        idleError.hidden = !invalidIdle;
+        idleMinutes.setAttribute('aria-invalid', String(invalidIdle));
+        if (invalidIdle) idleMinutes.setAttribute('aria-describedby', idleError.id);
+        else idleMinutes.removeAttribute('aria-describedby');
+        selection.disabled = minutes.disabled = idleMinutes.disabled = busy;
+        quoteButton.disabled = busy || !selection.value || needsBudget || invalidIdle;
+        start.disabled = busy || !quote || needsBudget;
+        use.hidden = !onSelect || !!active?.notebook_only;
+        use.disabled = busy || !canUse(active);
+        notebook.hidden = !active?.notebook_only;
+        notebook.disabled = busy || active?.state !== 'ready';
+        stop.disabled = busy || active?.state === 'stopping';
+        set(stop, active?.state === 'release_failed' ? 'Retry release' : 'Stop machine');
+      }
+      function draw(next) {
+        if (!next || gone) return;
+        if (state && Object.keys(next.caps).some(k => state.caps[k] !== next.caps[k])) {
+          clearPreview();
+        }
+        state = next;
+        active = next.sessions.find(s => s.provider === provider && s.state !== 'stopped' && (!sessionId || s.id === sessionId));
+        const account = next.providers.find(p => p.id === provider);
+        if (colab) {
+          if (!idleEdited) idleMinutes.value = next.caps.colab_idle_minutes;
+          const quota = account?.free_quota || {};
+          const rate = account?.rate == null ? '' : Number(account.rate).toFixed(3) + ' CU/hr';
+          const amount = account?.paid_units ? Number(account.paid_units).toFixed(3) + ' paid CU' :
+            quota.remaining_tokens != null ? quota.remaining_tokens + ' free quota tokens' : '0 paid CU';
+          const refill = quota.next_refill ? 'Refill ' + new Date(Number(quota.next_refill) * 1000).toLocaleString() : '';
+          set(accountInfo, account?.connected ? [account.tier, amount, rate, refill,
+            account.eligibility ? '' : 'Machine eligibility unavailable'].filter(Boolean).join(' · ') :
+            ({ waiting: 'Waiting for Google sign-in…', code: 'Continue sign-in in your browser.', failed: 'Google sign-in did not complete. Try again.' })[next.colab_signin] || '');
+        } else set(accountInfo, account?.detail || '');
+        minutes.max = next.caps.max_minutes;
+        if (Number(minutes.value) > next.caps.max_minutes) {
+          minutes.value = next.caps.max_minutes; invalidate();
+        }
+        const offers = next.offers.filter(o => o.provider === provider);
+        const keys = JSON.stringify(offers.map(o => [o.id, o.name, o.price_hr, o.memory_gb, o.requires_paid_budget]));
+        if (keys !== offerKey) {
+          const old = selection.value;
+          offerKey = keys;
+          selection.replaceChildren(h('option', { value: '' }, 'Choose…'), ...offers.map(o =>
+            h('option', { value: o.id }, [o.name, o.memory_gb ? o.memory_gb + ' GiB' : '',
+              o.provider === 'runpod' ? money(o.price_hr) + '/h' : ''].filter(Boolean).join(' · '))));
+          if (offers.some(o => o.id === old)) selection.value = old;
+          else invalidate();
+        }
+        const existing = colab && !sessionId ? next.colab_assignments || [] : [];
+        const assignmentKey = JSON.stringify(existing);
+        if (assignments.dataset.rows !== assignmentKey) {
+          assignments.dataset.rows = assignmentKey;
+          assignments.hidden = !existing.length;
+          assignments.replaceChildren(...existing.map(row => h('div', { class: 'nx-remote-actions' },
+            h('span', {}, 'Existing Colab ' + (row.accelerator === 'NONE' ? 'CPU' : row.accelerator) +
+              (row.shape === 'HIGH_RAM' ? ' · High-RAM' : '')),
+            button('Release assignment', () => act(async () => {
+              draw(await call('stop-assignment', { id: row.id }));
+              set(statusLine, 'Colab assignment released');
+            }), 'stop'))));
+        }
+        if (active) {
+          const hw = active.hardware || {};
+          if (statusLine.textContent === 'Reading machine status…') set(statusLine, '');
+          set(identity, active.name);
+          set(phase, status(active.state));
+          set(details, active.error || hw.gpu || '');
+          set(idleInfo, idle(active));
+          readings.draw(active);
+        } else {
+          const last = next.sessions.at(-1);
+          const released = next.sessions.find(s => s.id === (stoppingId || sessionId) && s.state === 'stopped');
+          if (released) {
+            const fallback = restoredTargets.value;
+            const backOn = fallback?.id === released.id ? ' · back on ' + fallback.labels.join(' and ') : '';
+            set(statusLine, 'Machine released' + backOn + (released.error === 'Idle limit reached' ? ' · idle limit reached' : ''));
+          }
+          else if (sessionId) set(statusLine, 'Reading machine status…');
+          else if (last?.error) set(statusLine, last.error);
+        }
+        update();
+      }
+      update();
+      scope.add(watchCompute(draw));
+      act(async () => draw(await call('status')));
+      if (colab && !sessionId) call('connect', { provider }).then(draw, () => {});
+    },
+  });
+}
+
+export function mountComputeAccount(host, scope) {
+  const fields = {
+    max_usd: ['Spending cap · USD', { min: 0, max: 2, step: .1 }],
+    max_minutes: ['Session time cap · minutes', { min: 1, max: 120, step: 1 }],
+    colab_idle_minutes: idleSetting,
+    ...colabCaps,
+  };
+  const inputs = {};
+  const grid = h('div', { class: 'p7-grid' }, ...Object.entries(fields).map(([key, [label, props]]) => {
+    const input = inputs[key] = number(label, props);
+    input.oninput = () => dirty.add(key);
+    return field(label, input, key === 'colab_idle_minutes' ? 'Default for new Colab sessions.' : key.startsWith('colab') ?
+      'Set both Colab values to zero for free mode. Paid sessions reserve the unit cap multiplied by the price you enter.' : 'Applies to reservations in the Compute ledger.');
+  }));
+  const dirty = new Set();
+  const ledger = h('div', { class: 'p7-content' });
+  const message = h('div', { class: 'p7-basis', role: 'status' });
+  let live = false, saving = false, closed = false, lastLedger;
+  const save = button('Save caps', async () => {
+    saving = save.disabled = true;
+    try {
+      const next = await call('caps', { set: Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, Number(v.value)])) });
+      dirty.clear();
+      draw(next);
+      set(message, 'Caps saved');
+    } catch (e) { set(message, e.message); }
+    finally { saving = false; save.disabled = live; }
+  });
+  save.disabled = true;
+  host.classList.add('p7-fill');
+  host.append(h('div', { class: 'nx-remote-actions' }, machineButton(null, { provider: 'colab', label: 'Colab machines…' }),
+    button('RunPod sign-in…', () => openTerm('shell'), 'open')),
+    grid, h('div', { class: 'nx-remote-actions' }, save), message, ledger);
+  const title = h('div', { class: 'nx-page-t' });
+  function draw(data) {
+    if (closed || !data) return;
+    live = data.sessions.some(s => s.state !== 'stopped');
+    for (const [key, input] of Object.entries(inputs)) {
+      input.disabled = live;
+      if (!dirty.has(key)) input.value = data.caps[key];
+    }
+    save.disabled = live || saving;
+    const rows = data.sessions.slice().reverse().map(s => [s.name, status(s.state),
+      new Date(s.started * 1000).toLocaleString(), money(s.cost_usd), s.units == null ? '—' : Number(s.units).toFixed(3)]);
+    const key = JSON.stringify(rows);
+    if (lastLedger !== key) {
+      lastLedger = key;
+      set(title, 'Ledger · ' + money(data.spent_usd) + ' estimated');
+      ledger.replaceChildren(title, table(['Machine', 'State', 'Started', 'Cost', 'Compute units'], rows));
+    }
   }
-  function schedule() { if (!pending && !dead) { pending = true; queueMicrotask(paint); } }
-  const openMenu = () => import('./agents.js').then(m => m.openAgents?.()).catch(() => {});
-  document.addEventListener('bistro:agents-compute', openMenu);
-  const observer = new MutationObserver(schedule);
-  const root = document.querySelector('#app') || document.body;
-  observer.observe(root, { childList: true, subtree: true });
-  const off = effect(() => { const s = topic('compute').value; if (s) current = s; schedule(); });
-  call('status').then(s => { current = s; schedule(); }).catch(() => {});
-  initialized = () => { dead = true; off(); document.removeEventListener('bistro:agents-compute', openMenu); observer.disconnect(); document.querySelector('#r7-telem')?.remove(); document.querySelectorAll('.r7-targets').forEach(x => x.remove()); initialized = null; };
-  return initialized;
+  scope.add(() => { closed = true; });
+  scope.add(effect(() => draw(topic('compute').value)));
+  call('status').then(draw, e => set(message, e.message));
+}
+
+export function mountMachineTelemetry(mast) {
+  const frame = mast.querySelector('.nx-mast');
+  const brand = frame?.querySelector('.nx-brand-cluster');
+  const banner = brand?.querySelector('.nx-wide-banner');
+  const tag = frame?.querySelector('.nx-tag');
+  const voyage = tag?.querySelector('.nx-voyage');
+  const iconSlot = tag?.querySelector('#nx-icon-slot');
+  if (!banner || !voyage || !iconSlot) return () => {};
+  let machine;
+  const provider = h('strong', { class: 'tl-chip' });
+  const phase = h('span', { class: 'tl-act' });
+  const readings = machineReadings(true);
+  const summary = ['tl-chip', 'tl-name', 'tl-n', 'tl-n', 'tl-n'].map(className => h('span', { class: className }));
+  const button = h('button', { type: 'button', class: 'nx-remote-status nx-telem-bar', hidden: true,
+    'aria-label': 'Remote machine status', 'aria-haspopup': 'dialog',
+    onclick: () => { if (machine) openMachines(null, available, machine.id, machine.provider); },
+  }, h('span', { class: 'nx-remote-full' }, h('span', { class: 'tl-line' }, provider, phase), readings.el),
+  h('span', { class: 'nx-remote-summary' }, summary), h('span', { class: 'nx-remote-dot', 'aria-hidden': 'true' }));
+  const host = h('div', { class: 'nx-remote-telem' }, button);
+  frame.append(host);
+
+  function layout() {
+    if (!machine) return;
+    const rect = node => node.getBoundingClientRect();
+    const frameBox = rect(frame), tagBox = rect(tag), voyageBox = rect(voyage);
+    const icons = rect(tag.querySelector('.nx-icon-line') || iconSlot);
+    const left = Math.max(rect(brand).right, rect(banner).right);
+    const innerRight = frameBox.right - parseFloat(getComputedStyle(frame).paddingRight);
+    // The top band can extend past the icon row's left edge. On a stacked masthead,
+    // the area to the right of both rows is also available.
+    const bands = [
+      [left, frameBox.top, Math.min(tagBox.left, icons.left), frameBox.bottom - frame.clientTop - 3],
+      [left, frameBox.top, Math.min(tagBox.left, voyageBox.left), icons.top],
+      [Math.max(left, tagBox.right, icons.right), frameBox.top, innerRight, frameBox.bottom - frame.clientTop - 3],
+    ];
+    const gap = 2;
+    for (const view of ['full', 'compact', 'short', 'dot']) {
+      host.dataset.view = view;
+      const { width, height } = rect(button);
+      const band = bands.find(([x, y, right, bottom]) => right - x >= width + 2 * gap && bottom - y >= height + 2 * gap);
+      if (!band) continue;
+      const [x, y, right, bottom] = band;
+      host.style.left = (x + (right - x - width) / 2 - frameBox.left) + 'px';
+      host.style.top = (y + (bottom - y - height) / 2 - frameBox.top) + 'px';
+      host.style.visibility = 'visible';
+      return;
+    }
+    host.style.visibility = 'hidden';
+  }
+  const observer = new ResizeObserver(layout);
+  for (const el of [frame, brand, banner, tag, voyage, iconSlot]) observer.observe(el);
+  call('status').catch(e => toast({ kind: 'err', text: e.message }));
+  const stop = effect(() => {
+    const s = topic('remote_machine').value;
+    machine = s;
+    button.hidden = !s;
+    if (!s) return;
+    const hw = s.hardware || {};
+    const providerName = providerNames[s.provider] || s.provider;
+    const device = hw.gpu?.replace(/^(NVIDIA|Tesla) /, '') || (hw.device === 'cpu' ? 'CPU' : '');
+    set(provider, [providerName, device].filter(Boolean).join(' '));
+    set(phase, status(s.state));
+    const metrics = readings.draw(s);
+    const gpu = hw.gpu_utilization == null ? (s.state === 'release_failed' ? 'Pending' : status(s.state)) : 'GPU ' + utilization(hw);
+    const units = s.units == null ? '' : Number(s.units).toFixed(3) + ' CU';
+    [provider.textContent, gpu, units, money(s.cost_usd), idle(s) || 'Left ' + remaining(s)].forEach((value, i) => set(summary[i], value));
+    summary[2].hidden = !units;
+    const label = [s.name.replace(/ · Standard$/, ''), status(s.state), ...metrics].join(' · ');
+    button.setAttribute('aria-label', label);
+    button.dataset.tiph = label;
+    button.dataset.tip = 'Open machine controls.';
+    layout();
+  });
+  return () => { observer.disconnect(); stop(); host.remove(); };
 }

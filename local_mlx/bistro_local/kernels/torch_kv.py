@@ -8,6 +8,8 @@ every cache format can be tested identically on CPU and GPU.
 from __future__ import annotations
 
 import math
+import os
+import time
 from functools import lru_cache
 from typing import Any
 
@@ -20,6 +22,59 @@ from . import msl_sources as M
 SPLIT_K_THRESHOLD = 512
 SPLIT_K_CHUNK = 512
 CACHE_STEP = 256
+PREFILL_MIN_SQ = 16
+PREFILL_DEQUANT_BUDGET_BYTES = 128 << 20  # 128 MiB max transient per-layer FP16 K+V buffer
+
+# Opt-in stage profiler for prefill diagnostics (None = zero overhead on normal runs)
+PREFILL_PROFILE: dict[str, Any] | None = None
+_DEQUANT_SCRATCH: dict[tuple[str, torch.dtype, str], torch.Tensor] = {}
+
+
+def start_prefill_profile(*, sync_mps: bool = True) -> dict[str, Any]:
+    global PREFILL_PROFILE
+    PREFILL_PROFILE = {
+        "sync_mps": bool(sync_mps),
+        "update_s": 0.0,
+        "dequant_s": 0.0,
+        "sdpa_s": 0.0,
+        "interior_calls": 0,
+        "boundary_calls": 0,
+        "bf16_shader_calls": 0,
+        "fp16_fallback_calls": 0,
+        "t_len_sum": 0,
+    }
+    return PREFILL_PROFILE
+
+
+def stop_prefill_profile() -> dict[str, Any] | None:
+    global PREFILL_PROFILE
+    p = PREFILL_PROFILE
+    PREFILL_PROFILE = None
+    return p
+
+
+def _prof_sync(dev: torch.device) -> None:
+    if dev.type == "mps" and PREFILL_PROFILE is not None and PREFILL_PROFILE.get("sync_mps"):
+        torch.mps.synchronize()
+
+
+def _get_dequant_out(
+    shape: tuple[int, int, int, int],
+    dtype: torch.dtype,
+    device: torch.device,
+    scratch_tag: str | None,
+) -> torch.Tensor:
+    if scratch_tag is None or torch.is_grad_enabled():
+        return torch.empty(shape, dtype=dtype, device=device)
+    need = 1
+    for d in shape:
+        need *= d
+    key = (str(device), dtype, scratch_tag)
+    buf = _DEQUANT_SCRATCH.get(key)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty((need,), dtype=dtype, device=device)
+        _DEQUANT_SCRATCH[key] = buf
+    return buf[:need].view(shape)
 
 
 def _mps_shader_available() -> bool:
@@ -86,6 +141,117 @@ def _compile_affine_partial(head_dim: int, k_bits: int, v_bits: int, group_size:
         ],
     )
     return torch.mps.compile_shader(msl), kname
+
+
+@lru_cache(maxsize=64)
+def _compile_affine_v2_single(
+    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int
+):
+    header, body = M.affine_gqa_v2_single_body(
+        head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices
+    )
+    kname = f"bistro_mps_sdpa_v2_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}"
+    msl = M.wrap_for_compile_shader(
+        kname,
+        header,
+        body,
+        [
+            ("device const float*", "Q"),
+            ("device const uint8_t*", "K_q"),
+            ("device const half*", "K_scales"),
+            ("device const half*", "K_biases"),
+            ("device const uint8_t*", "V_q"),
+            ("device const half*", "V_scales"),
+            ("device const half*", "V_biases"),
+            ("device const int*", "params"),
+            ("device const float*", "fparams"),
+            ("device float*", "O"),
+        ],
+    )
+    return torch.mps.compile_shader(msl), kname
+
+
+@lru_cache(maxsize=64)
+def _compile_affine_v2_partial(
+    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int
+):
+    header, body = M.affine_gqa_v2_partial_body(
+        head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices
+    )
+    kname = f"bistro_mps_sdpa_v2p_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}"
+    msl = M.wrap_for_compile_shader(
+        kname,
+        header,
+        body,
+        [
+            ("device const float*", "Q"),
+            ("device const uint8_t*", "K_q"),
+            ("device const half*", "K_scales"),
+            ("device const half*", "K_biases"),
+            ("device const uint8_t*", "V_q"),
+            ("device const half*", "V_scales"),
+            ("device const half*", "V_biases"),
+            ("device const int*", "params"),
+            ("device const float*", "fparams"),
+            ("device float*", "partial_out"),
+            ("device float*", "partial_max"),
+            ("device float*", "partial_sum"),
+        ],
+    )
+    return torch.mps.compile_shader(msl), kname
+
+
+@lru_cache(maxsize=32)
+def _compile_splitk_reduce_exp2(head_dim: int):
+    header, body = M.splitk_reduce_exp2_body(head_dim)
+    kname = f"bistro_mps_sdpa_red2_{head_dim}"
+    msl = M.wrap_for_compile_shader(
+        kname,
+        header,
+        body,
+        [
+            ("device const float*", "partial_out"),
+            ("device const float*", "partial_max"),
+            ("device const float*", "partial_sum"),
+            ("device const int*", "rparams"),
+            ("device float*", "O"),
+        ],
+    )
+    return torch.mps.compile_shader(msl), kname
+
+
+@lru_cache(maxsize=64)
+def _compile_affine_dequant(head_dim: int, bits: int, group_size: int, out_dtype_name: str = "float16"):
+    header, body = M.affine_dequant_fp16_body(head_dim, bits, group_size, out_dtype=out_dtype_name)
+    tag = "bf16" if out_dtype_name == "bfloat16" else "f16"
+    out_ct = "device bfloat*" if out_dtype_name == "bfloat16" else "device half*"
+    kname = f"bistro_mps_deq_{tag}_{head_dim}_b{bits}_g{group_size}"
+    msl = M.wrap_for_compile_shader(
+        kname,
+        header,
+        body,
+        [
+            ("device const uint8_t*", "packed"),
+            ("device const half*", "scales"),
+            ("device const half*", "biases"),
+            ("device const int*", "dparams"),
+            (out_ct, "out"),
+        ],
+    )
+    return torch.mps.compile_shader(msl), kname
+
+
+@lru_cache(maxsize=64)
+def _compile_affine_dequant_fp16(head_dim: int, bits: int, group_size: int):
+    return _compile_affine_dequant(head_dim, bits, group_size, "float16")
+
+
+@lru_cache(maxsize=64)
+def _try_compile_affine_dequant_bf16(head_dim: int, bits: int, group_size: int):
+    try:
+        return _compile_affine_dequant(head_dim, bits, group_size, "bfloat16")
+    except Exception:
+        return None
 
 
 @lru_cache(maxsize=32)
@@ -411,6 +577,243 @@ def _choose_split_k(Hq: int, Sq: int, Skv: int) -> tuple[bool, int, int]:
     return True, num_chunks, chunk_size
 
 
+def fast_dequant_affine_torch(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    biases: torch.Tensor,
+    bits: int,
+    group_size: int,
+    head_dim: int,
+    t_start: int,
+    t_len: int,
+    *,
+    out_dtype: torch.dtype = torch.float16,
+    scratch_tag: str | None = None,
+) -> torch.Tensor:
+    """Decode `[B, Hkv, t_start : t_start + t_len]` packed affine K/V to contiguous FP16 or BF16."""
+    if bits == 16:
+        return packed[:, :, t_start : t_start + t_len].to(out_dtype).contiguous()
+    B, Hkv, kv_stride = packed.shape[0], packed.shape[1], packed.shape[2]
+    if packed.device.type == "mps" and _mps_shader_available() and M.can_use_affine_dequant_fp16(head_dim, bits, group_size):
+        b_hkv = B * Hkv
+        total_vecs = b_hkv * t_len
+        n_tgs = (total_vecs + 3) // 4
+        dparams = _args(packed.device, "deq_dparams", [b_hkv, kv_stride, t_start, t_len])
+        if out_dtype == torch.bfloat16:
+            bf_compiled = _try_compile_affine_dequant_bf16(head_dim, bits, group_size)
+            if bf_compiled is not None:
+                if PREFILL_PROFILE is not None:
+                    PREFILL_PROFILE["bf16_shader_calls"] += 1
+                lib, kname = bf_compiled
+                out = _get_dequant_out((B, Hkv, t_len, head_dim), torch.bfloat16, packed.device, scratch_tag)
+                getattr(lib, kname)(
+                    packed, scales, biases, dparams, out,
+                    threads=(n_tgs * 128, 1, 1),
+                    group_size=(128, 1, 1),
+                )
+                return out
+        if PREFILL_PROFILE is not None:
+            PREFILL_PROFILE["fp16_fallback_calls"] += 1
+        out = _get_dequant_out((B, Hkv, t_len, head_dim), torch.float16, packed.device, scratch_tag)
+        lib, kname = _compile_affine_dequant_fp16(head_dim, bits, group_size)
+        getattr(lib, kname)(
+            packed, scales, biases, dparams, out,
+            threads=(n_tgs * 128, 1, 1),
+            group_size=(128, 1, 1),
+        )
+        return out.to(out_dtype) if out_dtype != torch.float16 else out
+    sl = slice(t_start, t_start + t_len)
+    out_f32 = dequantize_unpack_affine(
+        packed[:, :, sl], scales[:, :, sl], biases[:, :, sl], bits, group_size, head_dim
+    )
+    return out_f32.to(out_dtype) if out_dtype != torch.float32 else out_f32
+
+
+def _can_fast_prefill_torch(B: int, Hkv: int, Sq: int, t_len: int, D: int) -> bool:
+    return Sq >= PREFILL_MIN_SQ and (2 * B * Hkv * t_len * D * 2) <= PREFILL_DEQUANT_BUDGET_BYTES
+
+
+def fused_affine_prefill_torch(
+    queries: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    k_biases: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    v_biases: torch.Tensor,
+    *,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    scale: float,
+    seq_len_kv: int,
+    is_causal: bool = True,
+    window_size: int = 0,
+    attention_mask: torch.Tensor | None = None,
+    dequant_scratch: bool = False,
+) -> torch.Tensor:
+    """Fast prefill fork on Torch MPS/CPU: 1-launch FP16/BF16 dequant (exact held encoding) + native Flash SDPA."""
+    B, Hq, Sq, D = queries.shape
+    Hkv = k_packed.shape[1]
+    dev = queries.device
+    q_offset = seq_len_kv - Sq
+    t_start = max(0, q_offset - window_size + 1) if window_size > 0 else 0
+    t_len = seq_len_kv - t_start
+    prof = PREFILL_PROFILE
+
+    if prof is not None:
+        _prof_sync(dev)
+        t_deq0 = time.perf_counter()
+    target_dt = queries.dtype if queries.dtype in (torch.float16, torch.bfloat16) else torch.float32
+    k_d = fast_dequant_affine_torch(
+        k_packed, k_scales, k_biases, k_bits, group_size, D, t_start, t_len,
+        out_dtype=target_dt, scratch_tag=("k" if dequant_scratch else None),
+    )
+    v_d = fast_dequant_affine_torch(
+        v_packed, v_scales, v_biases, v_bits, group_size, D, t_start, t_len,
+        out_dtype=target_dt, scratch_tag=("v" if dequant_scratch else None),
+    )
+    if queries.dtype != k_d.dtype:
+        k_d = k_d.to(queries.dtype)
+        v_d = v_d.to(queries.dtype)
+    if prof is not None:
+        _prof_sync(dev)
+        prof["dequant_s"] += time.perf_counter() - t_deq0
+        prof["interior_calls"] += 1
+        prof["t_len_sum"] += int(t_len)
+
+    attn_mask = attention_mask
+    use_is_causal = False
+    if attn_mask is not None:
+        if t_start > 0 and attn_mask.shape[-1] == seq_len_kv:
+            attn_mask = attn_mask[..., t_start:]
+        if window_size > 0:
+            q_idx = torch.arange(q_offset, seq_len_kv, device=dev)[:, None]
+            k_idx = torch.arange(t_start, seq_len_kv, device=dev)[None, :]
+            win_keep = k_idx > (q_idx - window_size)
+            if attn_mask.dtype == torch.bool:
+                attn_mask = attn_mask & win_keep
+            else:
+                attn_mask = attn_mask.masked_fill(~win_keep, float("-inf"))
+    else:
+        if window_size > 0:
+            q_idx = torch.arange(q_offset, seq_len_kv, device=dev)[:, None]
+            k_idx = torch.arange(t_start, seq_len_kv, device=dev)[None, :]
+            keep = (k_idx <= q_idx) if is_causal else torch.ones((Sq, t_len), dtype=torch.bool, device=dev)
+            attn_mask = keep & (k_idx > (q_idx - window_size))
+        elif is_causal and seq_len_kv == Sq:
+            use_is_causal = True
+        elif is_causal and seq_len_kv > Sq:
+            q_idx = torch.arange(q_offset, seq_len_kv, device=dev)[:, None]
+            k_idx = torch.arange(seq_len_kv, device=dev)[None, :]
+            attn_mask = k_idx <= q_idx
+
+    if prof is not None:
+        _prof_sync(dev)
+        t_sd0 = time.perf_counter()
+    out = F.scaled_dot_product_attention(
+        queries, k_d, v_d,
+        attn_mask=attn_mask,
+        scale=scale,
+        is_causal=use_is_causal,
+        enable_gqa=(Hq != Hkv),
+    )
+    if prof is not None:
+        _prof_sync(dev)
+        prof["sdpa_s"] += time.perf_counter() - t_sd0
+    return out
+
+
+def fused_affine_sdpa_v2_torch(
+    queries: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    k_biases: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    v_biases: torch.Tensor,
+    *,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    scale: float,
+    seq_len_kv: int,
+    is_causal: bool = True,
+    window_size: int = 0,
+    sparse_v_thresh: float = 1e-6,
+    fast_prefill: bool = True,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    B, Hq, Sq, D = queries.shape
+    Hkv = k_packed.shape[1]
+    kv_stride = k_packed.shape[2]
+    q_offset = seq_len_kv - Sq
+    t_start = max(0, q_offset - window_size + 1) if window_size > 0 else 0
+    t_len = seq_len_kv - t_start
+
+    if queries.device.type != "mps" or not _mps_shader_available():
+        return fused_affine_sdpa_torch(
+            queries, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases,
+            k_bits=k_bits, v_bits=v_bits, group_size=group_size, scale=scale,
+            seq_len_kv=seq_len_kv, is_causal=is_causal, window_size=window_size,
+            sparse_v_thresh=sparse_v_thresh,
+        )
+    if fast_prefill and _can_fast_prefill_torch(B, Hkv, Sq, t_len, D):
+        return fused_affine_prefill_torch(
+            queries, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases,
+            k_bits=k_bits, v_bits=v_bits, group_size=group_size, scale=scale,
+            seq_len_kv=seq_len_kv, is_causal=is_causal, window_size=window_size,
+            attention_mask=attention_mask,
+        )
+    if Hkv <= 0 or Hq % Hkv != 0 or not M.can_use_affine_gqa_v2(D, k_bits, v_bits, group_size):
+        return fused_affine_sdpa_torch(
+            queries, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases,
+            k_bits=k_bits, v_bits=v_bits, group_size=group_size, scale=scale,
+            seq_len_kv=seq_len_kv, is_causal=is_causal, window_size=window_size,
+            sparse_v_thresh=sparse_v_thresh,
+        )
+
+    gqa_ratio = Hq // Hkv
+    simds, slices, h_per_simd, head_tiles = M.gqa_v2_config(D, gqa_ratio)
+    tg_size = simds * M.SIMD_SIZE
+    dev = queries.device
+    q_f32 = queries.float().contiguous()
+    fparams = _args(dev, "v2_fparams", [float(scale), float(sparse_v_thresh)], torch.float32)
+    out_f32 = torch.empty((B, Hq, Sq, D), dtype=torch.float32, device=dev)
+
+    use_splitk, num_chunks, chunk_size = M.choose_split_k_v2(
+        B, Hkv, head_tiles, Sq, seq_len_kv, simds, slices, window_size=window_size
+    )
+    if not use_splitk:
+        params = _args(dev, "v2_params", [Hq, Hkv, Sq, seq_len_kv, q_offset, int(is_causal), int(window_size), kv_stride])
+        lib, kname = _compile_affine_v2_single(D, k_bits, v_bits, group_size, simds, slices, h_per_simd)
+        getattr(lib, kname)(
+            q_f32, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases, params, fparams, out_f32,
+            threads=(Hkv * head_tiles * Sq * tg_size, B, 1),
+            group_size=(tg_size, 1, 1),
+        )
+        return out_f32.to(queries.dtype)
+
+    params = _args(dev, "v2_params_sk", [Hq, Hkv, Sq, seq_len_kv, q_offset, int(is_causal), int(window_size), kv_stride, num_chunks, chunk_size])
+    p_out = torch.empty((B, Hq, Sq, num_chunks, D), dtype=torch.float32, device=dev)
+    p_max = torch.empty((B, Hq, Sq, num_chunks), dtype=torch.float32, device=dev)
+    p_sum = torch.empty((B, Hq, Sq, num_chunks), dtype=torch.float32, device=dev)
+    plib, pkname = _compile_affine_v2_partial(D, k_bits, v_bits, group_size, simds, slices, h_per_simd)
+    getattr(plib, pkname)(
+        q_f32, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases, params, fparams, p_out, p_max, p_sum,
+        threads=(Hkv * head_tiles * Sq * num_chunks * tg_size, B, 1),
+        group_size=(tg_size, 1, 1),
+    )
+    rparams = _args(dev, "v2_rparams", [Hq, Sq, num_chunks])
+    rlib, rkname = _compile_splitk_reduce_exp2(D)
+    getattr(rlib, rkname)(
+        p_out, p_max, p_sum, rparams, out_f32,
+        threads=(Hq * Sq * M.SIMD_SIZE, B, 1),
+        group_size=(M.SIMD_SIZE, 1, 1),
+    )
+    return out_f32.to(queries.dtype)
+
+
 def _ref_attention_f32(q: torch.Tensor, k_f32: torch.Tensor, v_f32: torch.Tensor, scale: float, is_causal: bool, window_size: int) -> torch.Tensor:
     B, Hq, Sq, D = q.shape
     Hkv, Skv = k_f32.shape[1], k_f32.shape[2]
@@ -676,8 +1079,17 @@ def _grow_tensor(buf: torch.Tensor | None, part: torch.Tensor, prev: int, step: 
     n = part.shape[2]
     needed = prev + n
     if buf is None or needed > buf.shape[2]:
-        alloc = ((needed + step - 1) // step) * step
-        new_buf = torch.zeros((*part.shape[:2], alloc, *part.shape[3:]), dtype=part.dtype, device=part.device)
+        cur = buf.shape[2] if buf is not None else 0
+        if cur == 0:
+            alloc = ((needed + step - 1) // step) * step
+        else:
+            # Geometric growth capped at 2048-token stride: eliminates O(N^2) MPS realloc+copy
+            # across 8K+ chunked prefill while landing exactly on 4K / 8K multiples.
+            alloc = cur
+            while alloc < needed:
+                alloc += min(alloc, 2048)
+            alloc = ((alloc + step - 1) // step) * step
+        new_buf = torch.empty((*part.shape[:2], alloc, *part.shape[3:]), dtype=part.dtype, device=part.device)
         if buf is not None and prev > 0:
             new_buf[:, :, :prev].copy_(buf[:, :, :prev])
         buf = new_buf
@@ -726,11 +1138,27 @@ class _FusedTorchLayerBase(CacheLayerMixin):
 class FusedAffineTorchLayer(_FusedTorchLayerBase):
     """Transformers Cache layer backed by packed affine K/V tensors + fused MPS kernel."""
 
-    def __init__(self, k_bits: int = 8, v_bits: int = 4, group_size: int = 32, window_size: int = 0, sparse_v_thresh: float = 1e-6):
+    def __init__(
+        self,
+        k_bits: int = 8,
+        v_bits: int = 4,
+        group_size: int = 32,
+        window_size: int = 0,
+        sparse_v_thresh: float = 1e-6,
+        kernel_version: str = "v1",
+        fast_prefill: bool | None = None,
+        dequant_scratch: bool = False,
+    ):
         super().__init__(window_size=window_size, sparse_v_thresh=sparse_v_thresh)
         self.k_bits = M._validate_affine_bits(k_bits)
         self.v_bits = M._validate_affine_bits(v_bits)
         self.group_size = int(group_size)
+        self.kernel_version = str(kernel_version or "v1")
+        if fast_prefill is None:
+            self.fast_prefill = (self.kernel_version == "v2") or (os.environ.get("BISTRO_FUSED_FAST_PREFILL", "") == "1")
+        else:
+            self.fast_prefill = bool(fast_prefill)
+        self.dequant_scratch = bool(dequant_scratch)
         self.k_q: torch.Tensor | None = None
         self.k_scales: torch.Tensor | None = None
         self.k_biases: torch.Tensor | None = None
@@ -746,8 +1174,31 @@ class FusedAffineTorchLayer(_FusedTorchLayerBase):
             gs //= 2
         self.group_size = gs
 
+        prof = PREFILL_PROFILE
+        if prof is not None:
+            _prof_sync(key_states.device)
+            t_u0 = time.perf_counter()
+
         prev = self.seq_len
         n = key_states.shape[-2]
+        if self.k_bits == 16 and self.v_bits == 16:
+            # Pure 16-bit boundary layers stay in native 16-bit dtype (avoids BF16->FP16->BF16 copy every chunk)
+            store_dt = key_states.dtype if key_states.dtype in (torch.float16, torch.bfloat16) else torch.float16
+            self.k_q = _grow_tensor(self.k_q, key_states.to(store_dt).contiguous(), prev)
+            self.v_q = _grow_tensor(self.v_q, value_states.to(store_dt).contiguous(), prev)
+            self.seq_len = prev + n
+            k_out = self.k_q[:, :, : self.seq_len]
+            v_out = self.v_q[:, :, : self.seq_len]
+            if k_out.dtype != key_states.dtype:
+                k_out = k_out.to(key_states.dtype)
+                v_out = v_out.to(value_states.dtype)
+            self.keys, self.values = k_out, v_out
+            if prof is not None:
+                _prof_sync(key_states.device)
+                prof["update_s"] += time.perf_counter() - t_u0
+                prof["boundary_calls"] += 1
+            return k_out, v_out
+
         kq, ks, kb = quantize_pack_affine(key_states, self.k_bits, self.group_size)
         vq, vs, vb = quantize_pack_affine(value_states, self.v_bits, self.group_size)
         self.k_q = _grow_tensor(self.k_q, kq, prev)
@@ -757,12 +1208,9 @@ class FusedAffineTorchLayer(_FusedTorchLayerBase):
         self.v_scales = _grow_tensor(self.v_scales, vs, prev) if self.v_bits < 16 else vs
         self.v_biases = _grow_tensor(self.v_biases, vb, prev) if self.v_bits < 16 else vb
         self.seq_len = prev + n
-
-        if self.k_bits == 16 and self.v_bits == 16:
-            k_out = self.k_q[:, :, : self.seq_len].to(key_states.dtype)
-            v_out = self.v_q[:, :, : self.seq_len].to(value_states.dtype)
-            self.keys, self.values = k_out, v_out
-            return k_out, v_out
+        if prof is not None:
+            _prof_sync(key_states.device)
+            prof["update_s"] += time.perf_counter() - t_u0
 
         # Return packed views whose shape[:3] == (B, Hkv, Skv), tagged for fused attention dispatch
         k_handle = self.k_q[:, :, : self.seq_len]
@@ -800,6 +1248,26 @@ class FusedAffineTorchLayer(_FusedTorchLayerBase):
                     query, k_f, v_f, attn_mask=attention_mask, scale=scale,
                     enable_gqa=(query.shape[1] != k_f.shape[1]),
                 )
+        B, _Hq, Sq, D = query.shape
+        Hkv = self.k_q.shape[1]
+        q_offset = self.seq_len - Sq
+        t_start = max(0, q_offset - self.window_size + 1) if self.window_size > 0 else 0
+        t_len = self.seq_len - t_start
+        use_fp = bool(getattr(self, "fast_prefill", False))
+        if use_fp and _can_fast_prefill_torch(B, Hkv, Sq, t_len, D):
+            return fused_affine_prefill_torch(
+                query, self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases,
+                k_bits=self.k_bits, v_bits=self.v_bits, group_size=self.group_size, scale=scale,
+                seq_len_kv=self.seq_len, is_causal=is_causal, window_size=self.window_size,
+                attention_mask=attention_mask, dequant_scratch=bool(getattr(self, "dequant_scratch", False)),
+            )
+        if getattr(self, "kernel_version", "v1") == "v2":
+            return fused_affine_sdpa_v2_torch(
+                query, self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases,
+                k_bits=self.k_bits, v_bits=self.v_bits, group_size=self.group_size, scale=scale,
+                seq_len_kv=self.seq_len, is_causal=is_causal, window_size=self.window_size,
+                sparse_v_thresh=self.sparse_v_thresh, fast_prefill=use_fp, attention_mask=attention_mask,
+            )
         return fused_affine_sdpa_torch(
             query, self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases,
             k_bits=self.k_bits, v_bits=self.v_bits, group_size=self.group_size, scale=scale,
@@ -956,16 +1424,21 @@ def make_torch_cache_layer(fmt_id: str, model, layer_index: int, n_layers: int, 
     sparse_v = float(s.get("sparse_v_thresh", 1e-6))
     group = int(s.get("group", 32) or 32)
 
+    fast_prefill = s.get("fast_prefill", None)
+    deq_scratch = bool(s.get("dequant_scratch", False))
+
     if _is_boundary(layer_index, n_layers, boundary) and fmt_id != "fused_k16v4":
         return FusedAffineTorchLayer(k_bits=16, v_bits=16, group_size=group, window_size=window, sparse_v_thresh=0.0)
     if fmt_id == "fused_k8v4":
-        return FusedAffineTorchLayer(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineTorchLayer(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, dequant_scratch=deq_scratch)
+    if fmt_id == "fused_k8v4_v2":
+        return FusedAffineTorchLayer(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, kernel_version="v2", fast_prefill=(True if fast_prefill is None else bool(fast_prefill)), dequant_scratch=deq_scratch)
     if fmt_id == "fused_k16v4":
-        return FusedAffineTorchLayer(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineTorchLayer(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, dequant_scratch=deq_scratch)
     if fmt_id == "fused_int4":
-        return FusedAffineTorchLayer(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineTorchLayer(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, dequant_scratch=deq_scratch)
     if fmt_id == "fused_k8v2":
-        return FusedAffineTorchLayer(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineTorchLayer(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, dequant_scratch=deq_scratch)
     if fmt_id == "fused_polar4":
         return FusedPolarTorchLayer(bits=4, k_mode="polar", k_group=group, window_size=window, sparse_v_thresh=sparse_v)
     if fmt_id == "fused_k8_polar4":

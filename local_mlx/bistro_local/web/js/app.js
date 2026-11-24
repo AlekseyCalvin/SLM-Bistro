@@ -18,6 +18,7 @@ import { mountModelPanel } from './model_panel.js';
 import { installBistro } from './bistro.js';
 import { installPicker } from './picker.js';
 import { restoreValues, remember } from './remember.js';
+import { mountMachineTelemetry } from './compute.js';
 
 const $ = s => document.querySelector(s);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -159,6 +160,7 @@ async function boot() {
   initRoles(confirmAction);
   UI.picker = true;   // set before the first drawBars, which leaves out the two buttons the picker replaces
   mountFrame(k => openModule(k));
+  UI.stopMachineTelemetry = mountMachineTelemetry($('#mast'));
   installPicker();
   mountTerm();
   UI.stopLoading = mountLoading();

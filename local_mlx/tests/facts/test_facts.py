@@ -116,6 +116,33 @@ class Facts(unittest.TestCase):
         self.assertLess(max(times),.15)
         print('PASS budget cached max_ms',round(max(times)*1000,3),flush=True)
 
+    def test_training_budget_route_uses_selected_remote_memory(self):
+        from bistro_local import compute_remote as remote
+
+        gib = 1 << 30
+        gpu = {'id': 'gpu', 'provider': 'colab', 'target': 'colab:L4', 'state': 'ready',
+               'name': 'Colab L4 · Standard', 'device': 'cuda',
+               'hardware': {'device_total_bytes': 45 * gib // 2, 'device_free_bytes': 21 * gib,
+                            'host_total_bytes': 53 * gib, 'host_available_bytes': 50 * gib}}
+        cpu = {'id': 'cpu', 'provider': 'colab', 'state': 'ready',
+               'name': 'Colab CPU · Standard', 'device': 'cpu',
+               'hardware': {'host_total_bytes': 12 * gib, 'host_available_bytes': 10 * gib}}
+        account = {'paidComputeUnitsBalance': 100, 'eligibleAccelerators': [{'variant': 'GPU', 'models': ['L4']}]}
+        offers = remote._colab_catalog(account)[1]
+        spec = {'model': str(checkpoint(self.p / 'model')), 'framework': 'mlx', 'max_length': 64}
+        with (patch.object(remote, 'FILE', self.p / 'compute.json'), patch.object(remote, 'OFFERS', offers),
+              patch.object(facts, 'host_memory', side_effect=AssertionError('Read Mac memory for a remote target'))):
+            remote._save({'sessions': [gpu, cpu]})
+            for row, kind, total, occupied in [(gpu, 'VRAM', 22.5, 1.5), (cpu, 'RAM', 12, 2)]:
+                with self.subTest(kind=kind):
+                    b = api.budget({}, {'spec': dict(spec, target='colab:session/' + row['id'])})
+                    self.assertEqual((b['machine'], b['memory_kind'], b['framework']), (row['name'], kind, 'torch'))
+                    self.assertEqual((b['total_gb'], b['other_gb'], b['fits']), (total, occupied, 'ok'))
+            quote = api.budget({}, {'spec': dict(spec, target='colab:L4')})
+            self.assertEqual((quote['total_gb'], quote['other_gb'], quote['fits']), (22.5, None, 'unknown'))
+            unknown = api.budget({}, {'spec': dict(spec, target='colab:session/missing')})
+            self.assertEqual((unknown['total_gb'], unknown['fits']), (None, 'unknown'))
+
     def test_module_range_validation(self):
         self.assertEqual(MF.selected_layers({'start':2,'end':4},8),[2,3])
         self.assertEqual(MF.selected_layers([3,1,1],8),[1,3])
@@ -256,6 +283,8 @@ class Facts(unittest.TestCase):
             return NS(sha='fixed-revision',siblings=[NS(rfilename=n,size=len(files[n])) for n in names])
         def download(repo,*,local_dir,allow_patterns,**kw):
             for name in allow_patterns:(Path(local_dir)/name).write_bytes(files[name])
+        def fetch(repo,name,*,local_dir,**kw):  # Lease.prepare downloads file by file for byte progress
+            (Path(local_dir)/name).write_bytes(files[name]);return str(Path(local_dir)/name)
         for policy,usable in (('after_success',True),('after_success',False),('never',True),('always',False)):
             slug=policy+str(usable)
             job=self.p/slug;job.mkdir()
@@ -266,7 +295,8 @@ class Facts(unittest.TestCase):
             statefiles.write(job/'spec.json',s);statefiles.write(job/'status.json',{'artifact':str(out)})
             seen=[]
             with patch.object(L,'policy',return_value=policy),patch('huggingface_hub.HfApi') as api_,\
-                 patch('huggingface_hub.snapshot_download',side_effect=download),patch.dict(os.environ,BISTRO_JOB=job.name),\
+                 patch('huggingface_hub.snapshot_download',side_effect=download),\
+                 patch('huggingface_hub.hf_hub_download',side_effect=fetch),patch.dict(os.environ,BISTRO_JOB=job.name),\
                  patch.object(progress,'SINK',side_effect=lambda topic,value:seen.append((topic,value))),\
                  patch('bistro_local.registration.resolve',return_value={}):
                 api_.return_value.repo_info.side_effect=info

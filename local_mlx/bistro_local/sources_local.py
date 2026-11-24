@@ -39,6 +39,12 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          "reductions or dot products", GH + "triton-lang/triton-ext"),
         ("Hugging Face PEFT 0.21 (every PeftType)", "adapter inspection, attachment and mixing on torch; weight-delta "
          "tuners merged into MLX weights in float32 (adapters.py)", GH + "huggingface/peft"),
+        ("Magnitude (magnitudedev/magnitude, clean-room algorithmic reimplementation)",
+         "storage-resolution perturbation yardstick (r = sqrt(error_power / step_power_T) <= alpha), evidence-separated "
+         "atomic kernel cache with zero-retime reselect(), isolated capability probes, VFT-budgeted multi-unit "
+         "tuning (tuner.py), and GQA-shared zero-dequant affine K8/V4 Metal attention with fp16(1024) mantissa byte "
+         "unpack, algebraic qsum/v_bias absorption, and 4-key halving-exchange score reduction (msl_sources.py, "
+         "fused_k8v4_v2)", GH + "magnitudedev/magnitude"),
     ]),
     ("◉ LOCAL · SKILLS · MCP · TYPED GENERATION · RETRIEVAL", [
         ("Agent Skills specification", "SKILL.md metadata, selected instructions, scripts and on-demand resources",
@@ -128,6 +134,11 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          "mixed_2_6 / 3_4 / 3_6 / 4_6 per-layer bit recipes", GH + "ml-explore/mlx-lm/blob/main/mlx_lm/convert.py"),
         ("llama.cpp server --fit / --fit-target", "llama.cpp places GPU layers and MoE experts to fit device memory",
          GH + "ggml-org/llama.cpp/blob/master/tools/server/README.md"),
+        ("Magnitude (magnitudedev/magnitude, clean-room algorithmic reimplementation)",
+         "cross-layer pooled MoE expert bank, 20-tracker half-life eviction race, counterfactual exclusive-catch "
+         "HintGate, reserved double-buffered prefill conveyor preventing hot-cache wipes, headroom-gated direct "
+         "F_NOCACHE I/O, and adaptive windowed optimistic zero-spin hit execution (expert_pool.py)",
+         GH + "magnitudedev/magnitude"),
     ]),
     ("◉ LOCAL · TORCH ON THE APPLE GPU", [
         ("PyTorch docs, torch.nn.functional.scaled_dot_product_attention",

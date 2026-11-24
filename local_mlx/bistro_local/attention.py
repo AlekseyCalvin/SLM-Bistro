@@ -168,12 +168,8 @@ def _cache() -> dict:
 
 
 def _remember(key: str, choice: str) -> None:
-    import json
-    d = _cache()
-    d[key] = choice
-    f = _cache_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(d, indent=1))
+    from . import statefiles
+    statefiles.update(_cache_file(), lambda old: {**(old if isinstance(old, dict) else {}), key: choice})
 
 
 def _set(model, impl: str) -> bool:
@@ -290,11 +286,236 @@ def _timed_long(model, dev, ids, n) -> tuple[float, int]:
     return seconds, grown
 
 
+def tune_v2(
+    model,
+    tok=None,
+    key: str = "",
+    *,
+    profile="standard",
+    budget_s: float = 20.0,
+    cache=None,
+    reselect_only: bool = False,
+    include_mfa_probe: bool = False,
+) -> dict:
+    """Perturbation-gated, evidence-cached fork of `tune()` powered by `bistro_local.tuner`.
+
+    - Evaluates every attention candidate against eager (or the model's current impl) using the
+      storage-resolution perturbation yardstick `r = sqrt(error_power / step_power_T) <= alpha`
+      (plus KL and top-1 diagnostics recorded alongside in raw evidence).
+    - Persists atomic evidence in `KernelCache` so switching `profile` (`standard`, `strict`,
+      `tight`, `bit_exact`) calls `reselect()` with zero re-timing, while also keeping
+      `attention.json` updated for legacy readers.
+    - When `include_mfa_probe=True` on MPS, tests UMFA in an isolated child process before
+      considering `umfa*` candidates so off-queue MPS assertions cannot kill the server.
+    """
+    from . import tuner
+
+    cfg = getattr(model, "config", None)
+    cur = str(getattr(cfg, "_attn_implementation", "") or "")
+    rep = {"was": cur or "model's own", "chose": cur or "model's own", "checked": {}, "why": "", "tuner": "v2"}
+    if not cur or not hasattr(model, "set_attn_implementation") or cur.startswith(("flash", "paged")):
+        rep["why"] = "the model has no switchable attention; it runs its own (remote eager functions get verified SDPA twins)"
+        return rep
+    try:
+        p = next(model.parameters())
+    except StopIteration:
+        return rep
+
+    dev, dt = p.device, p.dtype
+    prof = tuner.resolve_profile(profile)
+    kc = cache if cache is not None else tuner.KernelCache()
+    base_key = "|".join([
+        key or str(getattr(cfg, "_name_or_path", "")),
+        str(getattr(cfg, "_commit_hash", "") or ""),
+        type(model).__name__,
+        dev.type,
+        str(dt).replace("torch.", ""),
+        "long",
+    ])
+    ev_key = f"attn_v2|{base_key}"
+
+    existing = kc.load_choice(ev_key)
+    if existing is not None:
+        chosen_rec = existing if existing.profile == prof else kc.reselect(ev_key, prof)
+        if chosen_rec is not None and (chosen_rec.winner_id == cur or _set(model, chosen_rec.winner_id)):
+            _remember(base_key, chosen_rec.winner_id)
+            rep.update(
+                chose=chosen_rec.winner_id,
+                why=f"cached evidence ({chosen_rec.reason})",
+                profile=prof.name,
+                reselected=(existing.profile != prof),
+            )
+            return rep
+    if reselect_only:
+        rep["why"] = "no cached evidence available to reselect"
+        return rep
+
+    was_training = model.training
+    model.eval()
+    try:
+        import time
+        t_start = time.perf_counter()
+        ids, am, cut = _probe(model, tok, dev)
+        pad_id = int(ids[1, 0])
+
+        def raw_logits(impl: str):
+            if impl != str(model.config._attn_implementation) and not _set(model, impl):
+                return None
+            with torch.inference_mode():
+                return _logits(model(ids, attention_mask=am))[:, cut:].contiguous()
+
+        ref_name = "eager" if (cur == "eager" or _set(model, "eager")) else cur
+        if ref_name != "eager":
+            _set(model, cur)
+        ref_lg = raw_logits(ref_name)
+        if ref_lg is None or not torch.isfinite(ref_lg).all():
+            _set(model, cur)
+            rep["why"] = (f"the reference ({ref_name}) gives non-finite logits in {str(dt).replace('torch.', '')}; "
+                          "attention left unchanged (try bfloat16)")
+            return rep
+        ref_lp = ref_lg.float().log_softmax(-1)
+        ref_top1 = ref_lg.argmax(-1)
+
+        candidates = [ref_name, NAME, "sdpa"]
+        if dev.type == "mps":
+            try:
+                from .kernels import mfa
+                if include_mfa_probe:
+                    verdict = mfa.probe_safe(cache=kc)
+                    rep["mfa_probe"] = verdict
+                    if verdict.get("ok"):
+                        candidates.extend(["umfa", "umfa_int8", "umfa_int4"])
+                elif mfa.is_available():
+                    candidates.extend(["umfa", "umfa_int8", "umfa_int4"])
+            except Exception:
+                pass
+        candidates.append(cur)
+
+        ev_list: list[tuner.CandidateEvidence] = []
+        prefill_times: dict[str, float] = {}
+        ok_impls: list[str] = [ref_name]
+        observations: dict[str, tuner.NumericalObservation] = {
+            ref_name: tuner.compare_outputs(ref_lg, ref_lg, governing_dtype=dt, extra={"kl_mean": 0.0, "kl_row": 0.0, "top1_agree": 1.0})
+        }
+
+        for impl in dict.fromkeys(candidates):
+            if impl == ref_name:
+                continue
+            try:
+                cand_lg = raw_logits(impl)
+            except Exception as exc:
+                rep["checked"][impl] = f"failed ({type(exc).__name__})"
+                ev_list.append(tuner.CandidateEvidence(id=impl, failed=True, error=f"{type(exc).__name__}: {str(exc)[:140]}"))
+                continue
+            if cand_lg is None:
+                rep["checked"][impl] = "not accepted"
+                ev_list.append(tuner.CandidateEvidence(id=impl, failed=True, error="not accepted by model"))
+                continue
+            cand_lp = cand_lg.float().log_softmax(-1)
+            kl = (ref_lp.exp() * (ref_lp - cand_lp)).sum(-1).nan_to_num(1e9)
+            kl_mean = float(kl.mean())
+            kl_row = float(kl.mean(-1).max())
+            top1_agree = float((cand_lg.argmax(-1) == ref_top1).float().mean())
+            obs = tuner.compare_outputs(
+                ref_lg,
+                cand_lg,
+                governing_dtype=dt,
+                extra={"kl_mean": kl_mean, "kl_row": kl_row, "top1_agree": top1_agree},
+            )
+            observations[impl] = obs
+            good, why_obs = tuner.admit(obs, prof)
+            rep["checked"][impl] = f"r={obs.ratio:.2g}, KL={kl_mean:.3f}" + ("" if good else f" ✗ ({why_obs})")
+            if good:
+                ok_impls.append(impl)
+            else:
+                ev_list.append(tuner.CandidateEvidence(id=impl, observation=obs, latency_ms=None))
+
+        # Time reference + all observed (finite) candidates so strict->relaxed reselect has timings too
+        timed_targets = list(dict.fromkeys([*ok_impls, *[k for k, o in observations.items() if o.layout_match and o.nonfinite_exact]]))
+        short_ms: dict[str, float] = {}
+        for impl in timed_targets:
+            _set(model, impl)
+            pre, dec = _timed(model, dev, ids, pad_id)
+            prefill_times[impl] = pre
+            short_ms[impl] = (pre + dec) * 1e3
+            rep["checked"][impl] = rep["checked"].get(impl, "reference") + f" · {short_ms[impl]:.0f} ms"
+
+        long_res: dict[str, tuple[float, int]] = {}
+        remaining_s = budget_s - (time.perf_counter() - t_start)
+        if len(timed_targets) > 1 and prefill_times and remaining_s > 0.5:
+            n = _long_length(model, max(prefill_times.values()), len(timed_targets))
+            while n >= 512 and max(prefill_times.values()) * (n / 256.0) * len(timed_targets) > remaining_s:
+                n //= 2
+            if n >= 512:
+                for impl in timed_targets:
+                    if time.perf_counter() - t_start >= budget_s:
+                        break
+                    _set(model, impl)
+                    try:
+                        long_res[impl] = _timed_long(model, dev, ids, n)
+                    except Exception as exc:
+                        rep["checked"][impl] += f" · {n} tokens failed ({type(exc).__name__})"
+                for k, (sec, grown) in long_res.items():
+                    rep["checked"][k] += f" · {n} tokens {sec * 1e3:.0f} ms" + (f", +{grown >> 20} MB" if grown else "")
+                if long_res:
+                    rep["long_tokens"] = n
+
+        # Build complete evidence rows (replaces un-timed placeholders)
+        ev_by_id = {e.id: e for e in ev_list}
+        for impl in timed_targets:
+            if impl in long_res:
+                lat_ms = long_res[impl][0] * 1e3
+                mem_b = int(long_res[impl][1])
+            else:
+                lat_ms = short_ms[impl]
+                mem_b = 0
+            ev_by_id[impl] = tuner.CandidateEvidence(
+                id=impl,
+                is_reference=(impl == ref_name),
+                latency_ms=lat_ms,
+                memory_bytes=mem_b,
+                observation=observations[impl],
+                extra={"short_ms": short_ms[impl]},
+            )
+
+        ev_rec = tuner.EvidenceRecord(
+            key=ev_key,
+            reference_id=ref_name,
+            candidates=list(ev_by_id.values()),
+            promoted_chain=[c.id for c in sorted((e for e in ev_by_id.values() if e.latency_ms is not None), key=lambda e: -(e.latency_ms or 0.0))],
+            tie_prefer=[NAME, "sdpa"],
+            max_memory_factor=2.0 if long_res else 1.0,
+            max_memory_overhead_bytes=(128 << 20) if long_res else None,
+        )
+        choice = kc.save(ev_rec, prof, near_factor=1.05)
+        _set(model, choice.winner_id)
+        _remember(base_key, choice.winner_id)
+        rep.update(
+            chose=choice.winner_id,
+            why=choice.reason,
+            profile=prof.name,
+            evidence_digest=choice.evidence_digest,
+        )
+    except Exception as e:
+        _set(model, cur)
+        rep["why"] = f"tuning skipped ({type(e).__name__}: {str(e)[:120]})"
+    finally:
+        model.train(was_training)
+    return rep
+
+
 def tune(model, tok=None, key: str = "") -> dict:
     """Measure, don't guess: the model's own eager attention (or its current one, if it takes no other) is the
     reference; every implementation the model accepts is checked against it on a probe with a left-padded row, and
     the fastest whose token distributions match (mean KL ≤ KL_MEAN, every row ≤ KL_ROW) is kept. The choice is cached
-    per model, revision, device and dtype. Returns a report."""
+    per model, revision, device and dtype. Returns a report.
+
+    Set `BISTRO_TUNER=v2` to opt into the perturbation-gated, evidence-cached `tune_v2()` fork.
+    """
+    import os
+    if os.environ.get("BISTRO_TUNER", "").strip().lower() == "v2":
+        prof = os.environ.get("BISTRO_TUNER_PROFILE", "standard")
+        return tune_v2(model, tok=tok, key=key, profile=prof)
     cfg = getattr(model, "config", None)
     cur = str(getattr(cfg, "_attn_implementation", "") or "")
     rep = {"was": cur or "model's own", "chose": cur or "model's own", "checked": {}, "why": ""}

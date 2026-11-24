@@ -85,11 +85,76 @@ def is_built() -> bool:
 OPT_IN = "BISTRO_UMFA"
 
 
+def _probe_fingerprint() -> str:
+    """Fingerprint tying a cached child-probe verdict to torch, OS, and compiled UMFA binaries."""
+    import platform
+    parts = [platform.platform(), f"torch-{torch.__version__}"]
+    for p in (
+        UMFA_SWIFT_RELEASE / "libMFAFFI.dylib",
+        UMFA_SWIFT_DEBUG / "libMFAFFI.dylib",
+        *sorted(UMFA_EXT_DIR.glob("metal_sdpa_extension*.so")),
+    ):
+        try:
+            st = p.stat()
+            parts.append(f"{p.name}:{st.st_size}:{int(st.st_mtime)}")
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
+def probe_safe(*, force: bool = False, timeout_s: float = 15.0, cache=None) -> dict[str, Any]:
+    """Run UMFA's real MPS smoke test inside an isolated child process.
+
+    Prevents an off-queue MPS commit (`SIGTRAP` / `EXC_BREAKPOINT`) from killing
+    the parent Bistro server; caches the verdict in KernelCache's protected
+    `probes/` folder keyed by OS + torch + binary mtime/size.
+    """
+    if not is_built():
+        return {"ok": False, "crashed": False, "timed_out": False, "reason": "UMFA extension not built", "cached": False}
+    from .. import tuner
+
+    kc = cache if cache is not None else tuner.KernelCache()
+    probe_code = (
+        "import json, os, sys, torch\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+        "os.environ['BISTRO_UMFA'] = '1'\n"
+        "from bistro_local.kernels import mfa\n"
+        "if not (hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()):\n"
+        "    print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': False, 'reason': 'mps unavailable'}))\n"
+        "    raise SystemExit(0)\n"
+        "ext = mfa._load_extension()\n"
+        "if ext is None or not ext.is_metal_available():\n"
+        "    print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': False, 'reason': 'extension or metal unavailable'}))\n"
+        "    raise SystemExit(0)\n"
+        "q = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
+        "k = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
+        "v = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
+        "out = ext.metal_scaled_dot_product_attention(q, k, v, is_causal=True)\n"
+        "torch.mps.synchronize()\n"
+        "ok = bool(torch.isfinite(out).all().item())\n"
+        "print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': ok, 'reason': 'mps smoke passed' if ok else 'non-finite'}))\n"
+    )
+    return tuner.run_capability_probe(
+        "umfa_mps_sdpa",
+        probe_code,
+        fingerprint=_probe_fingerprint(),
+        timeout_s=timeout_s,
+        cache=kc,
+        force=force,
+    )
+
+
 def is_available() -> bool:
     import os
-    if os.environ.get(OPT_IN) != "1":
+    mode = os.environ.get(OPT_IN, "")
+    if mode == "probe":
+        verdict = probe_safe()
+        if not verdict.get("ok"):
+            _note_once("probe-fail", f"Metal Flash Attention disabled by isolated probe ({verdict.get('reason', 'failed')})")
+            return False
+    elif mode != "1":
         _note_once("opt-in", "Metal Flash Attention is built but not loaded: its operator override traps on this torch "
-                   f"build's MPS stream (set {OPT_IN}=1 to test it in a separate process)")
+                   f"build's MPS stream (set {OPT_IN}=1 or {OPT_IN}=probe to test it safely in a separate process)")
         return False
     if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
         return False

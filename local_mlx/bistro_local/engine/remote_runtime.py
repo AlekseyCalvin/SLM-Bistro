@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .. import compute_remote, progress
+from ..colab_transport import ConnectionLost, KernelLink
 from ..rpc import RpcError
 
 _PREFIX = "BISTRO_INFERENCE "
@@ -31,13 +32,6 @@ def _bundle(path):
         # Some settings and fallback model recipes are static package data.
         for file in (SRC / "bistro_local" / "train").glob("*.json"):
             archive.add(file, str(Path("bistro_local/train") / file.name), recursive=False)
-        # The floors the app's code needs; the machine keeps its image and installs only what is missing or older.
-        import io
-        from ..remote_env import floors
-        raw = floors().encode()
-        info = tarfile.TarInfo("floors.json")
-        info.size = len(raw)
-        archive.addfile(info, io.BytesIO(raw))
 
 
 class Transport:
@@ -50,6 +44,7 @@ class Transport:
         self.deadline = session["deadline"]
         self.job = "inference-" + self.sid
         self.closed = False
+        self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
             from ..train.remote import _ssh_target
             flags, host = _ssh_target(self.resource)
@@ -61,17 +56,28 @@ class Transport:
         while True:
             try:
                 return self.execute(snippet, timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except (ConnectionLost, subprocess.TimeoutExpired):
                 if time.time() >= self.deadline:
                     raise TimeoutError("The Compute session reached its inference deadline")
-                progress.activity("remote", "Waiting on the Compute machine (a slow round trip; retrying)")
+                progress.activity("remote", "Reconnecting to the remote machine")
+                time.sleep(.25)
+
+    def remaining(self):
+        if self.session.get("job") == self.job:
+            current = compute_remote._get(self.sid)
+            if current["state"] != "busy" or current.get("job") != self.job:
+                if self.link is not None:
+                    self.link.close()
+                raise OSError("The remote session was stopped.")
+        return self.deadline - time.time()
 
     def execute(self, snippet, timeout=90):
         # Snippets use only serialized request parameters. No session secrets go into their source.
-        if time.time() >= self.deadline:
+        timeout = min(timeout, self.remaining())
+        if timeout <= 0:
             raise TimeoutError("The Compute session reached its inference deadline")
-        if self.colab:
-            return compute_remote.colab_exec(self.resource, snippet, timeout=timeout)
+        if self.link is not None:
+            return self.link.execute(snippet, timeout=min(timeout, 15))
         return compute_remote._command([*self.ssh, "python -"], timeout=timeout, stdin=snippet)
 
     def upload(self, file):
@@ -83,6 +89,43 @@ class Transport:
             with file.open("rb") as inp:
                 subprocess.run([*self.ssh, "cat > " + remote], stdin=inp, check=True, timeout=120,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _events(self, prefix, cursor, watch):
+        # Short windows stream flushed batches via IOPub and leave a regular
+        # opportunity to deliver cancellation to the detached worker.
+        snippet = prefix + f"""import base64,json,time
+f=p/'events.jsonl'
+cursor={cursor}
+end=time.monotonic()+{1.0 if watch else 0}
+while True:
+    text=b''
+    if f.is_file():
+        with f.open('rb') as r:
+            r.seek(cursor)
+            text=r.read(64<<10)
+    cursor+=len(text)
+    finished=(p/'finished').is_file() and (not f.is_file() or cursor>=f.stat().st_size)
+    if text or finished or not {watch!r}:
+        print({_PREFIX!r}+json.dumps([base64.b64encode(text).decode(),finished]),flush=True)
+    if finished or time.monotonic()>=end:
+        break
+    time.sleep(.04)
+"""
+        if not watch:
+            frames = (self.poll(snippet),)
+        else:
+            timeout = min(15, self.remaining())
+            if timeout <= 0:
+                raise TimeoutError("The Compute session reached its inference deadline")
+            frames = self.link.stream(snippet, timeout=timeout)
+        pending = ""
+        for frame in frames:
+            pending += frame
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                if line.startswith(_PREFIX):
+                    encoded, ended = json.loads(line[len(_PREFIX):])
+                    yield base64.b64decode(encoded), ended
 
     def boot(self, stop):
         prefix = f"from pathlib import Path\np=Path({str(self.root)!r})\n"
@@ -97,15 +140,12 @@ class Transport:
             if stop is not None and stop.is_set():
                 raise InterruptedError("Remote setup cancelled")
             self.upload(file)
-        # The image's Python and CUDA torch stay as they are; remote_env installs only what the image lacks.
-        from ..remote_env import INSTALL, PROBE
+        from ..remote_env import PROBE
         setup = """set -eu
 echo "Unpacking the code"
 tar -xzf code.tgz
-echo "Checking the image's libraries"
-""" + INSTALL + """
 export PYTHONPATH="$PWD" BISTRO_NO_MLX=1 BISTRO_SETTINGS_DIR="$PWD/settings" BISTRO_LOCAL_ROOT="$PWD/data"
-export BISTRO_FAST_DIR="$PWD/fast" BISTRO_LLAMACPP_PORT=7888
+export BISTRO_FAST_DIR="$PWD/fast" BISTRO_WORK_DIR="$PWD/work" BISTRO_LLAMACPP_PORT=7888
 echo "Starting the worker"
 exec python -B -m bistro_local.engine.remote_worker "$PWD" "$1"
 """
@@ -162,6 +202,13 @@ print({_PREFIX!r}+json.dumps(dict(ready=(p/'ready').is_file(),exit=x.read_text()
         raise InterruptedError("Remote setup cancelled")
 
     def request(self, name, payload, stop=None):
+        if self.session.get('job') == self.job:
+            with compute_remote.colab_activity(self.session):
+                yield from self._request(name, payload, stop)
+        else:
+            yield from self._request(name, payload, stop)
+
+    def _request(self, name, payload, stop):
         if name not in _KEYS or self.closed:
             raise ValueError("The Compute inference worker is disconnected")
         rid = uuid.uuid4().hex
@@ -175,48 +222,45 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
     f.write_bytes(base64.b64decode({encoded!r}))
     f.replace(p/'request.json')
 """
-        self.poll(launch)   # safe to repeat: a request already placed or taken is not written again
         cursor = 0
         finished = cancelled = False
         terminal = None
         has_terminal = False
+        pending = b""
         try:
+            self.poll(launch)  # retry by the same request ID
             while not finished:
                 if stop and stop.is_set() and not cancelled:
-                    self.execute(prefix + "(p/'cancel').touch()")
+                    self.poll(prefix + "(p/'cancel').touch()")
                     cancelled = True
-                poll = prefix + f"""import base64,json
-f=p/'events.jsonl'
-text=b''
-if f.is_file():
-    with f.open('rb') as r:
-        r.seek({cursor})
-        text=r.read(1<<20)
-    text=text[:text.rfind(b'\\n')+1]
-print({_PREFIX!r}+json.dumps([base64.b64encode(text).decode(), (p/'finished').is_file()]))
-"""
-                reply = self.poll(poll)
-                line = next((x[len(_PREFIX):] for x in reply.splitlines() if x.startswith(_PREFIX)), None)
-                if line is None:
-                    raise OSError("The Compute inference worker returned no event cursor")
-                encoded_lines, remote_finished = json.loads(line)
-                data = base64.b64decode(encoded_lines)
-                cursor += len(data)
-                for line in data.splitlines():
-                    row = json.loads(line)
-                    if row["event"] == "error":
-                        raise RpcError(row["value"])
-                    if row["event"] == "end":
-                        terminal, has_terminal = row["value"], True
-                    else:
-                        yield row["event"], row["value"]
-                if remote_finished and has_terminal:
-                    finished = True
-                    yield "end", terminal
-                elif remote_finished and not data:
-                    raise OSError("The Compute inference request ended without a receipt")
-                elif not data:
-                    time.sleep(.5)
+                watch = self.colab and name == "generate" and not cancelled
+                received = False
+                try:
+                    for data, remote_finished in self._events(prefix, cursor, watch):
+                        received = received or bool(data)
+                        cursor += len(data)
+                        rows = (pending + data).split(b"\n")
+                        pending = rows.pop()
+                        for line in rows:
+                            row = json.loads(line)
+                            if row["event"] == "error":
+                                raise RpcError(row["value"])
+                            if row["event"] == "end":
+                                terminal, has_terminal = row["value"], True
+                            else:
+                                yield row["event"], row["value"]
+                        if remote_finished:
+                            if not has_terminal or pending:
+                                raise OSError("The Compute inference request ended without a receipt")
+                            finished = True
+                except ConnectionLost:
+                    progress.activity("remote", "Reconnecting to the remote machine")
+                    if time.time() >= self.deadline:
+                        raise TimeoutError("The Compute session reached its inference deadline") from None
+                    time.sleep(.25)
+                if not received and not watch and not finished:
+                    time.sleep(.12 if self.colab else .5)
+            yield "end", terminal
         finally:
             # Terminal data is local now. On an abandoned reader the worker still sees cancellation.
             try:
@@ -227,6 +271,8 @@ print({_PREFIX!r}+json.dumps([base64.b64encode(text).decode(), (p/'finished').is
     def disconnect(self):
         if self.closed:
             return
+        if self.link is not None:
+            self.link.close()
         compute_remote.stop(self.sid)
         self.closed = True
 
@@ -249,22 +295,30 @@ def load(settings, stop, transport=None):
     session = transport.session if transport is not None else compute_remote.acquire_for_inference(sid)
     try:
         transport = transport or Transport(session)
-        transport.boot(stop)
+        with compute_remote.colab_activity(session):
+            transport.boot(stop)
         spec = asdict(settings)
         if Path(spec["repo"]).expanduser().is_absolute():
             raise RpcError("This Compute model needs a Hub checkpoint ID", "Choose a Hub model from the Menu.")
         use_gguf = bool(settings.gguf_file or str(settings.repo).lower().endswith(".gguf"))
         spec["backend"] = (("llama.cpp-cuda" if session["device"] == "cuda" else "llama.cpp-cpu") if use_gguf
                            else "torch-cuda" if session["device"] == "cuda" else "torch-cpu")
+        if not use_gguf:
+            from .host import facts
+            model = facts(settings.repo, settings.revision or None)
+            spec["_checkpoint_scheme"] = str((model.get("quantized") or {}).get("scheme") or "").lower()
         result = None
         for event, value in transport.request("load", spec, stop):
             if event == "end":
                 result = value
+            elif event == "activity":
+                progress.activity("remote", value["text"])
         if not result or not result.get("loaded"):
             raise InterruptedError("Remote load ended before the model was ready")
         gpu = session.get("hardware", {}).get("gpu") or session["name"]
         device = str(gpu if isinstance(gpu, str) else session["name"])
         result["remote"] = dict(session_id=sid, backend=result["backend"], device=device,
+                                label=session['name'].removesuffix(' · Standard'),
                                 hardware=session.get("hardware", {}), deadline=session["deadline"])
         result["backend"], result["spec"] = settings.backend, asdict(settings)
         result["effective"]["backend"] = settings.backend

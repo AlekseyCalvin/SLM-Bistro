@@ -248,14 +248,21 @@ def _runtime_profile(s, f, fw, bpe, batch, length, selected):
 
 def budget(raw, *, facts=None, host=None):
     s = {**Mt.defaults(), **{k: v for k, v in raw.items() if k != 'preflight'}}
+    from .. import compute_remote
+    remote = compute_remote.training_memory(s.get('target'))
+    if remote:
+        s.update(framework='torch', device=remote['device'])
     fw = framework(s)
     f = facts if facts is not None else MF.components(s['model'])
     f, load_note = _training_facts(f, s)
-    host = host if host is not None else host_memory()
-    total, reserve, other = (float(host[k]) for k in ('total', 'reserve', 'other'))
+    host = host if host is not None else remote if remote is not None else host_memory()
+    total, reserve, other = (host[k] for k in ('total', 'reserve', 'other'))
+    memory = {'total_gb': total / GiB if total else None, 'reserve_gb': reserve / GiB,
+              'other_gb': other / GiB if other is not None else None,
+              'host_basis': host.get('basis', 'Caller-supplied host bytes'),
+              'machine': host.get('machine'), 'memory_kind': host.get('memory_kind', 'RAM')}
     if f['totals']['bytes'] is None or f.get('hidden') is None:
-        return {'total_gb': total / GiB, 'reserve_gb': reserve / GiB, 'other_gb': other / GiB,
-                'parts': [], 'peak_gb': None, 'fits': 'tight', 'offload_gb': None, 'basis': 'estimate',
+        return {**memory, 'parts': [], 'peak_gb': None, 'fits': 'unknown', 'offload_gb': None, 'basis': 'estimate',
                 'error_pct': None, 'warnings': f['warnings'], 'available': False}
     n, hidden = f['layers'], int(f['hidden'])
     layers = MF.selected_layers(s.get('layers'), n)
@@ -375,7 +382,7 @@ def budget(raw, *, facts=None, host=None):
         ('recovery', 'Committed recovery state', recovery, 'MLX keeps one committed parameter and optimizer snapshot for rollback.'),
         ('runtime', 'Runtime and workspaces', runtime, cal.get('note', 'Interpreter and allocator workspace allowance from earlier probes; not a measured peak.'))]
     peak = sum(p[2] for p in parts)
-    room = total - reserve - other
+    room = total - reserve - (other or 0) if total else None
     measured = raw.get('preflight')
     # A measurement is usable only when it belongs to this exact complete spec.
     import hashlib
@@ -389,14 +396,14 @@ def budget(raw, *, facts=None, host=None):
         parts.append(('measured_adjustment', 'Measured preflight adjustment', observed - peak,
                       'Difference between this exact spec\'s measured preflight and the estimated parts.'))
         peak, basis = observed, 'measured'
-    return {'total_gb': total / GiB, 'reserve_gb': reserve / GiB, 'other_gb': other / GiB,
+    return {**memory,
             'parts': [{'key': k, 'label': label, 'gb': v / GiB, 'note': note} for k, label, v, note in parts],
-            'peak_gb': peak / GiB, 'fits': 'over' if peak > room else 'tight' if peak > room * .85 else 'ok',
-            'offload_gb': max(0, peak - room) / GiB, 'basis': basis,
+            'peak_gb': peak / GiB, 'fits': 'over' if room is not None and peak > room else
+            'unknown' if room is None or other is None else 'tight' if peak > room * .85 else 'ok',
+            'offload_gb': max(0, peak - room) / GiB if room is not None else None, 'basis': basis,
             'error_pct': profile['error_pct'] if profile and basis == 'calibrated' else None,
             'spec_key': signature, 'unit': 'GiB', 'trained_params': trained, 'state_slots': slots,
             'framework': fw, 'longest_tokens': length,
-            'host_basis': host.get('basis', 'Caller-supplied host bytes'),
             'model_footprint_gb': weights / GiB, 'logits_workspace_gb': logits / GiB,
             'measurement_scope': 'Training/preflight envelope: max(process physical footprint, allocator peak + cache). RSS is a separate residency counter. Loading/conversion transients are separate.',
             'basis_note': ('Exact-spec measured preflight on this machine.' if basis == 'measured' else

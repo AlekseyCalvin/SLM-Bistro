@@ -39,7 +39,7 @@ function editor(key, data, patch) {
   return field(LABELS[key], input, NOTES[key], noteKey(key));
 }
 
-export function computePanel(host, sc) {
+export function hardwarePanel(host, sc) {
   host.classList.add('p7-fill', 'p7-compute'); let dead = false; sc.add(() => { dead = true; });
   const status = h('div', { class: 'p7-basis', role: 'status' }); host.append(status); status.textContent = 'Reading runtime capabilities…';
   request('/api/modules', {}).then(data => {
@@ -51,9 +51,8 @@ export function computePanel(host, sc) {
       h('div', { class: 'p7-row' }, h('button', { class: 'b', onclick: async () => {
         try { const r = await request('/api/modules', { set: patch }); Object.assign(data, r); syncLegacy(r.values); for (const k of Object.keys(patch)) delete patch[k]; status.textContent = 'Saved · applied to idle execution, or on its next operation'; }
         catch (e) { error(e); }
-      } }, 'Save compute'), h('button', { class: 'b quiet', onclick: () => UI.go('manager', 'Runtimes') }, 'Runtime maintenance…')), status);
+      } }, 'Save hardware'), h('button', { class: 'b quiet', onclick: () => UI.go('manager', 'Runtimes') }, 'Runtime maintenance…')), status);
     status.textContent = 'Capabilities measured by the layout process · settings apply to inference; training keeps its own memory governor';
-    cacheSwitches(controls, () => dead);
   }, e => { status.textContent = e.message; error(e); });
 }
 
@@ -85,7 +84,8 @@ export function cachePanel(host, sc) {
       const data = await request('/api/modules', {}); if (dead) return; syncLegacy(data.values); patch = {}; controls.replaceChildren();
       for (const key of ['kv_reuse', 'kv_persist', 'kv_hot_mb', 'kv_cold_gb']) controls.append(editor(key, data, patch));
       const rt = data.runtime;
-      const rows = [{ key: 'kv_hot', label: 'Prompt KV in memory', bytes: rt.kv_hot_bytes, policy: 'Least recently used · also released under pressure' }, { key: 'mlx_pool', label: 'MLX freed-buffer pool', bytes: rt.mlx_pool_bytes, policy: 'Reusable allocations · limit set in Compute' }, ...data.caches];
+      cacheSwitches(controls, () => dead);
+      const rows = [{ key: 'kv_hot', label: 'Prompt KV in memory', bytes: rt.kv_hot_bytes, policy: 'Least recently used · also released under pressure' }, { key: 'mlx_pool', label: 'MLX freed-buffer pool', bytes: rt.mlx_pool_bytes, policy: 'Reusable allocations · limit set in Hardware' }, ...data.caches];
       content.replaceChildren(table(['Cache', 'Allocated size', 'Policy / location', ''], rows.map(r => [r.label, bytes(r.bytes), h('div', { class: 'p7-path' }, r.policy, r.path ? h('span', null, r.path) : null),
         r.key === 'staging' ? h('button', { class: 'b sm open', onclick: () => UI.go('manager', 'Library') }, 'Manage rows…') : h('button', { class: 'b sm danger', onclick: () => confirmClear(r) }, 'Clear…'),
       ])));

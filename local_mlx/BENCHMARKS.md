@@ -408,6 +408,36 @@ experts cached, the chat drafts from prompt lookup: explain 3/96 tokens, edit 33
   tokens, hits (45%) and prefetches (2,721, 76% used) with no copy, at 8.7 / 20.5 tok/s. A standby controller now
   also attaches to this layout: on a faked shortage it installed 8/64 slots on a resident load, with identical
   tokens.
+- **Plain decoding and grouped prefill** (2026-11-22/23). The rows above ran with prompt-lookup drafts on. Plain
+  decoding (Offload Drafts off, the A1+A2 gate, `tests/gpu/neon_m1_a1a2_expert_pool.py`) left the resident text at
+  token 90 of 96 on *explain* at 16 slots, on a near-tie (13.414 against 13.398). Cause: cached expert calls took
+  other MLX matmul kernels than the resident call (DESIGN.md → Memory, expert cache). Every cached call now takes the
+  resident call's kernels, and every row of the gate matches the resident output, OLMoE and Ling-3.0-tiny alike:
+  plain decoding at 32, 16 and 8 slots and a second turn, grouped prefill under and over 64 pairs (logits
+  bit-identical), drafted runs replayed on the resident model, and for Ling (18 linear-attention layers) the
+  recurrent state after forced and real draft rejections (max difference 0.0). Prefetch 1, 96 tokens, explain /
+  edit tok/s, median of three interleaved runs (expert cache, pooled bank, expert cache, …; 2026-11-23, after
+  the pooled bank's planning and window fixes in Neon's round M2):
+
+  | Model | Slots | Expert cache | Pooled bank (`BISTRO_EXPERT_CACHE=pooled`) | Pooled / cache |
+  | :--- | :--- | :--- | :--- | :--- |
+  | OLMoE | 64 (resident) | 121.5 / 120.6 · 3.76 GB | | |
+  | OLMoE | 32 | 23.9 / 34.5 · hits 88% | 49.7 / 50.4 · hits 90% · 2.01 GB | 2.08 / 1.46 |
+  | OLMoE | 16 | 23.8 / 23.3 · hits 83% · 2.01 GB | 26.9 / 28.5 · hits 86% · 1.16 GB | 1.13 / 1.22 |
+  | OLMoE | 8 | 23.4 / 22.5 · hits 77% · 1.15 GB | 25.4 / 24.5 · hits 80% · 0.73 GB | 1.09 / 1.09 |
+  | Ling-3.0-tiny | 128 (resident) | 93.3 / 93.0 · 4.26 GB | | |
+  | Ling-3.0-tiny | 32 | 37.6 / 34.1 · hits 84% · 2.40 GB | 36.7 / 33.1 · hits 86% · 1.49 GB | 0.98 / 0.97 |
+  | Ling-3.0-tiny | 16 | 23.8 / 29.1 · hits 78% · 1.50 GB | 30.0 / 27.9 · hits 80% · 1.03 GB | 1.26 / 0.96 |
+  | Ling-3.0-tiny | 8 | 14.6 / 14.9 · hits 72% · 1.04 GB | 16.5 / 15.7 · hits 75% · 0.80 GB | 1.13 / 1.05 |
+
+  The three runs of a row lie within a few percent of each other (interquartile range 0.1–3.7 tok/s); single runs
+  the day before had moved by up to 50% with identical hits. Memory is the peak during decoding (the cache's first
+  row after the resident load read 3.7 GB at OLMoE 32 slots and is left out). Per token, waiting on each layer's
+  router indices is 70–75% of the time in every row (OLMoE at 32 slots: 31.8 of 41.9 ms with the cache, 15.5 of
+  20.1 ms pooled), against 2–16 ms of reads and 1–7 ms of planning: the per-layer sync, not the disk, sets the pace.
+  The pooled bank's 2× at 32 slots is its optimistic window running layers without that sync. Ling loads through
+  `mlx_compat`: mlx-lm 0.32.2 refuses its quantized `kv_b_proj`, and the checkpoint names its stacked experts and
+  short convolutions differently. Its router (a gate holding a bare weight matrix) predicts experts since round M2.
 
 **llama.cpp `--fit`** (b12064, Qwen2.5-0.5B-Instruct Q4_K_M, 469 MB, "Count from one to ten.", 40 tokens):
 
@@ -750,3 +780,25 @@ Torch CPU self-speculation (early exit, draft length 3, single short Paris promp
 21.4 tok/s versus 53.2 tok/s for plain decode. Inductor compilation in this environment attempted a dynamic
 library load which could not resolve `@rpath/libc++.1.dylib`. The production route retried the same turn with
 eager decoding and returned the same answer. No compiled Torch throughput is reported.
+
+## Compressed KV cache: fused K8/V4, v1 and v2 · 2026-11-23
+
+SmolLM2-360M-Instruct, M3, `tests/gpu/neon_m1_b1_k8v4_v2.py` (results in `tests/gpu/neon_m1_b1_results.json`;
+`kernels/kv.py` carries the same figures as each format's evidence). Keys at 8 bits, values at 4. Both formats
+agree with fp16 on every top-1 token of the probe (KL 1e-4, MLX and MPS), and every synthetic parity shape passes the
+strict check. Prefill / decode tok/s, one pass per format in the order shown (fast formats first):
+
+| Backend | Context | fp16 | `fused_k8v4` (v1) | `fused_k8v4_fast_prefill` | `fused_k8v4_v2` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| MLX | 4K | 2,769 / 64.6 | 467 / 38.6 | 2,658 / 37.4 | 2,672 / 51.5 |
+| MLX | 8K | 2,196 / 52.3 | 254 / 33.3 | 2,050 / 33.3 | 2,043 / 55.0 |
+| PyTorch MPS | 4K | 2,579 / 60.2 | 443 / 47.2 | 2,417 / 42.9 | 2,238 / 74.0 |
+| PyTorch MPS | 8K | 1,791 / 43.7 | 226 / 38.9 | 1,458 / 32.1 | 1,489 / 64.0 |
+
+v2 decodes faster than fp16 on MPS and level with it on MLX, with keys at half and values at a quarter of fp16's
+size (plus group scales). Passes in one
+process move each other's numbers: three interleaved 8K prefills on MPS gave fp16 1,997 and v2 1,956 tok/s (98%),
+with spreads under 2 tok/s, where the single pass above reads 1,489 against 1,791. An earlier pass that ran v2 after
+v1 read 936 against 1,995. Unpacking the cache costs 0.2 of 6.7 ms per 8K attention call (synthetic, bf16), and v2
+holds 97% of fp16's attention speed from 1K to 8K. The MPS tuner chooses `fused_k8v4_v2` for every synthetic decode
+shape under its strict profile.

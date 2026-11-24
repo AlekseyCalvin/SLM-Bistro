@@ -1,87 +1,97 @@
-"""What a rented machine needs beyond its image, and the shell step that installs only that.
-
-A Colab or cloud image ships a maintained Python with CUDA torch and most libraries the app uses (Colab in 2026-11:
-Python 3.13, torch 2.11, transformers 5.13, peft 0.19, accelerate 1.14, safetensors 0.8). The machine keeps its own
-torch and every library that is new enough. Only a package that is missing, or older than the floor the app's code
-needs, is installed, from wheels; torch, torchvision, torchaudio and numpy are held at the image's versions, so pip
-never swaps the CUDA stack.
-"""
+"""Task-specific wheel requirements for an existing cloud image."""
 from __future__ import annotations
 
+from importlib import invalidate_caches, metadata
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
-# Package name: the lowest version the app's code needs (None: any). Raise a floor only for a feature the code uses.
-FLOORS = {
-    "transformers": "5.22",        # the cache-layer API engine/torch_cache and engine/torch_paged are written for
+BASE = {
+    "transformers": "5.22",    # cache-layer API used by engine/torch_paged
     "accelerate": "1.0",
     "safetensors": "0.5",
     "huggingface_hub": "1.0",
     "peft": "0.17",
-    "datasets": "3.0",
-    "optimum-quanto": None,
-    "pytorch-optimizer": None,
-    "sentencepiece": None,
-    "einops": None,
     "psutil": None,
-    "pyyaml": None,
 }
-TRAINING = {"trl": "1.0"}         # TRL 1.x compute_loss behaviour (see AGENTS.md, ALSO)
-
+TRAINING = {"datasets": "3.0", "trl": "1.0", "pyyaml": None}
 CORE = ("torch", "torchvision", "torchaudio", "numpy")
+BUILTIN_OPTIMIZERS = {"adamw_torch", "adamw_8bit_cpu", "adamw_4bit_cpu", "microadam", "sophiag", "cosmos", "also"}
 
 
-def floors(training: bool = False) -> str:
-    return json.dumps(FLOORS | (TRAINING if training else {}), indent=1)
+def training_requirements(spec):
+    requirements = BASE | TRAINING
+    opt = str(spec.get("optimizer") or "adamw").lower()
+    if ((opt not in BUILTIN_OPTIMIZERS and not opt.startswith("torch_"))
+            or spec.get("meta_wrapper") not in (None, "", "none")):
+        requirements["pytorch-optimizer"] = None
+    if spec.get("adapter") in ("qlora4", "qlora8") or spec.get("merged_precision") in ("q4", "q8"):
+        requirements["optimum-quanto"] = None
+    return requirements
 
 
-# Runs in the unpacked bundle with floors.json beside it; output lines go to the job log.
-INSTALL = r"""
-export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1
-python - <<'PY'
-import importlib.metadata as m, json, re
-core = ("torch", "torchvision", "torchaudio", "numpy")
-def parse(v): return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
-held, need = [], []
-for name in core:
+def inference_requirements(spec, checkpoint_scheme=""):
+    requirements = {**BASE, "fastapi": None}
+    if spec["backend"].startswith("llama.cpp"):
+        return requirements
+    precision = spec.get("precision")
+    cache = str((spec.get("kv") or {}).get("format") or "")
+    if (isinstance(precision, str) and precision.startswith("quanto_") and spec["backend"] == "torch-cpu"
+            or cache.startswith("quanto-") or "quanto" in checkpoint_scheme):
+        requirements["optimum-quanto"] = None
+    if cache.startswith("hqq-"):
+        requirements["hqq"] = None
+    if checkpoint_scheme in ("bitsandbytes", "bnb_4bit", "bnb_8bit"):
+        requirements["bitsandbytes"] = None
+    return requirements
+
+
+def package_version(name):
     try:
-        held.append(f"{name}=={m.version(name)}")
-    except m.PackageNotFoundError:
-        pass
-for name, floor in json.load(open("floors.json")).items():
-    try:
-        have = m.version(name)
-    except m.PackageNotFoundError:
-        need.append(name + (f">={floor}" if floor else ""))
-        continue
-    if floor and parse(have) < parse(floor):
-        need.append(f"{name}>={floor}")
-open("constraints.txt", "w").write("\n".join(held) + "\n")
-open("need.txt", "w").write("\n".join(need) + ("\n" if need else ""))
-print("Image keeps " + ", ".join(held))
-PY
-if [ -s need.txt ]; then
-  echo "Installing what the image lacks: $(tr '\n' ' ' < need.txt)"
-  python -m pip install -q --prefer-binary -r need.txt -c constraints.txt </dev/null
-else
-  echo "The image already has every library the app needs"
-fi
-# transformers refuses an old torchao at import (Colab shipped 0.10; it wants >= 0.16): drop it if present and old
-python - <<'PY' || python -m pip uninstall -y -q torchao </dev/null
-import importlib.metadata as m, sys
-try:
-    v = m.version("torchao")
-except m.PackageNotFoundError:
-    sys.exit(0)
-sys.exit(0 if tuple(int(x) for x in v.split(".")[:2] if x.isdigit()) >= (0, 16) else 1)
-PY
-python - <<'PY'
-import platform, torch, transformers
-gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "no CUDA device"
-print(f"Python {platform.python_version()} · torch {torch.__version__} · transformers {transformers.__version__} · {gpu}")
-PY
-"""
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
 
-# A one-line view of the machine for progress: GPU use and memory, and free disk under the job folder.
+
+def missing(requirements, installed=package_version):
+    from packaging.version import Version
+    need = []
+    for name, floor in requirements.items():
+        version = installed(name)
+        if version is None or (floor and Version(version).release < Version(floor).release):
+            need.append(name + (f">={floor}" if floor else ""))
+    return need
+
+
+def install(requirements, report=print):
+    need = missing(requirements)
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check"]
+    env = {**os.environ, "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore"}
+    if need:
+        report("Installing required wheels: " + ", ".join(need))
+        with TemporaryDirectory(prefix="bistro-wheels-") as tmp:
+            held = Path(tmp) / "constraints.txt"
+            pins = [f"{name}=={v}" for name in CORE if (v := package_version(name))]
+            held.write_text("\n".join(pins) + "\n")
+            subprocess.run([*pip, "install", "-q", "--only-binary=:all:", "-c", str(held), *need],
+                           check=True, stdin=subprocess.DEVNULL, env=env)
+        invalidate_caches()
+    else:
+        report("Using the image's installed libraries")
+    # The image's torchao 0.10 registers operators that newer transformers rejects
+    # on import. Leave the CUDA stack pinned and remove only that incompatible add-on.
+    version = package_version("torchao")
+    if version and missing({"torchao": "0.16"}):
+        report("Removing the image's incompatible torchao add-on")
+        subprocess.run([*pip, "uninstall", "-y", "-q", "torchao"], check=True,
+                       stdin=subprocess.DEVNULL, env=env)
+        invalidate_caches()
+
+
+# A one-line view of the machine for progress while preparing the detached worker.
 PROBE = r"""
 def _machine(path):
     import shutil, subprocess
@@ -99,3 +109,7 @@ def _machine(path):
         pass
     return " · ".join(out)
 """
+
+
+if __name__ == "__main__":
+    install(json.loads(Path(sys.argv[1]).read_text()), report=lambda s: print(s, flush=True))

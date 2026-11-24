@@ -1,0 +1,472 @@
+"""Colab transport and task setup tests without a VM or sign-in."""
+from contextlib import redirect_stdout
+from enum import Enum
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from bistro_local import compute_remote, remote_env
+from bistro_local.colab_transport import ConnectionLost, KernelLink, _account, _connect_account, _login, _release
+
+
+_PIPE = """
+import json, sys, time
+for line in sys.stdin:
+    code = json.loads(line)["code"]
+    if code == "drop":
+        break
+    if code == "stall":
+        time.sleep(30)
+    if code == "error":
+        print('{"error":true}', flush=True)
+        continue
+    for part in ("first", "second"):
+        print(json.dumps({"stdout": part}), flush=True)
+    print('{"done":true}', flush=True)
+"""
+
+
+class KernelLinkTests(TestCase):
+    def test_reuse_stream_and_reconnect(self):
+        link = KernelLink("fixture", command=[sys.executable, "-u", "-c", _PIPE])
+        self.addCleanup(link.close)
+        self.assertEqual(list(link.stream("go")), ["first", "second"])
+        child = link._process
+        with self.assertRaises(RuntimeError):
+            link.execute("error")
+        self.assertIs(link._process, child)
+        self.assertEqual(link.execute("go"), "firstsecond")
+        with self.assertRaises(ConnectionLost):
+            link.execute("drop")
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(link.execute("go"), "firstsecond")
+        self.assertIsNot(link._process, child)
+
+    def test_deadline_reaps_stalled_helper(self):
+        link = KernelLink("fixture", command=[sys.executable, "-u", "-c", _PIPE])
+        self.addCleanup(link.close)
+        link.execute("go")
+        child = link._process
+        with self.assertRaises(ConnectionLost):
+            link.execute("stall", timeout=.1)
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(link.execute("go"), "firstsecond")
+
+
+class ResourceTests(TestCase):
+    def test_counters_and_empty_gpu_sample(self):
+        hw = compute_remote._colab_hardware({
+            "memory": {"totalBytes": 80, "freeBytes": 60},
+            "disks": [{"filesystem": {"label": "kernel", "totalBytes": 100, "usedBytes": 30}}],
+            "gpus": [{"name": "NVIDIA L4", "memoryUsedBytes": 10, "memoryTotalBytes": 20,
+                      "gpuUtilization": .37, "memoryUtilization": .83}],
+        })
+        self.assertEqual(hw["device_free_bytes"], 10)
+        self.assertEqual(hw["gpu_utilization"], .37)
+        self.assertEqual(hw["host_available_bytes"], 60)
+        self.assertEqual(hw["disk_free_bytes"], 70)
+        partial = {"memory": {"totalBytes": 80, "freeBytes": 50}, "gpus": []}
+        with (patch.object(compute_remote, "_COLAB_PROBES", {}),
+              patch.object(KernelLink, "execute", return_value=json.dumps(partial)) as execute):
+            next_hw = compute_remote.probe({"provider": "colab", "resource": "fixture", "device": "cuda",
+                                            "hardware": hw})
+        execute.assert_called_once()
+        self.assertEqual(next_hw["gpu"], "NVIDIA L4")
+        self.assertEqual(next_hw["device_free_bytes"], 10)
+        self.assertIsNone(next_hw["gpu_utilization"])
+        self.assertEqual(next_hw["host_available_bytes"], 50)
+
+    def test_idle_topics_are_published_once(self):
+        with (TemporaryDirectory() as temp, patch.object(compute_remote, "FILE", Path(temp) / "compute.json"),
+              patch.object(compute_remote, "_PUBLISHED", {}),
+              patch("bistro_local.lean.state.publish") as publish):
+            compute_remote.snapshot()
+            compute_remote.snapshot()
+            self.assertEqual([call.args[0] for call in publish.call_args_list], ["compute", "remote_machine"])
+
+
+class BillingTests(TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(compute_remote, "FILE", Path(temp) / "compute.json"))
+        self.enterContext(patch.object(compute_remote, "PROVIDERS", {}))
+        self.enterContext(patch.object(compute_remote, "OFFERS", []))
+        self.enterContext(patch.object(compute_remote, "_PUBLISHED", {}))
+        self.enterContext(patch("bistro_local.lean.state.publish"))
+
+    def test_lagging_balance_keeps_one_running_estimate(self):
+        session = {"id": "fixture", "name": "Colab L4", "provider": "colab", "state": "ready",
+                   "hardware": {}, "started": 100, "deadline": 800, "price_hr": 0,
+                   "unit_cap": 3, "unit_balance": 100, "unit_price": .1,
+                   "units_used": 0, "unit_rate": 3.6, "meter_at": 100}
+        compute_remote._save({"sessions": [session]})
+        with patch("bistro_local.compute_remote.time.time", return_value=115):
+            before = compute_remote.snapshot(publish=False)["sessions"][0]
+            with patch.object(compute_remote, "_colab_info", return_value=(100, 1.8)):
+                compute_remote._meter("fixture")
+            refreshed = compute_remote.snapshot(publish=False)["sessions"][0]
+        self.assertAlmostEqual(before["units"], .015)
+        self.assertEqual(refreshed["units"], before["units"])
+        self.assertEqual(refreshed["units_used"], 0)
+        with patch("bistro_local.compute_remote.time.time", return_value=125):
+            after = compute_remote.snapshot(publish=False)["sessions"][0]
+            machine = compute_remote.machine_status(after)
+        self.assertAlmostEqual(after["units"], .020)
+        self.assertEqual(machine["units"], after["units"])
+        self.assertAlmostEqual(machine["cost_usd"], after["units"] * .1)
+
+    def test_required_budget_is_announced_and_uses_the_shared_ledger(self):
+        raw = {'paidComputeUnitsBalance': 100, 'subscriptionTier': 'SUBSCRIPTION_TIER_PRO',
+               'eligibleAccelerators': [{'variant': 'GPU', 'models': ['T4', 'L4']}]}
+        with (patch("bistro_local.colab_transport.cli_path", return_value=Path(sys.executable)),
+              patch.object(compute_remote, "_ensure_monitor"),
+              patch.object(compute_remote, "_colab_control", side_effect=[raw, []])):
+            offers = {o["id"]: o for o in compute_remote.connect("colab")["offers"]}
+        self.assertTrue(offers["colab:L4"]["requires_paid_budget"])
+        self.assertTrue(offers["colab:T4"]["requires_paid_budget"])
+        with self.assertRaisesRegex(ValueError, "compute-unit cap"):
+            compute_remote.quote({"target": "colab:L4", "minutes": 10})
+        compute_remote.dispatch("caps", {"set": {"colab_max_units": 3, "colab_usd_per_unit": .1}}, person=True)
+        quote = compute_remote.quote({"target": "colab:L4", "minutes": 10})
+        self.assertAlmostEqual(quote["reserved_usd"], .3)
+        self.assertEqual(compute_remote.snapshot(publish=False)["caps"]["colab_max_units"], 3)
+
+    def test_free_catalog_and_reservation_use_no_paid_units(self):
+        raw = {'subscriptionTier': 0, 'paidComputeUnitsBalance': 0, 'consumptionRateHourly': .08,
+               'eligibleAccelerators': [{'variant': 'GPU', 'models': ['T4']}, {'variant': 'TPU', 'models': ['V5E1']}],
+               'freeCcuQuotaInfo': {'remainingTokens': '4187', 'nextRefillTimestampSec': '1779933256'}}
+        account, offers = compute_remote._colab_catalog(raw)
+        self.assertEqual(account['tier'], 'Free')
+        self.assertEqual(account['free_quota']['remaining_tokens'], '4187')
+        self.assertEqual(account['rate'], .08)
+        self.assertEqual([o['id'] for o in offers], ['colab:cpu', 'colab:T4', 'colab:V5E1'])
+        self.assertTrue(all(o['notebook_only'] and not o['requires_paid_budget'] for o in offers))
+        compute_remote.OFFERS[:] = offers
+        compute_remote.caps({'colab_max_units': 3, 'colab_usd_per_unit': .1})
+        quote = compute_remote.quote({'target': 'colab:cpu', 'idle_minutes': 1})
+        self.assertEqual((quote['unit_cap'], quote['idle_minutes'], quote['reserved_usd']), (0, 1, 0))
+        self.assertEqual(quote['command'], ['colab', 'new', '-s', '<Bistro session>'])
+        self.assertEqual(compute_remote._colab_command(offers[-1], 'name')[-2:], ['--tpu', 'V5E1'])
+
+    def test_paid_catalog_uses_eligible_shapes_and_filters_unknown_models(self):
+        raw = {'paidComputeUnitsBalance': 100, 'subscriptionTier': 0,
+               'eligibleAccelerators': [{'variant': 'GPU', 'models': ['T4', 'L4', 'G4', 'A100', 'H100', 'UNKNOWN']},
+                                        {'variant': 'TPU', 'models': ['V5E1', 'V6E1']}]}
+        account, offers = compute_remote._colab_catalog(raw)
+        self.assertEqual(account['tier'], 'Pay as you go')
+        by_id = {o['id']: o for o in offers}
+        self.assertTrue(all('colab:' + model + ':high-ram' in by_id for model in ('cpu', 'T4', 'G4', 'A100', 'H100')))
+        self.assertFalse(any(model in by_id for model in ('colab:L4:high-ram', 'colab:V5E1:high-ram', 'colab:UNKNOWN')))
+        self.assertEqual(compute_remote._colab_command(by_id['colab:T4:high-ram'], 'name')[-3:], ['--gpu', 'T4', '--high-mem'])
+        self.assertEqual(by_id['colab:L4']['name'], 'Colab L4 · Standard')
+        self.assertEqual(compute_remote._colab_command(by_id['colab:L4'], 'name')[-2:], ['--gpu', 'L4'])
+
+    def test_idle_limit_validates_and_status_does_not_extend_it(self):
+        self.assertEqual(compute_remote.snapshot(publish=False)['caps']['colab_idle_minutes'], 13)
+        for bad in (0, 1.5, 91, True):
+            with self.assertRaises(ValueError):
+                compute_remote.caps({'colab_idle_minutes': bad})
+        session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'busy', 'price_hr': 0,
+                   'hardware': {}, 'started': 100, 'deadline': 300, 'idle_minutes': 1, 'job': 'inference-fixture'}
+        compute_remote._save({'sessions': [session]})
+        with patch.object(compute_remote.time, 'time', return_value=120):
+            row = compute_remote.snapshot(publish=False)['sessions'][0]
+            self.assertEqual(row['idle_seconds_left'], 40)
+            self.assertTrue(compute_remote._mark_activity('fixture', 'generate', begin=True))
+            self.assertIsNone(compute_remote.snapshot(publish=False)['sessions'][0]['idle_seconds_left'])
+        with patch.object(compute_remote.time, 'time', return_value=150):
+            compute_remote._mark_activity('fixture', 'generate', done=True)
+            self.assertEqual(compute_remote.snapshot(publish=False)['sessions'][0]['idle_seconds_left'], 60)
+        with (patch.object(compute_remote.time, 'time', return_value=210),
+              patch.object(compute_remote, 'stop') as release):
+            self.assertFalse(compute_remote._mark_activity('fixture', 'late', begin=True))
+            compute_remote._release_expired('fixture')
+            self.assertEqual(compute_remote._get('fixture')['error'], 'Idle limit reached')
+            release.assert_called_once_with('fixture')
+
+    def test_hard_cap_countdown_is_not_an_idle_countdown(self):
+        session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'ready', 'price_hr': 0,
+                   'hardware': {}, 'started': 100, 'deadline': 700, 'idle_minutes': 13}
+        compute_remote._save({'sessions': [session]})
+        with patch.object(compute_remote.time, 'time', return_value=276):
+            row = compute_remote.snapshot(publish=False)['sessions'][0]
+        self.assertEqual(row['seconds_left'], 424)
+        self.assertIsNone(row['idle_seconds_left'])
+        self.assertFalse(row['idle_active'])
+        self.assertTrue(compute_remote._expired(session, 700))
+
+    def test_loaded_stop_refreshes_host_rate_when_worker_confirms_release(self):
+        from bistro_local.lean import server
+        from bistro_local.ui_host import CLIENT
+
+        session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'ready', 'price_hr': 0,
+                   'hardware': {}, 'started': 100, 'deadline': 700}
+        compute_remote._save({'sessions': [session]})
+        compute_remote.PROVIDERS['colab'] = {'id': 'colab', 'rate': 1.94}
+        args = {'name': 'engine.remote_disconnect', 'args': {'session_id': 'fixture'}}
+
+        def worker(*_):
+            compute_remote._save({'sessions': [dict(session, state='stopped', ended=180)]})
+            yield {'event': 'end', 'value': {}}
+
+        live = [{'id': 'other-assignment', 'accelerator': 'NONE', 'shape': 'STANDARD'}]
+        account = {'paidComputeUnitsBalance': 100, 'consumptionRateHourly': 1.94}
+        for assignments, expected in [(live, 1.94), ([], 0.0)]:
+            with (self.subTest(assignments=assignments), patch.object(CLIENT, 'rpc', side_effect=worker),
+                  patch.object(compute_remote, '_COLAB_RELEASE_REFRESH', None),
+                  patch.object(compute_remote, '_COLAB_ASSIGNMENTS', []),
+                  patch.object(compute_remote, '_colab_control', side_effect=[account, assignments])):
+                events = list(server.rpc_stream(args))
+                self.assertEqual(events[-1]['event'], 'end', events)
+                account_row = next(row for row in events[-1]['value']['providers'] if row['id'] == 'colab')
+                self.assertEqual(account_row['rate'], expected)
+
+    def test_reaper_can_release_a_starting_assignment_without_a_client_claim(self):
+        session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'starting', 'price_hr': 0,
+                   'hardware': {}, 'started': 100, 'deadline': 800, 'idle_minutes': 1, 'resource': 'bistro-fixture',
+                   'assignment_request': 'unique-request', 'assigning_until': 285, 'release_claim_until': 285,
+                   'device': 'cuda', 'accelerator': 'L4', 'shape': 'single'}
+        compute_remote._save({'sessions': [session]})
+        with (patch.object(compute_remote.time, 'time', return_value=162),
+              patch.object(compute_remote, '_colab_control', return_value={'released': True}) as control,
+              patch.object(compute_remote, '_refresh_colab')):
+            compute_remote._release_expired('fixture')
+        self.assertEqual(compute_remote._get('fixture')['state'], 'stopped')
+        control.assert_called_once_with('stop-managed', str(compute_remote.FILE), 'fixture', 'bistro-fixture',
+                                        'unique-request', 'cuda', 'L4', 'single', timeout=85)
+
+    def test_detached_watchdog_expires_an_abandoned_compute_lease(self):
+        child = """
+from bistro_local import compute_remote as C
+release = C.FILE.with_name('released')
+def provider(action, ledger, sid, *args, **kwargs):
+    assert action == 'stop-managed' and sid == 'fixture'
+    release.write_text(sid)
+    return {'released': True}
+C._colab_control = provider
+C._refresh_colab = lambda: None
+C._reap('fixture')
+"""
+        last = time.time() - 59.2
+        session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'busy', 'price_hr': 0,
+                   'hardware': {}, 'started': last, 'last_compute_activity': last, 'deadline': last + 480,
+                   'activity': {'abandoned-job': last + compute_remote.COLAB_ACTIVITY_LEASE}, 'idle_minutes': 1,
+                   'resource': 'bistro-fixture', 'assignment_request': 'unique-request',
+                   'device': 'cuda', 'accelerator': 'L4', 'shape': 'single'}
+        compute_remote._save({'sessions': [session]})
+        env = {**os.environ, 'BISTRO_SETTINGS_DIR': str(compute_remote.FILE.parent),
+               'PYTHONPATH': str(Path(compute_remote.__file__).resolve().parents[1])}
+        subprocess.run([sys.executable, '-B', '-c', child], env=env, check=True, timeout=5, start_new_session=True)
+        released = compute_remote._get('fixture')
+        self.assertEqual(compute_remote.FILE.with_name('released').read_text(), 'fixture')
+        self.assertEqual((released['state'], released['error']), ('stopped', 'Idle limit reached'))
+        self.assertGreaterEqual(released['ended'] - last, 60)
+
+    def test_live_watchdog_releases_when_its_settings_are_lost(self):
+        child = """
+from bistro_local import compute_remote as C
+from pathlib import Path
+import json, sys, time
+root = Path(sys.argv[1])
+def provider(action, directory, **kwargs):
+    assert action == 'stop-guarded' and Path(directory) == root/'guard'
+    assert (Path(directory)/'endpoint').read_text() == 'exact-provider-endpoint'
+    assert not C.FILE.exists() or C.FILE.read_text() == 'invalid JSON'
+    (root/'released').write_text(json.dumps(time.time()))
+    return {'released': True}
+C._colab_control = provider
+C._reap('fixture', str(root/'guard'))
+"""
+        for deadline_kind, damage in (('idle', 'delete'), ('hard', 'delete'), ('idle', 'corrupt')):
+            with self.subTest(deadline=deadline_kind, damage=damage), TemporaryDirectory() as folder:
+                root = Path(folder)
+                guard = root / 'guard'
+                settings = root / 'settings'
+                ledger = settings / 'compute.json'
+                guard.mkdir()
+                now = time.time()
+                due = now + 2
+                last = due - 60 if deadline_kind == 'idle' else now
+                row = {'id': 'fixture', 'provider': 'colab', 'state': 'busy', 'started': last,
+                       'last_compute_activity': last, 'idle_minutes': 1,
+                       'deadline': due if deadline_kind == 'hard' else now + 600,
+                       'activity': {'job': now + 45} if deadline_kind == 'hard' else {},
+                       'watchdog_dir': str(guard)}
+                compute_remote.statefiles.write(ledger, {'sessions': [row]})
+                compute_remote.statefiles.write(guard / 'session.json', row)
+                (guard / 'endpoint').write_text('exact-provider-endpoint')
+                env = {**os.environ, 'BISTRO_SETTINGS_DIR': str(settings),
+                       'PYTHONPATH': str(Path(compute_remote.__file__).resolve().parents[1])}
+                with subprocess.Popen([sys.executable, '-B', '-c', child, folder], env=env,
+                                      start_new_session=True) as proc:
+                    while not (guard / 'ready').exists() and proc.poll() is None and time.time() < due:
+                        time.sleep(.02)
+                    self.assertTrue((guard / 'ready').exists())
+                    if damage == 'delete':
+                        shutil.rmtree(settings)
+                    else:
+                        ledger.write_text('invalid JSON')
+                    self.assertEqual(proc.wait(timeout=8), 0)
+                self.assertGreaterEqual(json.loads((root / 'released').read_text()), due)
+                self.assertFalse(guard.exists())
+                if damage == 'delete':
+                    self.assertFalse(settings.exists())
+
+
+class ColabAccountTransportTests(TestCase):
+    def test_falls_back_to_unfiltered_ccu_response_without_inventing_quota(self):
+        primary = SimpleNamespace(status_code=403)
+        legacy = SimpleNamespace(status_code=200, text=")]}'\n" + json.dumps({
+            'currentBalance': 1.5, 'consumptionRateHourly': .2, 'eligibleGpus': ['T4', 'L4'],
+            'eligibleTpus': ['V5E1'], 'ineligibleGpus': ['H100'], 'token': 'must never appear',
+        }))
+        session = Mock()
+        session.get.side_effect = [primary, legacy]
+        state = SimpleNamespace(client=SimpleNamespace(session=session))
+        self.assertEqual(_account(state), {'paidComputeUnitsBalance': 1.5, 'consumptionRateHourly': .2,
+            'eligibleAccelerators': [{'variant': 'GPU', 'models': ['T4', 'L4']}, {'variant': 'TPU', 'models': ['V5E1']}]})
+        self.assertEqual(session.get.call_args.kwargs['params'], {'authuser': '0'})
+        self.assertNotIn('X-Colab-Tunnel', session.get.call_args.kwargs['headers'])
+
+    def test_existing_adc_is_pinned_when_cli_keyring_is_unavailable(self):
+        class AuthProvider(Enum):
+            OAUTH2 = 'oauth2'
+            ADC = 'adc'
+
+        account = {'paidComputeUnitsBalance': 12.0}
+        with (patch.dict(sys.modules, {'colab_cli.auth': SimpleNamespace(AuthProvider=AuthProvider)}),
+              patch('bistro_local.colab_transport._saved_auth', return_value=None),
+              patch('bistro_local.colab_transport._state', side_effect=lambda provider: provider) as state,
+              patch('bistro_local.colab_transport._account', side_effect=[ConnectionLost(), account]),
+              patch('bistro_local.colab_transport._remember_auth') as remember):
+            self.assertEqual(_connect_account(), account)
+        self.assertEqual([call.args[0] for call in state.call_args_list], [AuthProvider.OAUTH2, AuthProvider.ADC])
+        remember.assert_called_once_with(AuthProvider.ADC)
+
+    def test_browser_login_exposes_only_state_on_its_receipt_pipe(self):
+        import typer
+
+        consent = 'https://accounts.google.com/o/oauth2/v2/auth?state=fixture'
+
+        def own_flow(_):
+            typer.echo('A CLI diagnostic that must stay private')
+            typer.echo(consent)
+            self.assertEqual(input('Authorization code'), 'one-time-fixture')
+            return 'credential-sentinel'
+
+        auth = SimpleNamespace(_run_remote_flow=own_flow)
+        auth.get_credentials = lambda: auth._run_remote_flow({})
+        output = StringIO()
+        with (patch.dict(sys.modules, {'colab_cli': SimpleNamespace(auth=auth)}),
+              patch('sys.stdin', StringIO('one-time-fixture\n')),
+              patch('webbrowser.open', return_value=True) as browser, redirect_stdout(output)):
+            _login(check_existing=False)
+        browser.assert_called_once_with(consent)
+        self.assertEqual(output.getvalue(), 'code\ncomplete\n')
+
+    def test_release_recovers_exact_request_and_waits_for_provider_confirmation(self):
+        class Assignment:
+            endpoint = 'exact-endpoint'
+
+        class ColabRequestError(Exception):
+            pass
+
+        store = Mock()
+        store.get.return_value = None  # the allocation reached Colab before the local receipt was written
+        client = Mock()
+        client._get_assignment.return_value = Assignment()
+        other = SimpleNamespace(endpoint='other-endpoint')
+        client.list_assignments.side_effect = [[Assignment()], [other], [Assignment(), other], [other], [other]]
+        modules = {'colab_cli.client': SimpleNamespace(Assignment=Assignment, ColabRequestError=ColabRequestError),
+                   'colab_cli.runtime': SimpleNamespace(ColabRuntime=Mock())}
+        with (patch.dict(sys.modules, modules), patch('bistro_local.colab_transport.time.sleep') as wait):
+            result = _release(SimpleNamespace(store=store, client=client), name='fixture',
+                              request='895f47f7-6148-45d7-9260-eacfc1450922', spec=('GPU', 'L4', None))
+        self.assertEqual(result, {'released': True})
+        client.unassign.assert_called_once_with('exact-endpoint')
+        self.assertEqual(client.list_assignments.call_count, 5)
+        self.assertEqual(client._get_assignment.call_args.args[1:], ('GPU', 'L4', None))
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [.5, 1, 2, 4])
+
+
+class SetupTests(TestCase):
+    def test_only_selected_features_request_additional_wheels(self):
+        inference = remote_env.inference_requirements({"backend": "torch-cuda", "kv": {"format": "torch-affine-k8-v4"}})
+        self.assertFalse({"datasets", "trl", "pytorch-optimizer", "optimum-quanto"} & inference.keys())
+        self.assertIn("optimum-quanto", remote_env.inference_requirements({"backend": "torch-cuda"}, "quanto_int4"))
+        self.assertIn("optimum-quanto", remote_env.inference_requirements({"backend": "torch-cuda", "kv": {"format": "quanto-4"}}))
+        training = remote_env.training_requirements({"optimizer": "torch_adamw", "adapter": "lora"})
+        self.assertIn("trl", training)
+        self.assertNotIn("pytorch-optimizer", training)
+        self.assertNotIn("optimum-quanto", training)
+        self.assertIn("pytorch-optimizer", remote_env.training_requirements({"optimizer": "muon"}))
+        self.assertIn("optimum-quanto", remote_env.training_requirements({"adapter": "qlora4"}))
+        self.assertEqual(remote_env.missing({"transformers": "5.22", "peft": None, "psutil": None},
+                                           {"transformers": "5.22.1", "psutil": "5.9.5"}.get), ["peft"])
+
+    def test_job_environment_is_restored_after_launch(self):
+        from bistro_local.train import remote
+
+        def execute(code):
+            exec(code, {"observed": observed})
+            return "ready"
+
+        link = Mock()
+        link.execute.side_effect = execute
+        observed = []
+        with patch.dict(os.environ, {"HF_TOKEN": "previous-fixture"}), patch.object(remote, "_token", return_value="job-fixture"):
+            result = remote._cx(None, link, "observed.append(os.environ['HF_TOKEN'])", env=True)
+            self.assertEqual(os.environ["HF_TOKEN"], "previous-fixture")
+        self.assertEqual(observed, ["job-fixture"])
+        self.assertEqual(result, "ready")
+
+    def test_colab_recovers_a_truncated_archive_before_registering_it(self):
+        from bistro_local.train import remote
+
+        with TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            vm, job, output = (base / name for name in ('vm', 'job', 'output'))
+            for folder in (vm, job, output):
+                folder.mkdir()
+            source = vm / 'merged'
+            source.mkdir()
+            content = os.urandom(5 << 20)
+            (source / 'model.safetensors').write_bytes(content)
+
+            def execute(_job, _link, code, **_):
+                with redirect_stdout(StringIO()) as out:
+                    exec(code.replace('/content/', str(vm) + '/'), {})
+                return out.getvalue()
+
+            def truncated(_action, _name, _remote, local, **_):
+                Path(local).write_bytes(b'incomplete')
+
+            def download(args, **_):
+                src = Path(args[-2].replace('/content/', str(vm) + '/'))
+                Path(args[-1]).write_bytes(src.read_bytes())
+
+            popen = subprocess.Popen
+
+            def launch(*args, **kwargs):
+                child = popen(*args, **kwargs)
+                self.addCleanup(child.wait, 5)
+                return child
+
+            with (patch.object(subprocess, 'Popen', side_effect=launch),
+                  patch.object(remote, '_cx', side_effect=execute),
+                  patch.object(compute_remote, '_colab_control', side_effect=truncated),
+                  patch.object(compute_remote, '_command', side_effect=download) as chunks):
+                remote._colab_artifact(job, None, 'fixture', str(source), output)
+            self.assertEqual(chunks.call_count, 2)
+            self.assertEqual(sha256((output / 'model.safetensors').read_bytes()).digest(), sha256(content).digest())
+            self.assertEqual(list(job.iterdir()), [])

@@ -1,7 +1,7 @@
 """Remote training on explicitly budgeted sessions: RunPod pods (runpodctl + SSH) and Google Colab VMs (the colab CLI).
 
 A remote run ships a small bundle (Bistro's trainer, the training core, the job's spec and any local data), installs
-the same library versions as this machine, runs `python -m bistro_local.train run job` there, and streams its NDJSON
+the requested task's missing libraries, runs `python -m bistro_local.train run job` there, and streams its NDJSON
 events back into the local job folder, so ATELIER, agents and the terminal follow it exactly like a local run. The
 adapter comes back into the adapters folder. Both CLIs use the sign-ins already on this machine; no key passes
 through the page.
@@ -20,13 +20,11 @@ import shlex
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .. import paths
-from ..remote_env import INSTALL as _INSTALL
 
 SRC = Path(__file__).resolve().parents[2]          # local_mlx/
 REPO = next((p for p in Path(__file__).resolve().parents if (p / "bistro" / "__init__.py").is_file()), SRC.parent)   # holds bistro/
@@ -140,8 +138,8 @@ def bundle(d: Path, spec: dict) -> tuple[Path, dict]:
         info = tarfile.TarInfo("job/spec.json")
         info.size = len(raw)
         tar.addfile(info, io.BytesIO(raw))
-        from ..remote_env import floors
-        req = floors(training=True).encode()
+        from ..remote_env import training_requirements
+        req = json.dumps(training_requirements(s)).encode()
         info = tarfile.TarInfo("floors.json")
         info.size = len(req)
         tar.addfile(info, io.BytesIO(req))
@@ -160,9 +158,7 @@ s = json.loads(json.dumps(s).replace("__JOB__", root)); json.dump(s, open(p, "w"
 PY
 # a throwaway machine: pip may write into the image's Python (Ubuntu 24.04 marks it externally managed). The image's
 # Python and CUDA torch stay; remote_env installs only what it lacks. Its notes go to stderr, the job's stdout is NDJSON.
-{
-""" + _INSTALL + """
-} 1>&2
+python -B code/bistro_local/remote_env.py floors.json 1>&2
 """
 
 
@@ -331,32 +327,130 @@ print('BISTRO_POLL ' + json.dumps({{'n': len(d), 'ln': len(lg), 'exit': ex,
 """
 
 
-def _cx(d: Path, name: str, code: str, tries: int = 3, env: bool = False):
-    from ..compute_remote import colab_exec, _command
-    if env and _token():
-        # CLI execution history retains source code. Upload a private short-lived
-        # token file instead of putting the token in argv or recorded Python.
-        fd, token_path = tempfile.mkstemp(prefix='bistro-remote-token-')
-        try:
-            with os.fdopen(fd, 'w') as f: f.write(_token())
-            _command(['colab', 'upload', '-s', name, token_path, '/content/.bistro-hf-token'], timeout=60)
-        finally:
-            Path(token_path).unlink(missing_ok=True)
-        code = ('import os\nfrom pathlib import Path\np = Path("/content/.bistro-hf-token")\n'
-                'if p.exists():\n os.environ["HF_TOKEN"] = p.read_text()\n p.unlink()\n' + code)
+def _cx(d: Path, link, code: str, tries: int = 3, env: bool = False):
+    from ..colab_transport import ConnectionLost
+    if env and (token := _token()):
+        # The private pipe and the no-history kernel call carry the job environment.
+        # Restore the kernel's environment once the detached trainer inherits it.
+        code = ("import os\n_bistro_previous_token = os.environ.get('HF_TOKEN')\n"
+                f"try:\n os.environ['HF_TOKEN'] = {token!r}\n exec({code!r})\n"
+                "finally:\n if _bistro_previous_token is None: os.environ.pop('HF_TOKEN', None)\n"
+                " else: os.environ['HF_TOKEN'] = _bistro_previous_token\n del _bistro_previous_token\n")
     for i in range(tries):
         try:
-            return colab_exec(name, code)
-        except (RuntimeError, subprocess.TimeoutExpired):
+            return link.execute(code)
+        except (ConnectionLost, RuntimeError):
             if i + 1 == tries:
                 _log(d, 'Colab execution is unreachable; use Stop machine if it remains unavailable.')
                 return None
             time.sleep(1 + i)
 
 
+def _colab_artifact(d, link, name, art, local, *, deadline=None):
+    from hashlib import file_digest
+    from tempfile import TemporaryDirectory
+    from ..compute_remote import _colab_control, _command
+
+    archive = '/content/bistro-artifact-' + d.name + '-' + local.name + '.tar'
+    header = f'from pathlib import Path\np=Path({archive!r})\n'
+    pack = f"""import hashlib, json, os, subprocess, sys
+from pathlib import Path
+p=Path(sys.argv[1])
+status=p.with_suffix('.result')
+try:
+    subprocess.run(['tar', 'cf', str(p), '-C', {str(Path(art).parent)!r}, {Path(art).name!r}], check=True)
+    with p.open('rb') as stream:
+        result=[p.stat().st_size, hashlib.file_digest(stream, 'sha256').hexdigest()]
+except Exception:
+    result=None
+staged=status.with_suffix('.tmp')
+staged.write_text(json.dumps(result))
+os.replace(staged, status)
+"""
+    _cx(d, link, header + f"""import subprocess, sys
+marker=p.with_suffix('.packing')
+if not marker.exists():
+    subprocess.Popen([sys.executable, '-B', '-c', {pack!r}, str(p)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    marker.touch()
+""")
+    marker = 'BISTRO_ARCHIVE '
+    wait_until = min(deadline or float('inf'), time.time() + 180)
+    row = None
+    while time.time() < wait_until:
+        receipt = _cx(d, link, header + "r=p.with_suffix('.result')\nif r.exists(): print('BISTRO_ARCHIVE '+r.read_text())", tries=1)
+        result = next((line[len(marker):] for line in (receipt or '').splitlines() if line.startswith(marker)), None)
+        if result is not None:
+            row = json.loads(result)
+            break
+        time.sleep(.8)
+    if not row:
+        raise RuntimeError('The Colab worker did not finish packing the artifact.')
+    size, digest = row
+    tmp = d / 'out.tgz'
+
+    def complete():
+        if not tmp.exists() or tmp.stat().st_size != size:
+            return False
+        with tmp.open('rb') as stream:
+            return file_digest(stream, 'sha256').hexdigest() == digest
+
+    try:
+        try:
+            _colab_control('download', name, archive, str(tmp), timeout=180)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        if not complete():
+            # The single-response Contents download can truncate large files.
+            # Read bounded pieces and verify the complete archive before extraction.
+            piece = archive + '.part'
+            chunk = 4 << 20
+            part = d / 'out.part'
+            with tmp.open('wb') as out:
+                for offset in range(0, size, chunk):
+                    amount = min(chunk, size - offset)
+                    made = _cx(d, link, header + f"""with p.open('rb') as stream:
+    stream.seek({offset})
+    Path({piece!r}).write_bytes(stream.read({amount}))
+print('BISTRO_PIECE_READY')
+""")
+                    if 'BISTRO_PIECE_READY' not in (made or ''):
+                        raise RuntimeError('The Colab artifact transfer stopped before all pieces were ready.')
+                    for _ in range(2):
+                        part.unlink(missing_ok=True)
+                        try:
+                            _command(['colab', 'download', '-s', name, piece, str(part)], timeout=30)
+                        except (OSError, RuntimeError, subprocess.SubprocessError):
+                            continue
+                        if part.is_file() and part.stat().st_size == amount:
+                            break
+                    else:
+                        raise RuntimeError('A Colab artifact piece was incomplete.')
+                    with part.open('rb') as inp:
+                        shutil.copyfileobj(inp, out)
+            if not complete():
+                raise RuntimeError('The Colab artifact did not match its source checksum.')
+        with TemporaryDirectory(prefix='.colab-artifact-', dir=local.parent) as staged:
+            with tarfile.open(tmp) as tar:
+                tar.extractall(staged, filter='data')
+            root = Path(staged) / Path(art).name
+            root.replace(local)
+        _cx(d, link, header + "for f in (p,p.with_name(p.name+'.part'),p.with_suffix('.result'),p.with_suffix('.packing')): f.unlink(missing_ok=True)", tries=1)
+    except Exception:
+        if local.exists() and not any(local.iterdir()):
+            local.rmdir()
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+        (d / 'out.part').unlink(missing_ok=True)
+
+
 def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
+    from ..colab_transport import KernelLink
+
     sess = spec['_remote_session']
     name = sess['resource']
+    link = KernelLink(name)
     limit = max(1, int(sess['deadline'] - time.time()) - 5)
     try:
         _set(d, remote={"kind": "colab", "session": name, 'session_id': sess['id']})
@@ -375,10 +469,10 @@ def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
             " proc = subprocess.Popen(['bash', '-c', 'bash /content/run.sh > /content/run.log 2>&1; echo $? > /content/exit'], start_new_session=True)\n" +
             " open(marker, 'w').write(str(proc.pid))\n" +
             "print('BISTRO_STARTED')")
-        launched = _cx(d, name, launch_code, env=True)
+        launched = _cx(d, link, launch_code, env=True)
         if not launched or 'BISTRO_STARTED' not in launched:
             raise RuntimeError('Could not start the remote trainer.')
-        _note(d, "setup", "Installing the same library versions as this machine")
+        _note(d, "setup", "Checking the libraries this run needs")
         end: dict = {}
         off = loff = 0
         t_end = sess["deadline"]
@@ -387,8 +481,8 @@ def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
             time.sleep(5)
             if d.name in _STOP and not stopping:
                 stopping = True
-                _cx(d, name, "import subprocess\nsubprocess.run(['pkill', '-TERM', '-f', 'bistro_local.train run'])")
-            got = _cx(d, name, POLL.format(off=off, loff=loff), tries=4)
+                _cx(d, link, "import subprocess\nsubprocess.run(['pkill', '-TERM', '-f', 'bistro_local.train run'])")
+            got = _cx(d, link, POLL.format(off=off, loff=loff), tries=4)
             if got is None:
                 continue
             info = {}
@@ -414,29 +508,17 @@ def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
             _note(d, "downloading", "Bringing " + artifact.get('role', 'adapter') + " back")
             art = str(artifact['path']).rstrip("/")
             _validate_artifact(art, '/content/b/job/')
-            _cx(d, name, "import subprocess, shlex\n"
-                f"subprocess.run('tar czf /content/out.tgz -C ' + shlex.quote({str(Path(art).parent)!r}) + ' ' + "
-                f"shlex.quote({Path(art).name!r}), shell=True, check=True)")
             local = _artifact_dir(spec, artifact.get('role', 'adapter'))
-            tmp = d / "out.tgz"
-            _command(["colab", "download", "-s", name, "/content/out.tgz", str(tmp)], timeout=300)
-            if not tmp.exists(): raise RuntimeError('The remote adapter download is missing.')
-            if tmp.exists():
-                with tarfile.open(tmp) as tar:
-                    tar.extractall(local, filter="data")
-                tmp.unlink(missing_ok=True)
-                inner = local / Path(art).name
-                if inner.is_dir() and inner != local:
-                    for f in inner.iterdir():
-                        f.rename(local / f.name)
-                    inner.rmdir()
-                _received(d, spec, artifact, local)
-                if end.get("kind") == "done":
-                    end["text"] = f"Adapter in {local}"
+            _colab_artifact(d, link, name, art, local, deadline=sess['deadline'])
+            _received(d, spec, artifact, local)
+            if end.get('kind') == 'done':
+                end['text'] = f'Adapter in {local}'
         end.pop('selected_checkpoint', None)
         _record(d, {"t": 0, "kind": "stopped", "text": "Remote run stopped"} if d.name in _STOP else end if end.get("kind") else {"t": 0, "kind": "error", "text": "The Colab run ended without a result"})
     except Exception as e:
         _record(d, {"t": 0, "kind": "error", "text": f"{type(e).__name__}: {e}"})
+    finally:
+        link.close()
 
 
 _ACTIVE: dict[str, dict] = {}
@@ -455,10 +537,11 @@ def run_job(d: Path) -> None:
         spec['_remote_session'] = sess
         spec['_remote_device'] = sess.get('device', 'cuda')
         _set(d, state='provisioning', remote={'kind': sess['provider'], 'session_id': sess['id']})
-        tgz, rspec = bundle(d, spec)
-        _log(d, f'bundle {tgz.stat().st_size / 1e6:.1f} MB · PyTorch {rspec["device"]}')
-        launched = True
-        (_runpod if sess['provider'] == 'runpod' else _colab)(d, spec, tgz, rspec)
+        with C.colab_activity(sess):
+            tgz, rspec = bundle(d, spec)
+            _log(d, f'bundle {tgz.stat().st_size / 1e6:.1f} MB · PyTorch {rspec["device"]}')
+            launched = True
+            (_runpod if sess['provider'] == 'runpod' else _colab)(d, spec, tgz, rspec)
     except Exception as exc:
         _record(d, {'t': 0, 'kind': 'stopped' if d.name in _STOP else 'error', 'text': str(exc)})
     finally:

@@ -13,9 +13,12 @@ from bistro_local.engine import remote_runtime, remote_worker
 
 class RemoteProtocolTests(TestCase):
     def test_request_poll_and_cleanup_against_worker(self):
+        large = "reading " * (1 << 18)
+
         def token_request(row, out, cancel):
             self.assertEqual(row, {"name": "tokens", "payload": {"value": "example"}})
             self.assertFalse(cancel.is_set())
+            remote_worker._write(out, "evidence", large)
             remote_worker._write(out, "end", 7)
 
         with TemporaryDirectory() as temp, patch.object(remote_worker, "_request", token_request):
@@ -33,7 +36,7 @@ class RemoteProtocolTests(TestCase):
             with patch.dict("sys.modules", {"bistro_local.dual": type("Fake", (), {"DUAL": self})}):
                 worker = Thread(target=remote_worker.main, args=(root, transport.deadline), daemon=True)
                 worker.start()
-                self.assertEqual(list(transport.request("tokens", {"value": "example"})), [("end", 7)])
+                self.assertEqual(list(transport.request("tokens", {"value": "example"})), [("evidence", large), ("end", 7)])
                 self.assertEqual([p.name for p in root.iterdir()], ["ready"])
                 worker.join(timeout=4)
                 self.assertFalse(worker.is_alive())
@@ -50,3 +53,18 @@ class RemoteProtocolTests(TestCase):
             t.disconnect()
             t.disconnect()
         self.assertEqual([call.args for call in stop.call_args_list], [("one",), ("one",)])
+
+    def test_older_remote_receipt_gets_machine_label_without_changing_route(self):
+        from bistro_local import frame_rpc
+        from bistro_local.engine import state
+
+        receipt = {'loaded': True, 'pid': 1, 'created': 100, 'repo': 'test/model', 'name': 'model',
+                   'backend': 'remote:fixture', 'precision': 'bfloat16', 'remote': {'session_id': 'fixture'}}
+        target = {'id': 'remote:fixture', 'label': 'Colab L4 · Standard'}
+        with (patch.object(state.statefiles, 'read', return_value=receipt),
+              patch.object(state.psutil, 'Process') as process,
+              patch.object(remote_runtime.compute_remote, 'inference_targets', return_value=[target])):
+            process.return_value.create_time.return_value = 100
+            self.assertEqual(state.read()['backend'], 'remote:fixture')
+            self.assertEqual(state.read()['remote']['label'], 'Colab L4')
+            self.assertEqual(frame_rpc._status()['runtime'], 'Colab L4')

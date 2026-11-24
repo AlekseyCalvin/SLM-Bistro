@@ -471,7 +471,14 @@ def rpc_stream(body, cancel=None):
             return
         from ..ui_host import CLIENT
         try:
-            yield from CLIENT.rpc(name, args, cancel)
+            for item in CLIENT.rpc(name, args, cancel):
+                if name == "engine.remote_disconnect" and item.get("event") == "end":
+                    # Release happens in the execution worker. Publish the ledger
+                    # with the host's offers and caps before confirming it to the page.
+                    from ..compute_remote import refresh_colab_after_release, snapshot
+                    refresh_colab_after_release(args.get('session_id'))
+                    item = {**item, "value": snapshot()}
+                yield item
         except BaseException as exc:   # noqa: BLE001
             yield R.error_payload(exc)
     finally:
@@ -831,9 +838,10 @@ def main():
     except Exception as exc:
         log(f"course backup scheduler unavailable: {exc}")
     atexit.register(shutdown)
-    from .. import ui_host
+    from .. import compute_remote, ui_host
     from ..ui import module_settings
     module_settings.install_routes(sys.modules[__name__])
+    compute_remote.install_routes(sys.modules[__name__])
     # MANAGER's restart re-executes this process as it was started (interpreter flags, -m target), not the old host
     ui_host.RESTART = lambda: [sys.executable, *(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])[1:]]
     _watch_parent()

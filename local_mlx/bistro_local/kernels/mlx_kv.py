@@ -19,6 +19,7 @@ All cache classes follow mlx-lm's cache protocol:
 from __future__ import annotations
 
 import math
+import os
 import sys
 from functools import lru_cache
 from typing import Any
@@ -30,6 +31,8 @@ from . import msl_sources as M
 SPLIT_K_THRESHOLD = 512
 SPLIT_K_CHUNK = 512
 CACHE_STEP = 256
+PREFILL_MIN_SQ = 16
+PREFILL_DEQUANT_BUDGET_BYTES = 128 << 20  # 128 MiB max transient per-layer FP16 K+V buffer
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -55,6 +58,58 @@ def _affine_partial_kernel(head_dim: int, k_bits: int, v_bits: int, group_size: 
         name=f"bistro_sdpa_ap_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}",
         input_names=["Q", "K_q", "K_scales", "K_biases", "V_q", "V_scales", "V_biases", "params", "fparams"],
         output_names=["partial_out", "partial_max", "partial_sum"],
+        header=header,
+        source=body,
+    )
+
+
+@lru_cache(maxsize=64)
+def _affine_v2_single_kernel(
+    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int
+):
+    header, body = M.affine_gqa_v2_single_body(head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices)
+    return mx.fast.metal_kernel(
+        name=f"bistro_sdpa_v2_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}",
+        input_names=["Q", "K_q", "K_scales", "K_biases", "V_q", "V_scales", "V_biases", "params", "fparams"],
+        output_names=["O"],
+        header=header,
+        source=body,
+    )
+
+
+@lru_cache(maxsize=64)
+def _affine_v2_partial_kernel(
+    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int
+):
+    header, body = M.affine_gqa_v2_partial_body(head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices)
+    return mx.fast.metal_kernel(
+        name=f"bistro_sdpa_v2p_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}",
+        input_names=["Q", "K_q", "K_scales", "K_biases", "V_q", "V_scales", "V_biases", "params", "fparams"],
+        output_names=["partial_out", "partial_max", "partial_sum"],
+        header=header,
+        source=body,
+    )
+
+
+@lru_cache(maxsize=32)
+def _splitk_reduce_exp2_kernel(head_dim: int):
+    header, body = M.splitk_reduce_exp2_body(head_dim)
+    return mx.fast.metal_kernel(
+        name=f"bistro_sdpa_red2_{head_dim}",
+        input_names=["partial_out", "partial_max", "partial_sum", "rparams"],
+        output_names=["O"],
+        header=header,
+        source=body,
+    )
+
+
+@lru_cache(maxsize=64)
+def _affine_dequant_fp16_kernel(head_dim: int, bits: int, group_size: int):
+    header, body = M.affine_dequant_fp16_body(head_dim, bits, group_size)
+    return mx.fast.metal_kernel(
+        name=f"bistro_deq_f16_{head_dim}_b{bits}_g{group_size}",
+        input_names=["packed", "scales", "biases", "dparams"],
+        output_names=["out"],
         header=header,
         source=body,
     )
@@ -267,6 +322,174 @@ def _choose_split_k(Hq: int, Sq: int, Skv: int) -> tuple[bool, int, int]:
         num_chunks = 64
         chunk_size = (Skv + num_chunks - 1) // num_chunks
     return True, num_chunks, chunk_size
+
+
+def fast_dequant_affine_mlx(
+    packed: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: int,
+    group_size: int,
+    head_dim: int,
+    t_start: int,
+    t_len: int,
+) -> mx.array:
+    """Decode `[B, Hkv, t_start : t_start + t_len]` packed affine K/V to contiguous float16 in 1 Metal launch."""
+    if bits == 16:
+        return packed[:, :, t_start : t_start + t_len].astype(mx.float16)
+    B, Hkv, kv_stride = packed.shape[0], packed.shape[1], packed.shape[2]
+    if M.can_use_affine_dequant_fp16(head_dim, bits, group_size):
+        b_hkv = B * Hkv
+        total_vecs = b_hkv * t_len
+        n_tgs = (total_vecs + 3) // 4
+        dparams = mx.array([b_hkv, kv_stride, t_start, t_len], dtype=mx.int32)
+        kern = _affine_dequant_fp16_kernel(head_dim, bits, group_size)
+        (out_f16,) = kern(
+            inputs=[packed, scales, biases, dparams],
+            grid=(n_tgs * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(B, Hkv, t_len, head_dim)],
+            output_dtypes=[mx.float16],
+        )
+        return out_f16
+    sl = slice(t_start, t_start + t_len)
+    return dequantize_unpack_affine(
+        packed[:, :, sl], scales[:, :, sl], biases[:, :, sl], bits, group_size, head_dim
+    ).astype(mx.float16)
+
+
+def _can_fast_prefill(B: int, Hkv: int, Sq: int, t_len: int, D: int) -> bool:
+    return Sq >= PREFILL_MIN_SQ and (2 * B * Hkv * t_len * D * 2) <= PREFILL_DEQUANT_BUDGET_BYTES
+
+
+def fused_affine_prefill_mlx(
+    queries: mx.array,
+    k_packed: mx.array,
+    k_scales: mx.array,
+    k_biases: mx.array,
+    v_packed: mx.array,
+    v_scales: mx.array,
+    v_biases: mx.array,
+    *,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    scale: float,
+    seq_len_kv: int,
+    is_causal: bool = True,
+    window_size: int = 0,
+    sinks: Any = None,
+) -> mx.array:
+    """Fast prefill fork: 1-launch MSL FP16 dequant (exact held encoding) + hardware-tiled Flash SDPA."""
+    B, _Hq, Sq, D = queries.shape
+    q_offset = seq_len_kv - Sq
+    t_start = max(0, q_offset - window_size + 1) if window_size > 0 else 0
+    t_len = seq_len_kv - t_start
+
+    k_f16 = fast_dequant_affine_mlx(k_packed, k_scales, k_biases, k_bits, group_size, D, t_start, t_len)
+    v_f16 = fast_dequant_affine_mlx(v_packed, v_scales, v_biases, v_bits, group_size, D, t_start, t_len)
+    if queries.dtype != mx.float16:
+        k_f16 = k_f16.astype(queries.dtype)
+        v_f16 = v_f16.astype(queries.dtype)
+
+    if window_size > 0:
+        k_pos = mx.arange(t_start, seq_len_kv)[None, :]
+        q_pos = mx.arange(q_offset, seq_len_kv)[:, None]
+        keep = (k_pos <= q_pos) if is_causal else mx.ones((Sq, t_len), dtype=mx.bool_)
+        keep = keep & (k_pos > (q_pos - window_size))
+        return mx.fast.scaled_dot_product_attention(queries, k_f16, v_f16, scale=scale, mask=keep, sinks=sinks)
+
+    mask_arg = "causal" if is_causal else None
+    return mx.fast.scaled_dot_product_attention(queries, k_f16, v_f16, scale=scale, mask=mask_arg, sinks=sinks)
+
+
+def fused_affine_sdpa_v2(
+    queries: mx.array,
+    k_packed: mx.array,
+    k_scales: mx.array,
+    k_biases: mx.array,
+    v_packed: mx.array,
+    v_scales: mx.array,
+    v_biases: mx.array,
+    *,
+    k_bits: int,
+    v_bits: int,
+    group_size: int,
+    scale: float,
+    seq_len_kv: int,
+    is_causal: bool = True,
+    window_size: int = 0,
+    sparse_v_thresh: float = 1e-6,
+    fast_prefill: bool = True,
+) -> mx.array:
+    """Multi-simdgroup cooperative zero-spill GQA affine SDPA v2 + 1-launch dequant fast prefill."""
+    B, Hq, Sq, D = queries.shape
+    Hkv = k_packed.shape[1]
+    q_offset = seq_len_kv - Sq
+    t_start = max(0, q_offset - window_size + 1) if window_size > 0 else 0
+    t_len = seq_len_kv - t_start
+    if fast_prefill and _can_fast_prefill(B, Hkv, Sq, t_len, D):
+        return fused_affine_prefill_mlx(
+            queries, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases,
+            k_bits=k_bits, v_bits=v_bits, group_size=group_size, scale=scale,
+            seq_len_kv=seq_len_kv, is_causal=is_causal, window_size=window_size,
+        )
+
+    if Hkv <= 0 or Hq % Hkv != 0 or not M.can_use_affine_gqa_v2(D, k_bits, v_bits, group_size):
+        return fused_affine_sdpa(
+            queries, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases,
+            k_bits=k_bits, v_bits=v_bits, group_size=group_size, scale=scale,
+            seq_len_kv=seq_len_kv, is_causal=is_causal, window_size=window_size,
+            sparse_v_thresh=sparse_v_thresh,
+        )
+
+    gqa_ratio = Hq // Hkv
+    simds, slices, h_per_simd, head_tiles = M.gqa_v2_config(D, gqa_ratio)
+    tg_size = simds * M.SIMD_SIZE
+    kv_stride = k_packed.shape[2]
+    q_f32 = queries.astype(mx.float32)
+    fparams = mx.array([float(scale), float(sparse_v_thresh)], dtype=mx.float32)
+
+    use_splitk, num_chunks, chunk_size = M.choose_split_k_v2(
+        B, Hkv, head_tiles, Sq, seq_len_kv, simds, slices, window_size=window_size
+    )
+    if not use_splitk:
+        params = mx.array(
+            [Hq, Hkv, Sq, seq_len_kv, q_offset, int(is_causal), int(window_size), kv_stride],
+            dtype=mx.int32,
+        )
+        kern = _affine_v2_single_kernel(D, k_bits, v_bits, group_size, simds, slices, h_per_simd)
+        (out_f32,) = kern(
+            inputs=[q_f32, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases, params, fparams],
+            grid=(Hkv * head_tiles * Sq * tg_size, B, 1),
+            threadgroup=(tg_size, 1, 1),
+            output_shapes=[(B, Hq, Sq, D)],
+            output_dtypes=[mx.float32],
+        )
+        return out_f32.astype(queries.dtype)
+
+    params = mx.array(
+        [Hq, Hkv, Sq, seq_len_kv, q_offset, int(is_causal), int(window_size), kv_stride, num_chunks, chunk_size],
+        dtype=mx.int32,
+    )
+    pkern = _affine_v2_partial_kernel(D, k_bits, v_bits, group_size, simds, slices, h_per_simd)
+    p_out, p_max, p_sum = pkern(
+        inputs=[q_f32, k_packed, k_scales, k_biases, v_packed, v_scales, v_biases, params, fparams],
+        grid=(Hkv * head_tiles * Sq * num_chunks * tg_size, B, 1),
+        threadgroup=(tg_size, 1, 1),
+        output_shapes=[(B, Hq, Sq, num_chunks, D), (B, Hq, Sq, num_chunks), (B, Hq, Sq, num_chunks)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    rparams = mx.array([Hq, Sq, num_chunks], dtype=mx.int32)
+    rkern = _splitk_reduce_exp2_kernel(D)
+    (out_f32,) = rkern(
+        inputs=[p_out, p_max, p_sum, rparams],
+        grid=(Hq * Sq * M.SIMD_SIZE, B, 1),
+        threadgroup=(M.SIMD_SIZE, 1, 1),
+        output_shapes=[(B, Hq, Sq, D)],
+        output_dtypes=[mx.float32],
+    )
+    return out_f32.astype(queries.dtype)
 
 
 def _parse_causal_window(mask: Any, Sq: int, Skv: int, window_size: int | None) -> tuple[int, int]:
@@ -546,11 +769,18 @@ class FusedAffineKVCache(_FusedCacheBase):
         group_size: int = 32,
         window_size: int = 0,
         sparse_v_thresh: float = 1e-6,
+        kernel_version: str = "v1",
+        fast_prefill: bool | None = None,
     ):
         super().__init__(window_size=window_size, sparse_v_thresh=sparse_v_thresh)
         self.k_bits = M._validate_affine_bits(k_bits)
         self.v_bits = M._validate_affine_bits(v_bits)
         self.group_size = int(group_size)
+        self.kernel_version = str(kernel_version or "v1")
+        if fast_prefill is None:
+            self.fast_prefill = (self.kernel_version == "v2") or (os.environ.get("BISTRO_FUSED_FAST_PREFILL", "") == "1")
+        else:
+            self.fast_prefill = bool(fast_prefill)
         self.k_q: mx.array | None = None
         self.k_scales: mx.array | None = None
         self.k_biases: mx.array | None = None
@@ -617,6 +847,40 @@ class FusedAffineKVCache(_FusedCacheBase):
             return mx.fast.scaled_dot_product_attention(queries, k_full, v_full, scale=scale, mask=mask, sinks=sinks)
 
         is_causal, win = _parse_causal_window(mask, queries.shape[2], self.offset, self.window_size)
+        B, _Hq, Sq, D = queries.shape
+        Hkv = self.k_q.shape[1]
+        q_offset = self.offset - Sq
+        t_start = max(0, q_offset - win + 1) if win > 0 else 0
+        t_len = self.offset - t_start
+        use_fp = bool(getattr(self, "fast_prefill", False))
+        if use_fp and _can_fast_prefill(B, Hkv, Sq, t_len, D):
+            return fused_affine_prefill_mlx(
+                queries,
+                self.k_q, self.k_scales, self.k_biases,
+                self.v_q, self.v_scales, self.v_biases,
+                k_bits=self.k_bits,
+                v_bits=self.v_bits,
+                group_size=self.group_size,
+                scale=scale,
+                seq_len_kv=self.offset,
+                is_causal=bool(is_causal),
+                window_size=win,
+            )
+        if getattr(self, "kernel_version", "v1") == "v2":
+            return fused_affine_sdpa_v2(
+                queries,
+                self.k_q, self.k_scales, self.k_biases,
+                self.v_q, self.v_scales, self.v_biases,
+                k_bits=self.k_bits,
+                v_bits=self.v_bits,
+                group_size=self.group_size,
+                scale=scale,
+                seq_len_kv=self.offset,
+                is_causal=bool(is_causal),
+                window_size=win,
+                sparse_v_thresh=self.sparse_v_thresh,
+                fast_prefill=use_fp,
+            )
         return fused_affine_sdpa(
             queries,
             self.k_q, self.k_scales, self.k_biases,
@@ -644,11 +908,27 @@ class FusedAffineKVCache(_FusedCacheBase):
 
     @property
     def meta_state(self):
-        return (self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh)
+        return (
+            self.offset, self.k_bits, self.v_bits, self.group_size,
+            self.window_size, self._head_dim, self.sparse_v_thresh,
+            getattr(self, "kernel_version", "v1"),
+            int(bool(getattr(self, "fast_prefill", False))),
+        )
 
     @meta_state.setter
     def meta_state(self, v):
-        self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh = v
+        if len(v) >= 9:
+            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh, kv_ver, fp = v[:9]
+            self.kernel_version = str(kv_ver or "v1")
+            self.fast_prefill = bool(fp)
+        elif len(v) >= 8:
+            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh, kv_ver = v[:8]
+            self.kernel_version = str(kv_ver or "v1")
+            self.fast_prefill = (self.kernel_version == "v2")
+        else:
+            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh = v[:7]
+            self.kernel_version = "v1"
+            self.fast_prefill = False
 
     @property
     def state(self):
@@ -663,11 +943,9 @@ class FusedAffineKVCache(_FusedCacheBase):
 
     @state.setter
     def state(self, v):
-        if len(v) == 13:
-            self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases = v[:6]
+        self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases = v[:6]
+        if len(v) >= 13:
             self.meta_state = v[6:]
-        else:
-            self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases = v[:6]
 
 
 class FusedPolarKVCache(_FusedCacheBase):
@@ -949,17 +1227,21 @@ def make_mlx_cache(fmt_id: str, model, layer_index: int, n_layers: int, settings
     sparse_v = float(s.get("sparse_v_thresh", 1e-6))
     group = int(s.get("group", 32) or 32)
 
+    fast_prefill = s.get("fast_prefill", None)
+
     if is_boundary_layer(layer_index, n_layers, boundary) and fmt_id != "fused_k16v4":
         return FusedAffineKVCache(k_bits=16, v_bits=16, group_size=group, window_size=window, sparse_v_thresh=0.0)
 
     if fmt_id == "fused_k8v4":
-        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
+    if fmt_id == "fused_k8v4_v2":
+        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, kernel_version="v2", fast_prefill=(True if fast_prefill is None else bool(fast_prefill)))
     if fmt_id == "fused_k16v4":
-        return FusedAffineKVCache(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineKVCache(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
     if fmt_id == "fused_int4":
-        return FusedAffineKVCache(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineKVCache(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
     if fmt_id == "fused_k8v2":
-        return FusedAffineKVCache(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v)
+        return FusedAffineKVCache(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
     if fmt_id == "fused_polar4":
         return FusedPolarKVCache(bits=4, k_mode="polar", k_group=group, window_size=window, sparse_v_thresh=sparse_v)
     if fmt_id == "fused_k8_polar4":

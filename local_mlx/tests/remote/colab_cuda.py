@@ -1,6 +1,6 @@
 """Test the Menu's CUDA worker on a ready, budgeted Colab L4 session.
 
-Start the session from MANAGER → Compute with the owner's settings. Pass its
+Start the session from Setup → Backend → Remote machines. Pass its
 exact Bistro session ID below. This script takes the inference lease and releases
 that session in finally. It does not start a second allocation.
 """
@@ -27,6 +27,8 @@ def main():
     cli.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M-Instruct")
     cli.add_argument("--gguf-file", default="")
     cli.add_argument("--format", default="torch-affine-k8-v4")
+    cli.add_argument("--drop-after-first-chunk", action="store_true")
+    cli.add_argument("--warm-reload", action="store_true")
     args = cli.parse_args()
     ledger = Path(os.environ.get("BISTRO_SETTINGS_DIR", Path.home() / ".bistro_local")) / "compute.json"
     with TemporaryDirectory(prefix="bistro-colab-check-") as scratch:
@@ -66,11 +68,32 @@ def check(args, ledger):
         assert generate.count_tokens(messages) > 0
         from bistro_local.engine.settings import GenSettings
         response = None
+        started = time.perf_counter()
+        arrivals = []
+        chunks = []
+        dropped_at = None
         for event, value in generate.stream(messages, GenSettings(temperature=0, max_new_tokens=24)):
+            if event == "text":
+                chunks.append(value)
+                arrivals.append(round(time.perf_counter() - started, 3))
+                if args.drop_after_first_chunk and dropped_at is None:
+                    link = generate._bundle().transport.link
+                    link._process.kill()
+                    link._process.wait(timeout=5)
+                    dropped_at = len(arrivals)
             if event == "done":
                 response = value
                 print(json.dumps(dict(generation=asdict(value), decode_tok_s=value.tps)), flush=True)
         assert response is not None and response.completion_tokens > 0
+        assert "".join(chunks) == response.text
+        assert arrivals and (not args.drop_after_first_chunk or len(arrivals) > dropped_at)
+        print(json.dumps(dict(chunk_arrivals_seconds=arrivals, disconnected_after_chunk=dropped_at)), flush=True)
+        if args.warm_reload:
+            original = generate._bundle().transport
+            started = time.perf_counter()
+            warm = consume(rpc.load({**spec, "context": 2048}))
+            assert warm["context"] == 2048 and generate._bundle().transport is original
+            print(json.dumps(dict(warm_load_seconds=time.perf_counter() - started)), flush=True)
     finally:
         rpc.remote_disconnect(args.session_id)
         end = next(s for s in compute_remote.snapshot(publish=False)["sessions"] if s["id"] == args.session_id)

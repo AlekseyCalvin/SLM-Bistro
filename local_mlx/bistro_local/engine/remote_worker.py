@@ -1,7 +1,7 @@
 """Single-model engine worker for a provisioned Compute session.
 
-The provider CLI is a short-lived transport. Request and event files keep a
-turn alive across CLI invocations; a cancellation marker reaches the worker.
+Request and event files keep a turn alive across network disconnects.
+A cancellation marker reaches the worker.
 """
 from __future__ import annotations
 
@@ -22,11 +22,16 @@ def _write(file, event, value):
 def _request(row, out, cancel):
     name, payload = row["name"], row["payload"]
     if name == "load":
+        from ..remote_env import inference_requirements, install
+
+        scheme = payload.pop("_checkpoint_scheme", "")
+        install(inference_requirements(payload, scheme), report=lambda text: _write(
+            out, "activity", {"text": text, "stage": "setup"}))
+        if payload["backend"].startswith("llama.cpp"):
+            _ensure_llama(payload["backend"] == "llama.cpp-cuda")
         from .rpc import LoadSpec, _load_model
 
         _write(out, "stage", {"stage": "load"})
-        if payload["backend"].startswith("llama.cpp"):
-            _ensure_llama(payload["backend"] == "llama.cpp-cuda")
         _write(out, "end", _load_model(LoadSpec(**payload)))
     elif name == "tokens":
         from .generate import count_tokens

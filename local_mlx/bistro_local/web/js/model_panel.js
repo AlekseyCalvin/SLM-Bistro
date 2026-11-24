@@ -12,6 +12,7 @@ import { topic } from './rx.js';
 import { dial, seg, toggle as onoff, row, stack, head, name, fmt, bytes } from './dials.js';
 import { glyph } from './instruments.js';
 import { menu } from './ui.js';
+import { machineButton, noteRestoredBackend, watchCompute } from './compute.js';
 
 const GB = 1024 ** 3;
 const count = n => (n == null ? '' : n >= 1e9 ? (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + 'B' : n >= 1e6 ? Math.round(n / 1e6) + 'M' : String(n));
@@ -67,6 +68,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   const repo = () => String(get(chooser()) || '').trim();
 
   let open = false, pf = null, loading = null, drawing = 0;
+  const modelPrefs = prefs('model').then(value => { pf = value; return value; });
   const D = { repo: '', rows: {}, list: [], facts: null, spec: {}, tele: null, plan: null, ctx: null, parts: null, remembered: false };   // what is drawn now
   // the engine's own plan for this setup (engine.plan): cache by architecture, sliding windows, runtime, the fit and its
   // route, the memory-safe context, requested against effective values. The page's estimate stands in until it answers.
@@ -100,13 +102,51 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   };
 
   const val = k => D.spec[k] ?? D.rows[k]?.default;
+  const canUseMachine = s => s?.state === 'ready' || (s?.state === 'busy' && s.job === 'inference-' + s.id);
+  const isRemote = backend => backend?.startsWith('remote:');
+  // A session temporarily overrides the saved local backend. Older preferences
+  // stored the session in the backend slot and have no previous choice to recover.
+  const preferredBackend = () => pf.get('remote_backend') || pf.get('backend', 'auto');
+  function chooseBackend(backend) {
+    if (isRemote(backend)) pf.set('remote_backend', backend);
+    else {
+      pf.set('backend', backend);
+      pf.set('remote_backend', null);
+    }
+  }
+  const selectMachine = async s => {
+    if (!pf) await modelPrefs;
+    chooseBackend('remote:' + s.id);
+    toggle(true);
+  };
+  function restoreReleasedBackend(compute, redraw = true) {
+    if (!pf || !compute) return;
+    const selected = preferredBackend();
+    if (!isRemote(selected) || !compute.sessions.some(s => selected === 'remote:' + s.id && s.state === 'stopped')) return;
+    const previous = pf.get('backend', 'auto');
+    const restored = isRemote(previous) ? 'auto' : previous;
+    chooseBackend(restored);
+    if (D.spec.backend === selected) {
+      D.spec.backend = restored;
+      D.plan = null;
+      planSeq++;
+      clearTimeout(planTimer);
+      D.backendControls?.replaceChildren(...backendControls());
+      if (D.facts && open) drawFoot();
+    }
+    const label = D.rows.backend?.choices?.find(c => c.value === restored)?.label ||
+      (restored === 'auto' ? 'Auto' : restored.replace(/^torch-/, 'Torch · ').replace(/(?:mps|cpu|cuda|xpu)$/, device => device.toUpperCase()));
+    noteRestoredBackend(selected.slice('remote:'.length), restored === 'torch-mps' ? 'Torch' : label);
+    toast({ kind: 'ok', text: 'Backend restored to ' + label });
+    if (open && redraw) draw();
+  }
   // a nested LoadSpec ({kv: {bits}, precision_plan: {mlp}}) as the deck's flat keys ('kv.bits', 'precision_plan.mlp')
   const flatSpec = o => { const flat = {}; const walk = (x, pre = '') => { for (const [k, v] of Object.entries(x || {})) { if (v && typeof v === 'object' && !Array.isArray(v)) walk(v, pre + k + '.'); else flat[pre + k] = v; } }; walk(o); return flat; };
   function setv(k, v, redraw) {
     D.spec[k] = v; D.remembered = false;
     const { backend, ...rest } = D.spec;
     pf.set('spec:' + D.repo, rest);
-    if (k === 'backend') { pf.set('backend', v); draw(); return; }
+    if (k === 'backend') { chooseBackend(v); draw(); return; }
     if (redraw) paint(); else drawFoot();
     askPlan();
   }
@@ -114,10 +154,17 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   async function draw() {
     const r = repo();
     const n = ++drawing;
-    pf = pf || await prefs('model');
-    if (!r) { stations.replaceChildren(h('div', { class: 'dk-empty' }, 'Choose a model in the Menu, or add one from the Hub.')); foot.replaceChildren(); return; }
+    if (!pf) await modelPrefs;
+    restoreReleasedBackend(topic('compute').value, false);
+    if (!r) {
+      stations.replaceChildren(h('div', { class: 'dk-empty' }, 'Choose a model in the Menu, or add one from the Hub.',
+        ' ', machineButton(selectMachine, { provider: 'colab', canUse: canUseMachine }),
+        ' ', machineButton(selectMachine, { provider: 'runpod', canUse: canUseMachine })));
+      foot.replaceChildren();
+      return;
+    }
     panel.classList.add('loading');
-    const backend = pf.get('backend', 'auto');
+    const backend = preferredBackend();
     let rows, facts, tele, rem = null, storage = null;
     const saved = pf.get('spec:' + r, null);
     try {
@@ -320,7 +367,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const kd = D.rows['kv.device_format'];
     if (kd?.available && (kd.choices || []).length > 1 && !kf?.available) st.append(row('KV format', note('kv.device_format'), seg({ cls: 'dk-mini', value: val('kv.device_format'),
       options: kd.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('kv.device_format', v) }).el));
-    // prompt prefix reuse is on by default; its switch lives in MANAGER → Compute (owner, 2026-11-21)
+    // Prompt prefix reuse is on by default; its switch lives with the other cache settings.
     const kw = D.rows['kv.window'];
     if (kw?.available) st.append(dial({ label: 'Rotating window', note: note('kv.window'), min: 0, max: Math.max(kw.max || maxc, 1), step: 1, scale: 'log',
       snap: [0, ...POW2.filter(x => x < maxc)], value: +val('kv.window') || 0, neutral: 0, offLabel: 'off', onCommit: v => setv('kv.window', v, true) }).el);
@@ -422,11 +469,21 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     return s;
   }
 
+  function backendControls() {
+    const choices = D.rows.backend?.choices || [], backend = val('backend') || 'auto';
+    const selected = choices.find(c => c.value === backend && isRemote(c.value));
+    const active = topic('compute').value?.sessions.find(s => 'remote:' + s.id === backend);
+    return [stack('Backend', note('backend'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Backend', value: backend,
+      options: choices.filter(c => !isRemote(c.value)).map(c => ({ value: c.value,
+        label: c.value === 'torch-mps' ? 'Torch' : c.label.replace(/^Torch · /, '') })), onPick: v => setv('backend', v) }).el),
+      h('div', { class: 'nx-remote-actions' }, ['colab', 'runpod'].map(provider => machineButton(selectMachine, {
+        provider, label: active?.provider === provider && selected ? selected.label + '…' : undefined,
+        selected: active?.provider === provider, canUse: canUseMachine })))];
+  }
   function speedStation() {
     const st = h('div', { class: 'dk-s dk-speed' }, head('Speed', note('backend')));
-    const b = D.rows.backend;
-    if (b) st.append(stack('Backend', note('backend'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Backend', value: val('backend') || 'auto',
-      options: (b.choices || []).map(c => ({ value: c.value, label: c.value === 'torch-mps' ? 'Torch' : c.label.replace(/^Torch · /, '') })), onPick: v => setv('backend', v) }).el));   // the GPU torch backend reads as Torch: no platform word
+    D.backendControls = D.rows.backend ? h('div', { class: 'dk-backend-options' }, backendControls()) : null;
+    if (D.backendControls) st.append(D.backendControls);
     const a = D.rows.attention;
     if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', value: val('attention') || 'auto',
       options: a.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('attention', v) }).el));
@@ -610,9 +667,10 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     return out;
   };
   async function specFor(r) {
-    pf = pf || await prefs('model');
-    if (D.repo === r && D.facts) return { repo: r, ...nest(D.spec) };
-    return { repo: r, backend: pf.get('backend', 'auto'), ...nest(pf.get('spec:' + r, {}) || {}) };
+    if (!pf) await modelPrefs;
+    restoreReleasedBackend(topic('compute').value);
+    const spec = D.repo === r && D.facts ? nest(D.spec) : nest(pf.get('spec:' + r, {}) || {});
+    return { repo: r, ...spec, backend: preferredBackend() };
   }
   async function load(r = open && D.repo ? D.repo : repo()) {
     if (!r) { toast({ kind: 'err', text: 'Choose a model in the Menu first.' }); return; }
@@ -671,7 +729,11 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }, true);
   window.addEventListener('bistro:backend', () => toggle(true));
   window.addEventListener('bistro:bars', sync);
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && open && !document.querySelector('.nx-list, .nx-pop') && !document.body.classList.contains('nx-dock-unfolded')) toggle(false); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && open && !e.defaultPrevented && !document.querySelector('.nx-list, .nx-pop, .nx-dlg') && !document.body.classList.contains('nx-dock-unfolded')) toggle(false); });
+  watchCompute(compute => {
+    if (pf) restoreReleasedBackend(compute);
+    else modelPrefs.then(() => restoreReleasedBackend(compute));
+  });
   // choosing a model that is not the loaded one puts its launch in front of you
   let lastRepo = repo();
   if (chooser()) watch(chooser(), () => {
@@ -683,10 +745,10 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   // a talk that ran on another model offers its setup: choose that model in the Menu, keep its settings, open the deck
   async function offer(spec) {
     if (!spec?.repo) return toggle(true);
-    pf = pf || await prefs('model');
+    if (!pf) await modelPrefs;
     const { repo: r, backend, ...rest } = spec;
     pf.set('spec:' + r, flatSpec(rest));
-    if (backend) pf.set('backend', backend);
+    if (backend) chooseBackend(backend);
     set(chooser(), r);
     toggle(true);
   }

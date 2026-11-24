@@ -73,7 +73,8 @@ def _status() -> dict:
             label = _DTYPE.get(prec) or ("" if prec in ("", "none", "keep", "auto") else prec)
             if label and label.lower() in name.lower():   # a quantized load carries its scheme in the name (short_name)
                 label = ""
-            return {"repo": st["repo"], "name": name, "runtime": st.get("backend") or "", "status": "loaded",
+            runtime = (st.get('remote') or {}).get('label') or st.get('backend') or ''
+            return {"repo": st["repo"], "name": name, "runtime": runtime, "status": "loaded",
                     "phase": "ready", "quant_label": label}
     except Exception:   # noqa: BLE001
         pass

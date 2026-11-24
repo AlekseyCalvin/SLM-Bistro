@@ -16,7 +16,10 @@ def read():
         if value.get("loaded") and psutil.Process(value["pid"]).create_time() == value["created"]:
             if value.get("remote"):
                 from ..compute_remote import inference_targets
-                if any(row["id"] == value["backend"] for row in inference_targets()):
+                target = next((row for row in inference_targets() if row['id'] == value['backend']), None)
+                if target:
+                    if not value['remote'].get('label'):
+                        value['remote']['label'] = target['label'].removesuffix(' · Standard')
                     return {k: value.get(k, idle[k]) for k in idle}
                 return idle
             legacy = statefiles.read(paths.SETTINGS_DIR / "inference-runtime.json")
