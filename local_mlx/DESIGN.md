@@ -323,13 +323,17 @@ memory events are described under Training core. They run in killable children, 
   which mlx-lm stacks on load; Mixtral's `w1` / `w2` / `w3` included), when shapes, dtypes and values (checked on the
   first MoE layer) match; otherwise each layer is copied once to the stream tier (the root when the fast folder's
   budget is short).
-- **Expert-cache router-sync default** (`expert_pool.sync_opt_enabled`, `async_overlap_enabled`). When the environment
-  flags are unset, `sync_opt` (GPU-side slot lookup, speculative windowing with exact KVCache/`ArraysCache` rollback,
-  all-fit 1-sync/token flush, and per-projection batched I/O) turns on at load time only in `legacy` mode when every
-  routed expert fits (`cap >= E` per layer); `pooled` mode and tight pools stay off, and `async_overlap`
-  (`mx.async_eval` on SwitchGLU) defaults off everywhere. Explicit `BISTRO_MOE_SYNC_OPT` and
-  `BISTRO_MOE_ASYNC_OVERLAP` values (`1`/`0`) override the load-time choice. `Offload.summary()` prints the active
-  setting (`sync_opt (all-fit)`, `sync_opt`, `sync_opt+async`, or `sync_opt off`).
+- **Expert-cache router-sync default and receipt** (`expert_pool.sync_opt_enabled`, `async_overlap_enabled`,
+  `expert_cache_choice_receipt`). When the environment flags are unset,
+  `sync_opt` (GPU-side slot lookup, speculative windowing with exact KVCache/`ArraysCache` rollback, all-fit
+  1-sync/token flush, and per-projection batched I/O) turns on at load time only in `legacy` mode when every routed
+  expert fits (`cap >= E` per layer); `pooled` mode and tight pools stay off, and `async_overlap` (`mx.async_eval` on
+  SwitchGLU) defaults off everywhere. Explicit `BISTRO_MOE_SYNC_OPT` and `BISTRO_MOE_ASYNC_OVERLAP` values (`1`/`0`)
+  override the load-time choice. `Offload.summary()` prints the active setting (`sync_opt (all-fit)`, `sync_opt`,
+  `sync_opt+async`, or `sync_opt off`). Magnitude's analytic miss share `m̄(s)` (from `E` and `k` alone) ranks slot budgets correctly on OLMoE and
+  Ling at 32/16/8 slots but predicts about half the measured misses (0.11–0.58 against 0.27–0.94), so slots stay
+  headroom-driven (`offload.plan`) and the model is not shipped. `Offload.choice_receipt()` reports the settings
+  chosen at load, unmeasured, in the shared chooser's receipt shape as the bundle's kernel choice.
 - **Rebalancing** (watchdog, between generations, at most every 20 s; `fit` mode with Resident Blocks and Expert
   Slots on auto). When the room falls under 1 GiB, blocks are streamed or slots dropped until it is back; when it
   exceeds 2 GiB plus one block, blocks and slots come back. A model loaded fully resident gets a controller on its

@@ -1447,6 +1447,7 @@ class Offload:
         self._legacy_groups: list[_LegacySpecGroup] = []
         self._io_pool = None
         self.expert_mode = "legacy"
+        self._slots_fixed = False
         self.src = ""
         self.drafted = self.accepted = 0
         self.last_rebalance = 0.0
@@ -1572,8 +1573,9 @@ class Offload:
     def install_experts(self, snap: Path, copy_dir: Path | None, capacity: int, predict: bool = True, srcs=None,
                         depth: int = 1, mode: str | None = None, conveyor_slots: int = 8, forced_window: int = 0,
                         force_direct_io: bool | None = None, sync_opt: bool | None = None,
-                        async_overlap: bool | None = None):
+                        async_overlap: bool | None = None, slots_fixed: bool = False):
         from . import expert_pool
+        self._slots_fixed = bool(slots_fixed)
         chosen_mode = (mode or os.environ.get("BISTRO_EXPERT_CACHE", "legacy")).strip().lower()
         if chosen_mode == "pooled":
             self.expert_mode = "pooled"
@@ -1709,6 +1711,25 @@ class Offload:
             from . import expert_pool
             return expert_pool.format_offload_expert_summary(self)
         return ""
+
+    def choice_receipt(self) -> dict:
+        """Report the load-time expert-cache choice in the shared `kernel_chooser` receipt shape."""
+        from . import expert_pool
+
+        if self._pooled_banks:
+            b0 = self._pooled_banks[0]
+            return expert_pool.expert_cache_choice_receipt(
+                mode="pooled", slots=max(1, b0.directory.hot_cap // max(1, b0.L)), num_experts=b0.E,
+                sync_opt=bool(b0.sync_opt), async_overlap=bool(b0.async_overlap), slots_fixed=self._slots_fixed)
+        if not self.experts:
+            return {}
+        C0 = self.experts[0][0]
+        g0 = self._legacy_groups[0] if self._legacy_groups else None
+        return expert_pool.expert_cache_choice_receipt(
+            mode="legacy", slots=int(C0.cap), num_experts=int(C0.E),
+            sync_opt=bool(g0.sync_opt if g0 is not None else getattr(self, "_sync_opt", C0._sync_opt)),
+            async_overlap=bool(g0.async_overlap if g0 is not None else getattr(self, "_async_overlap", False)),
+            slots_fixed=self._slots_fixed)
 
     def close(self):
         """Wait for reads still landing in buffers, restore wrapped classes, and release slot views."""

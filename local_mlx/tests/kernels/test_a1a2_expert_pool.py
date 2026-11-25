@@ -1221,6 +1221,37 @@ class TestA1A2ExpertPoolCore(unittest.TestCase):
         self.assertTrue(wc_on.all_fit)
         self.assertAlmostEqual(float(wc_on.layer_native_p[0]), 0.85, places=5)
 
+    def test_expert_cache_choice_receipt_reports_the_load_rule(self):
+        """The load-time expert-cache choice is reported in the chooser's receipt shape, unmeasured."""
+        saved = {k: os.environ.pop(k, None) for k in ("BISTRO_MOE_SYNC_OPT", "BISTRO_MOE_ASYNC_OVERLAP", "BISTRO_EXPERT_CACHE")}
+        try:
+            fit = EP.expert_cache_choice_receipt(mode="legacy", slots=64, num_experts=64,
+                                                 sync_opt=True, async_overlap=False)
+            self.assertEqual((fit["winner"], fit["cached"], len(fit["rows"])), ("builtin", False, 1))
+            self.assertEqual(fit["rows"][0]["outcome"], "kept")
+            self.assertIn("sync_opt (all-fit)", fit["label"])
+            self.assertIn("read once per token", fit["reason"])
+            self.assertTrue(fit["expert_cache"]["all_fit"])
+            fixed = EP.expert_cache_choice_receipt(mode="legacy", slots=32, num_experts=64, sync_opt=False,
+                                                   async_overlap=False, slots_fixed=True)
+            self.assertIn("32 of 64 expert slots per layer, as set for this load", fixed["reason"])
+            self.assertFalse(fixed["expert_cache"]["all_fit"])
+            pooled = EP.expert_cache_choice_receipt(mode="pooled", slots=128, num_experts=128,
+                                                    sync_opt=False, async_overlap=False)
+            self.assertEqual(pooled["expert_cache"]["mode"], "pooled")
+            self.assertIn("sync_opt off", pooled["label"])
+            os.environ["BISTRO_EXPERT_CACHE"] = "pooled"
+            self.assertTrue(EP.expert_cache_choice_receipt(mode="pooled", slots=8, num_experts=128, sync_opt=False,
+                                                           async_overlap=False)["reason"].startswith("Set by the environment"))
+            for receipt in (fit, fixed, pooled):
+                self.assertNotRegex(receipt["label"] + receipt["reason"], r"(?i)\bnative\b")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

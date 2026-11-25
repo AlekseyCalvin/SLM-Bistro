@@ -476,6 +476,41 @@ def format_offload_expert_summary(off: Any) -> str:
     return ""
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 3b. Load-time expert-cache choice in the shared chooser receipt shape
+# ─────────────────────────────────────────────────────────────────────────────
+
+def expert_cache_choice_receipt(*, mode: str, slots: int, num_experts: int, sync_opt: bool,
+                                async_overlap: bool, slots_fixed: bool = False) -> dict[str, Any]:
+    """Report the expert-cache settings chosen at load, in `kernel_chooser`'s receipt shape.
+
+    The choice comes from the load-time rule (`sync_opt_enabled`, `async_overlap_enabled`) and
+    the slot plan; nothing is measured on the person's load.
+    """
+    pooled = str(mode).strip().lower() == "pooled"
+    E = max(1, int(num_experts))
+    cap = max(1, min(E, int(slots)))
+    fits = cap >= E
+    title = "Pooled expert bank" if pooled else "Expert cache"
+    label = f"{title} · {cap}/{E} slots · {format_opt_tag(sync_opt, async_overlap, all_fit=fits and sync_opt).lstrip(' ·')}"
+    if any((os.environ.get(name) or "").strip()
+           for name in ("BISTRO_MOE_SYNC_OPT", "BISTRO_MOE_ASYNC_OVERLAP", "BISTRO_EXPERT_CACHE")):
+        rule = "Set by the environment"
+    elif sync_opt and fits:
+        rule = "Every routed expert fits, so the router is read once per token"
+    else:
+        rule = "Router reads stay per layer while some experts stream from disk"
+    reason = f"{rule}. {cap} of {E} expert slots per layer, " + (
+        "as set for this load." if slots_fixed else "from the memory available at load.")
+    config = {"mode": "pooled" if pooled else "legacy", "slots": cap, "slots_fixed": bool(slots_fixed),
+              "sync_opt": bool(sync_opt), "async_overlap": bool(async_overlap), "all_fit": fits}
+    return {"winner": "builtin", "label": label, "version": "expert-cache-v1", "cached": False,
+            "reason": reason, "rows": [{"id": "builtin", "label": label, "setup_seconds": {}, "cases": {},
+                                         "outcome": "kept", "reason": reason, "config": config}],
+            "expert_cache": config}
+
+
+
 class _SpecRollback(Exception):
     """Lightweight internal signal raised when a piggybacked speculative miss check detects a miss
     in an earlier layer, unwinding cleanly to the enclosing block wrapper for exact cache restore & replay."""

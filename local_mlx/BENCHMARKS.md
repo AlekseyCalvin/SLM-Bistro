@@ -852,3 +852,26 @@ parity rows, `relative_width=0.10`, `error=0.05`, stopping when `Measurement.dec
 - **Flags-off parity holds everywhere:** every `off` row across both models, both cache modes, and all four slot budgets (`all-hit`, `32`, `16`, `8`) is decided `equal` or `above` against `37c4613`.
 - **`sync_opt` defaults ON only in `legacy` mode when every routed expert fits (`cap >= E`):** across v4, v5, and v6, legacy all-hit is consistently decided `above` (`1.59–2.56×`, dropping `16`/`23` router syncs/tok to `1.0`). In `pooled` mode, `37c4613` already uses `W = L` windows (`1.05–1.07` syncs/tok), and v6 showed no decided gain (`equal` `1.040 [0.984, 1.062]` on OLMoE; `open` `0.929 [0.785, 1.090]` on Ling after `below` in v4 and `above` in v5), so `pooled` stays off unless `BISTRO_MOE_SYNC_OPT=1` is set.
 - **`async_overlap` defaults OFF everywhere:** `both` is decidedly `below` on Ling at 32 slots in both `pooled` (`0.663 [0.554, 0.946]`, v4) and `legacy` (`0.562 [0.527, 0.934]`, v6), where splitting 23 fused GLA+MoE command buffers into 46 via `mx.async_eval` costs more than 32-slot I/O can overlap. Explicit `BISTRO_MOE_SYNC_OPT` / `BISTRO_MOE_ASYNC_OVERLAP` values always override.
+
+### Analytic miss share `m̄(s)` vs measured hit rates (v4–v6 receipts)
+
+Magnitude's zero-parameter analytic miss share `m̄(s)` (`design/icn/performance-estimation.md`, Gaussian persistence +
+half-life-64 Gamma decayed counts integrated uniformly over `c ∈ (0, 1)`) and its shipped `miss_model.rs` counterpart
+(`Zipf(α = 1)` water-filling) evaluated from `(E, k)` alone against the v4–v6 `flags_off` decode receipts on OLMoE
+(`E = 64, k = 8, L = 16`, `3.375 MiB/expert`) and Ling (`E = 128, k = 8, L = 23`, `1.266 MiB/expert`, 41 timed decode
+passes each). Because router-ahead prefetch converts ~73–83% of cold experts into demand hits while still reading them
+from the page cache, `post_pf_miss = 1 − hits%` understates physical I/O; `intrinsic_miss_est` adds back the
+prefetched-and-used share to match Magnitude's no-hint `m̄(s)` definition:
+
+| Model · slots (`s`) | `m̄(s)` (spec) | `Zipf(α=1)` | Uniform `1 − s` | Post-pf miss (`1 − hits%`, leg / pool) | Decode read share (leg / pool) | Intrinsic no-pf miss (leg / pool) | `q(s)` vs `q_post_pf` (leg / pool) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| OLMoE · 32 (`0.500`) | 0.112 | 0.160 | 0.500 | 0.210 / 0.190 | 0.357 / 0.291 | **0.318 / 0.266** | 0.612 vs 0.361 / 0.317 |
+| OLMoE · 16 (`0.250`) | 0.291 | 0.319 | 0.750 | 0.290 / 0.250 | 0.699 / 0.627 | **0.622 / 0.551** | 0.936 vs 0.596 / 0.542 |
+| OLMoE · 8 (`0.125`) | 0.504 | 0.473 | 0.875 | 0.340 / 0.310 | 0.924 / 0.901 | **0.819 / 0.800** | 0.996 vs 0.751 / 0.718 |
+| Ling · 32 (`0.250`) | 0.230 | 0.271 | 0.750 | 0.290 / 0.250 | 0.640 / 0.516 | **0.556 / 0.447** | 0.876 vs 0.589 / 0.468 |
+| Ling · 16 (`0.125`) | 0.395 | 0.405 | 0.875 | 0.350 / 0.310 | 0.936 / 0.849 | **0.807 / 0.731** | 0.982 vs 0.775 / 0.703 |
+| Ling · 8 (`0.0625`) | 0.577 | 0.536 | 0.938 | 0.390 / 0.360 | 1.088 / 1.081 | **0.942 / 0.936** | 0.999 vs 0.854 / 0.836 |
+
+**Verdict — advisory lower bound only; do not cap load slots with `m̄(s)`:**
+- **Where it holds:** 100% rank-preserving across every slot budget and model (`OLMoE-32 < Ling-32 ≈ OLMoE-16 < Ling-16 ≈ OLMoE-8 < Ling-8`), and strictly brackets measured intrinsic misses from below (`m̄(s) < intrinsic_miss_est ≤ 1 − s`, except Ling 8 at `0.942 ≈ 0.938`).
+- **Where it fails and why:** Both `m̄(s)` and `Zipf(α = 1)` under-predict pre-prefetch intrinsic misses by **0.15–0.41 (~2× too optimistic)** because load-balanced MoEs (`OLMoE`, `Ling`) have flatter routing than Zipf `α = 1`, short decodes incur compulsory misses, and tight caches (`slots = k = 8`) thrash evictions/prefetches up to the uniform bound `1 − s`. Using `m̄(s)` to pick slots at load would declare near-saturation at 32/64 (`11.2%` predicted misses vs `31.8%` actual) and give up 3–4× decode speed; `offload.plan()` therefore keeps filling slots up to available headroom and reports `m̄(s)` only as an advisory lower bound in the load receipt. Per-layer `m̄(s)` also misses cross-layer pooling's 10–19% read reduction at 16–32 slots.

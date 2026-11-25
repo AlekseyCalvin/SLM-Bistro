@@ -541,7 +541,7 @@ class MLXEngine:
         elif plan.kind == "experts":
             off = offload.Offload(model, "experts")
             off.install_experts(snap, paths.tier_dir("stream") / sig, plan.capacity, predict=MS.prefetch > 0,
-                                depth=MS.prefetch)
+                                depth=MS.prefetch, slots_fixed=MS.expert_slots > 0)
         _materialize(model)   # resident weights, block by block (streamed blocks are parked, expert slots evaluated)
         st = off.streamer.stats() if off is not None and off.streamer is not None else {}
         streamed, s_bytes, s_src = st.get("streamed", 0), st.get("stream_bytes", 0), off.src if off else ""
@@ -563,6 +563,8 @@ class MLXEngine:
         b.n_params = _param_count(model, config)
         b.dtype_str = _dtype_name(model)
         b.mem_note = _fit_note(plan, n_layers)
+        if off is not None and off.kind == "experts":
+            b._engine_kernel_choice = off.choice_receipt()
         has_tpl = bool(getattr(hf_tok, "chat_template", None))
         b.template_source = "native" if has_tpl else "fallback"
         try:
