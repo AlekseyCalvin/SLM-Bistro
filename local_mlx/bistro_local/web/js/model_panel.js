@@ -606,7 +606,27 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         disabled: !c.available || measuring, why: measuring ? 'Kernel measurement chooses the forward path.' : c.why_not,
         onChange: v => setv('compile', v) }).el;
       const m = live?.execution?.compile_measurement;
-      if (live?.execution?.compile === 'inductor' && m?.status === 'measured') {
+      if (m && ['queued', 'warming', 'ready', 'compiled', 'rejected', 'failed', 'foreground'].includes(m.status)) {
+        const message = {
+          queued: 'Chat starts eager. Compilation begins after the first chat request.',
+          warming: 'Compile is preparing in the background. Chat runs slower until it finishes.',
+          ready: 'Compile is ready for the next compatible chat request.',
+          compiled: 'Compile switched between chat requests.',
+          rejected: 'Chat stays eager. The background comparison fell outside the alignment bounds.',
+          failed: 'Chat stays eager after background Compile failed.',
+          foreground: 'The first chat request compiles before its first token.',
+        }[m.status];
+        const observed = [message, m.reason,
+          Number.isFinite(m.eager_decode_tok_s) && `Eager chat measured ${m.eager_decode_tok_s.toFixed(1)} tok/s.`,
+          Number.isFinite(m.compiled_decode_tok_s) && `Compiled chat measured ${m.compiled_decode_tok_s.toFixed(1)} tok/s.`,
+          Number.isFinite(m.switch_s) && `Compiled chat began ${m.switch_s.toFixed(1)} s after the first request finished.`,
+        ].filter(Boolean).join(' ');
+        compile.querySelector('.dl-n').dataset.noteLive = observed;
+        const button = compile.querySelector('button');
+        button.dataset.tiph = 'Compile';
+        button.dataset.note = note('compile');
+        button.dataset.noteLive = observed;
+      } else if (live?.execution?.compile === 'inductor' && m?.status === 'measured') {
         const timing = { cold: 'Cold first request', warm: 'First request with a matching cache' }[m.first_request_kind] || 'First request';
         const alignment = m.alignment;
         const comparison = alignment?.aligned === true ? 'Token probabilities align with eager decoding.'

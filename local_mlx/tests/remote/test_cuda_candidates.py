@@ -68,79 +68,69 @@ class RemoteEnvCudaTests(unittest.TestCase):
         self.assertNotIn("kernels", cpu_req)
         self.assertNotIn("helion", cpu_req)
 
-    def test_compile_load_measures_active_forward_and_publishes_cost(self):
+    def test_compile_load_serves_eager_and_queues_background_compile(self):
         import io
         import json
         from threading import Event
         from types import SimpleNamespace
         from bistro_local import dual, paths
-        from bistro_local.engine import compile_cache, prompt, remote_worker, rpc, state
+        from bistro_local.engine import compile_cache, remote_worker, rpc, state
 
         model = _tiny_qwen3()
-        model._bistro_eager_forward = model.forward
+        eager = model._bistro_eager_forward = model.forward
 
         def compiled(*args, **kwargs):
-            return model._bistro_eager_forward(*args, **kwargs)
+            return eager(*args, **kwargs)
 
         model.forward = compiled
         model._bistro_compiled = "inductor"
-        tok = lambda *args, **kw: SimpleNamespace(input_ids=torch.tensor([[1, 2, 3]]))
-        bundle = SimpleNamespace(model=model, tokenizer=tok, config=model.config)
+        bundle = SimpleNamespace(model=model, tokenizer=None, config=model.config)
         receipt = {"loaded": True, "context": 1024, "kv": {"scheme": "full"}, "execution": {"compile": "inductor"}}
-        calls = []
-
-        eager_tokens = [1] * 128
-
-        def replay(current, ids, *, max_new_tokens, cancelled, forced_prefix=(), full_logits=False):
-            self.assertEqual(ids.tolist(), [[1, 2, 3]])
-            self.assertFalse(cancelled())
-            calls.append(current.forward)
-            directory = Path(os.environ["TRITON_CACHE_DIR"])
-            self.assertEqual(directory.parent.name, "a" * 64)
-            self.assertEqual(max_new_tokens, 128)
-            self.assertEqual(full_logits, len(calls) <= 2)
-            if current.forward is compiled:
-                self.assertEqual(forced_prefix, eager_tokens)
-                directory.mkdir(parents=True, exist_ok=True)
-                (directory / "cubin").write_bytes(b"fixture kernel")
-            seconds, speed = [(2, 19), (31, 4), (3, 31), (4, 53), (5, 47)][len(calls) - 1]
-            logits = torch.tensor([[0., 28.875, 28.90 if current.forward is compiled else 28.875]])
-            return SimpleNamespace(seconds=seconds, metrics={"decode_tok_s": speed},
-                                   units=128, outputs=logits.repeat(128, 1), tokens=torch.tensor(eager_tokens),
-                                   history=torch.tensor(forced_prefix) if forced_prefix else None)
-
         with (
             tempfile.TemporaryDirectory() as settings,
             patch.object(dual, "DUAL", SimpleNamespace(current=bundle)),
             patch.object(paths, "SETTINGS_DIR", Path(settings)),
-            patch.object(remote_env, "install"),
             patch.object(rpc, "_load_model", return_value=receipt),
             patch.object(state, "write"),
             patch.object(compile_cache, "worker_key", return_value="a" * 64),
             patch.object(remote_worker, "_CACHE_ENV", None),
             patch.dict(os.environ),
-            patch.object(prompt, "render", return_value=("fixture prompt", None, None)),
-            patch.object(cuda_candidates, "replay_plain", side_effect=replay),
-            patch.object(torch.compiler, "reset"),
+            patch.object(cuda_candidates, "replay_plain", side_effect=AssertionError("no probe on load")),
         ):
             out = io.StringIO()
             payload = {"repo": "test/qwen", "backend": "torch-cuda", "compile": True}
             remote_worker._request({"name": "load", "payload": payload}, out, Event())
-            remote_worker._request({"name": "load", "payload": dict(payload)}, out, Event())
-        self.assertEqual(calls, [model._bistro_eager_forward] + [compiled] * 4)
-        endings = [row["value"] for line in out.getvalue().splitlines()
-                   if (row := json.loads(line))["event"] == "end"]
-        self.assertEqual(endings[0]["execution"]["compile_measurement"], endings[1]["execution"]["compile_measurement"])
-        timing = endings[0]["execution"]["compile_measurement"]
-        self.assertEqual(timing["first_request_kind"], "cold")
-        self.assertEqual(timing["cache_allocated_bytes"], 0)
-        self.assertGreater(timing["cache_result_allocated_bytes"], 0)
-        self.assertTrue(timing["alignment"]["aligned"])
-        self.assertEqual(timing["alignment"]["top1_agree"], 0.)
-        self.assertGreater(timing["alignment"]["kl_mean"], 0.)
-        self.assertNotIn("first_departure", timing)
-        self.assertEqual((timing["first_request_s"], timing["eager_decode_tok_s"], timing["steady_decode_tok_s"]), (31, 19, 47))
+            job = bundle._chat_compile
+        try:
+            end = next(row["value"] for line in out.getvalue().splitlines()
+                       if (row := json.loads(line))["event"] == "end")
+            timing = end["execution"]["compile_measurement"]
+            self.assertEqual(timing["status"], "queued")
+            self.assertIsNone(timing["alignment"])
+            # The first request runs eager; the compiled forward waits for the background job.
+            self.assertEqual(model.forward, eager)
+            self.assertEqual(model._bistro_compiled, "off")
+            self.assertIs(job.compiled, compiled)
+        finally:
+            job.close()
+
+    def test_ineligible_compile_keeps_the_foreground_forward(self):
+        from types import SimpleNamespace
+        from bistro_local.engine import remote_worker
+
+        model = _tiny_qwen3()
+        eager = model._bistro_eager_forward = model.forward
+
+        def compiled(*args, **kwargs):
+            return eager(*args, **kwargs)
+
+        model.forward = compiled
+        bundle = SimpleNamespace(model=model, tokenizer=None, config=model.config)
+        result = remote_worker._arm_chat_compile(bundle, None, {"kv": {"scheme": "quantized"}, "execution": {}},
+                                                 {"key": "a" * 64})
+        self.assertEqual(result["status"], "foreground")
         self.assertIs(model.forward, compiled)
+        self.assertNotRegex(result["reason"], r"(?i)\bnative\b")
 
     def test_compile_cache_transport_matches_the_worker_key_and_measures_allocations(self):
         from shutil import copyfile
@@ -209,7 +199,8 @@ class RemoteEnvCudaTests(unittest.TestCase):
                     patch.dict(os.environ, {"BISTRO_CUDA_COMPILE_ROOT": str(stage / "compiled")}),
                 ):
                     active = remote_worker._configure_compile_cache(
-                        SimpleNamespace(**request, backend="torch-cuda", compile=True), key)
+                        SimpleNamespace(**request, backend="torch-cuda", compile=True, precision="bf16",
+                                        attention="sdpa"), key)
                     self.assertEqual(active, {"key": key, "carried": True})
                     restored_graph = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]) / graph.name
                     self.assertEqual(restored_graph.read_bytes(), graph.read_bytes())

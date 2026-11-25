@@ -43,6 +43,11 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
             try:
                 for event, value in bundle.transport.request("generate",
                         dict(messages=messages, tools=tools or [], settings=asdict(settings)), stop):
+                    if event == "stats" and (measurement := (value.get("runtime") or {}).get("compile_measurement")):
+                        from . import state
+
+                        bundle.receipt["execution"]["compile_measurement"] = measurement
+                        state.write(bundle.receipt)
                     if event == "done":
                         value = serve.GenOut(**value)
                     if event != "end":

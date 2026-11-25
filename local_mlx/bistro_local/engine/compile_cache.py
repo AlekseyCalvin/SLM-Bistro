@@ -16,6 +16,9 @@ from tempfile import TemporaryDirectory
 PARTS = ("inductor", "triton")
 ENV = {"inductor": "TORCHINDUCTOR_CACHE_DIR", "triton": "TRITON_CACHE_DIR"}
 MANIFEST = "compile-cache.json"
+VERDICT = "chat-alignment.json"
+CHAT_MODE = "inductor-chat-layout-v1"
+MEASURED = frozenset({"bd42f95b34556589bd2f09657e8beedaeeb786f5d000b3a9cd3e8cb27a29674b"})
 
 
 def checkpoint_commit(value):
@@ -40,6 +43,44 @@ def worker_key(repo, revision, mode):
     return cache_key(repo, revision, mode, cc=".".join(map(str, torch.cuda.get_device_capability())),
                      torch_version=str(torch.__version__), triton=package_version("triton"), cuda=torch.version.cuda,
                      abi=sys.implementation.cache_tag, machine=platform.machine())
+
+
+def chat_key(repo, revision, precision, attention):
+    from ..remote_env import package_version
+
+    mode = json.dumps([CHAT_MODE, precision, attention, package_version("transformers")], sort_keys=True)
+    return worker_key(repo, revision, mode)
+
+
+def measured_chat(repo, revision, dtype, attention, **_unused):
+    from ..remote_env import package_version
+
+    return (dtype == "bfloat16" and attention == "sdpa" and package_version("transformers") == "5.22.1"
+            and worker_key(repo, revision, "inductor") in MEASURED)
+
+
+def _valid_verdict(row, key):
+    return (isinstance(row, dict) and row.get("key") == key and row.get("profile") == "alignment"
+            and type(row.get("aligned")) is bool)
+
+
+def read_verdict(root, key):
+    try:
+        row = json.loads((root / VERDICT).read_text())
+    except (OSError, ValueError):
+        return None
+    return row if _valid_verdict(row, key) else None
+
+
+def write_verdict(root, key, reading):
+    row = dict(reading, key=key)
+    if not _valid_verdict(row, key):
+        raise ValueError("Invalid compile alignment verdict")
+    root.mkdir(parents=True, exist_ok=True)
+    from ..tuner import _atomic_write_bytes
+
+    _atomic_write_bytes(root / VERDICT, json.dumps(row, allow_nan=False).encode())
+    return row
 
 
 def worker_root(settings):
@@ -72,7 +113,9 @@ def _manifest(archive):
         raise ValueError("Compile cache has no manifest")
     row = json.loads(archive.extractfile(item).read())
     if (not isinstance(row, dict) or not is_key(row.get("key"))
-            or type(row.get("allocated_bytes")) is not int or row["allocated_bytes"] <= 0):
+            or type(row.get("allocated_bytes")) is not int or row["allocated_bytes"] < 0
+            or ("verdict" in row and not _valid_verdict(row["verdict"], row["key"]))
+            or (not row["allocated_bytes"] and "verdict" not in row)):
         raise ValueError("Invalid compile cache manifest")
     return row
 
@@ -88,9 +131,12 @@ def manifest(path):
 
 def pack(root, dest, key):
     total = allocated_bytes(root)
-    if not total:
+    verdict = read_verdict(root, key)
+    if not total and not verdict:
         return None
     row = {"key": key, "allocated_bytes": total}
+    if verdict:
+        row["verdict"] = verdict
     with tarfile.open(dest, "w:gz", compresslevel=3, dereference=True) as archive:
         raw = json.dumps(row).encode()
         header = tarfile.TarInfo(MANIFEST)
@@ -106,7 +152,8 @@ def pack(root, dest, key):
 def restore(source, root, key):
     """Validate the identity and file paths before publishing the restored cache."""
     with tarfile.open(source, "r:gz") as archive:
-        if _manifest(archive)["key"] != key:
+        row = _manifest(archive)
+        if row["key"] != key:
             return False
         root.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".compiled-", dir=root.parent) as folder:
@@ -119,7 +166,9 @@ def restore(source, root, key):
                         or len(path.parts) < 2 or path.parts[0] not in PARTS):
                     raise ValueError("Invalid file in compile cache")
                 archive.extract(item, stage, filter="data")
-            if not allocated_bytes(stage):
+            if "verdict" in row:
+                write_verdict(stage, key, row["verdict"])
+            if not allocated_bytes(stage) and "verdict" not in row:
                 return False
             stage.replace(root)
     return True

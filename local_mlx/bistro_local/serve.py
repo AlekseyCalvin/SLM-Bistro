@@ -400,6 +400,10 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
     hooked = exact_forward(model)
     dev = next(model.parameters()).device
     inp = torch.tensor([ids], device=dev)
+    compile_job = getattr(b, "_chat_compile", None)
+    if (hooked or model_inputs is not None or req.settings is None or req.settings.num_beams != 1
+            or req.settings.guidance_scale > 1 or req.constraint is not None or req.settings.sampler_lens):
+        compile_job = None
     origin = started_at or time.perf_counter()
     class TimedStreamer(TextIteratorStreamer):
         produced = 0
@@ -507,14 +511,29 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
                 and hasattr(model.generation_config, "prefill_chunk_size")):
             kw["prefill_chunk_size"] = 512
     res: dict[str, Any] = {}
+    use_chat_compile = False
+    if compile_job is not None and block is None and compile_job.select(model) and kw.get("past_key_values") is not None:
+        from .engine.torch_cache import compile_layout
+
+        use_chat_compile = compile_layout(kw["past_key_values"])
 
     def run():
         from .engine.torch_cache import close, save
         try:
             with torch.inference_mode():
+                if compile_job is not None:
+                    out.runtime_stats["compile_route"] = "compiled" if use_chat_compile else "eager"
                 try:
                     if block is None:
-                        res["out"] = model.generate(**kw)
+                        if use_chat_compile:
+                            compile_job.switched()
+                            with compile_job.forward_for(True):
+                                res["out"] = model.generate(**kw)
+                        else:
+                            res["out"] = model.generate(**kw)
+                            if compile_job is not None:
+                                # Prime after the request, so its own decode keeps full eager speed.
+                                compile_job.start(ids, max_new)
                     else:
                         from bistro.accel import ACCEL
                         from bistro.speculative import SpecStats, block_generate
@@ -529,8 +548,11 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
                         res["out"] = None
                 except Exception as exc:
                     compiled = getattr(model, "_bistro_compiled", "off") != "off"
+                    if use_chat_compile:
+                        compile_job.fail(f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}")
+                        out.runtime_stats["compile_route"] = "eager"
                     assisted = block is not None or "assistant_model" in kw or "prompt_lookup_num_tokens" in kw or kw.get("use_mtp")
-                    if out.ttft or not (compiled or assisted):
+                    if out.ttft or not (compiled or assisted or use_chat_compile):
                         raise
                     from .progress import activity
                     activity("warning", "Acceleration failed; using ordinary decoding", reason=str(exc))

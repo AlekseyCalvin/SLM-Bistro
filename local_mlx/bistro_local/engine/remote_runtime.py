@@ -138,7 +138,9 @@ class Transport:
             return
         # Pin the load and the cache lookup to the same resolved checkpoint.
         spec["revision"] = revision
-        key = _terminal(self.request("compile_key", {"repo": spec["repo"], "revision": revision}, stop))
+        key = _terminal(self.request("compile_key", {"repo": spec["repo"], "revision": revision, "chat": True,
+                                                     "precision": spec.get("precision", "keep"),
+                                                     "attention": spec.get("attention", "auto")}, stop))
         if not compile_cache.is_key(key):
             return
         archive = _cache_archive(spec["repo"])

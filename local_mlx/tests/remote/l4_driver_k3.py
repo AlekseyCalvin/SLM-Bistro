@@ -189,7 +189,7 @@ def _host(args):
 
                 key, uploads = experiment.prepare_host(transport, args, stop)
                 options.extend(["--compile-setup", args.compile_setup, "--artifact-key", key])
-                if args.compile_setup in ("guards", "chat"):
+                if args.compile_setup in ("guards", "chat", "background"):
                     files.append(driver.with_name(f"l4_driver_k3_{args.compile_setup}.py"))
             if experiment is not None:
                 files.append(Path(experiment.__file__))
@@ -354,7 +354,7 @@ def main():
     experiment.add_argument("--compile-receipt", action="store_true", help="Validate the app's CUDA Compile load receipt")
     parser.add_argument("--cache-phase", choices=("cold", "warm"), default="cold")
     experiment.add_argument("--gdn", action="store_true", help="Build and compare the CUDA Gated DeltaNet package pair")
-    experiment.add_argument("--compile-setup", choices=("seed", "compare", "guards", "chat"), help="Compile setup study")
+    experiment.add_argument("--compile-setup", choices=("seed", "compare", "guards", "chat", "background"), help="Compile setup study")
     parser.add_argument("--artifacts", type=Path, help="Host directory for keyed compiler artifacts")
     parser.add_argument("--artifact-key", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -363,6 +363,10 @@ def main():
     if args.dry_run:
         if args.gdn:
             from l4_driver_k3_gdn import dry_run
+
+            report = dry_run()
+        elif args.compile_setup == "background":
+            from l4_driver_k3_background import dry_run
 
             report = dry_run()
         elif args.compile_setup == "chat":
@@ -390,6 +394,10 @@ def main():
         import l4_driver_k3_gdn as gdn
 
         return gdn.worker(args) if args.gdn_worker else gdn.vm(args)
+    if args.vm and args.compile_setup == "background":
+        from l4_driver_k3_background import vm
+
+        return vm(args)
     if args.vm and args.compile_setup == "chat":
         from l4_driver_k3_chat import vm
 

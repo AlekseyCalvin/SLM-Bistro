@@ -137,7 +137,7 @@ def _configure_compile_cache(spec, transfer_key):
             os.environ[name] = value
     if not getattr(spec, "compile", False) or spec.backend != "torch-cuda":
         return None
-    key = cache.worker_key(spec.repo, spec.revision, "inductor")
+    key = cache.chat_key(spec.repo, spec.revision, spec.precision, spec.attention)
     if key is None:
         return None
     root = cache.worker_root(paths.SETTINGS_DIR) / key
@@ -145,7 +145,7 @@ def _configure_compile_cache(spec, transfer_key):
     carried = False
     if transfer_key == key and source.is_file():
         try:
-            if not cache.allocated_bytes(root):
+            if not root.exists():
                 carried = cache.restore(source, root, key)
         except (OSError, ValueError, tarfile.TarError):
             # A failed optional import leaves the worker free to compile normally.
@@ -155,6 +155,33 @@ def _configure_compile_cache(spec, transfer_key):
     for part, name in cache.ENV.items():
         os.environ[name] = str(root / part)
     return {"key": key, "carried": carried}
+
+
+def _arm_chat_compile(bundle, spec, receipt, cache_info):
+    from .. import paths
+    from . import chat_compile, compile_cache
+
+    execution = receipt["execution"]
+    existing = getattr(bundle, "_chat_compile", None)
+    if existing is not None and cache_info and existing.key == cache_info["key"]:
+        return existing.snapshot()
+    if not cache_info or not chat_compile.eligible(bundle, receipt.get("kv") or {}, execution):
+        # Keep the compiled forward: the first chat compiles before its first token, as before.
+        return {"status": "foreground",
+                "reason": "Background Compile covers dense text models with a full resident cache."}
+    key = cache_info["key"]
+    root = compile_cache.worker_root(paths.SETTINGS_DIR) / key
+    verdict = compile_cache.read_verdict(root, key)
+    dtype = str(next(bundle.model.parameters()).dtype).removeprefix("torch.")
+    effective = {"dtype": dtype, "attention": execution.get("attention")}
+    if verdict and verdict.get("effective") != effective:
+        verdict = None
+    if verdict is None and compile_cache.measured_chat(spec.repo, spec.revision, **effective):
+        verdict = compile_cache.write_verdict(root, key, {"profile": "alignment", "aligned": True,
+                                                        "source": "K3 L4 chat layout and K4 alignment receipts",
+                                                        "effective": effective})
+    bundle._chat_compile = job = chat_compile.ChatCompile(bundle, key, root, verdict, effective)
+    return job.snapshot()
 
 
 def _measure_cuda_compile(receipt, cache_info, emit, cancel):
@@ -219,9 +246,14 @@ def _request(row, out, cancel):
         if payload["backend"].startswith("llama.cpp"):
             _ensure_llama(payload["backend"] == "llama.cpp-cuda")
         from .rpc import LoadSpec, _load_model
+        from .. import dual
 
         _write(out, "stage", {"stage": "load"})
         spec = LoadSpec(**payload)
+        previous = dual.DUAL.current
+        if (old := getattr(previous, "_chat_compile", None)) is not None and getattr(previous, "_engine_spec", None) != asdict(spec):
+            old.close()
+            del previous._chat_compile
         cache_info = _configure_compile_cache(spec, compile_import)
         receipt = _load_model(spec)
         if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
@@ -266,29 +298,31 @@ def _request(row, out, cancel):
             if getattr(spec, "compile", False) and not run_chooser and execution.get("compile") == "inductor":
                 from . import state
 
-                try:
-                    execution["compile_measurement"] = _measure_cuda_compile(
-                        receipt, cache_info, lambda text: _write(out, "activity", {"text": text, "stage": "compile"}), cancel,
-                    )
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    execution["compile_measurement"] = {
-                        "status": "unavailable", "reason": f"Compile timing failed ({type(exc).__name__}).",
-                    }
+                execution["compile_measurement"] = _arm_chat_compile(dual.DUAL.current, spec, receipt, cache_info)
                 state.write(receipt)
         _write(out, "end", receipt)
     elif name == "compile_key":
-        from .compile_cache import worker_key
+        from .compile_cache import chat_key, worker_key
 
-        _write(out, "end", worker_key(payload["repo"], payload["revision"], "inductor"))
+        if payload.get("chat"):
+            from ..remote_env import inference_requirements, install
+
+            install(inference_requirements({"backend": "torch-cuda"}))
+            result = chat_key(payload["repo"], payload["revision"], payload.get("precision"), payload.get("attention"))
+        else:
+            result = worker_key(payload["repo"], payload["revision"], "inductor")
+        _write(out, "end", result)
     elif name == "compile_pack":
-        from .. import paths
+        from .. import dual, paths
         from . import compile_cache as cache
 
         key = payload["key"]
         if not cache.is_key(key):
             raise ValueError("Invalid compile cache key")
+        job = getattr(dual.DUAL.current, "_chat_compile", None)
+        if job is not None and job.key == key and job.snapshot()["status"] == "warming":
+            _write(out, "end", None)
+            return
         root = cache.worker_root(paths.SETTINGS_DIR) / key
         archive = paths.SETTINGS_DIR.parent / f"compile-out-{key}.tgz"
         _write(out, "end", cache.pack(root, archive, key))
@@ -297,11 +331,21 @@ def _request(row, out, cancel):
 
         _write(out, "end", count_tokens(payload["value"]))
     elif name == "generate":
+        from .. import dual
+        from . import state
         from .generate import stream
         from .settings import GenSettings
 
         for kind, value in stream(payload["messages"], GenSettings(**payload["settings"]),
                                   tools=payload.get("tools"), cancel=cancel):
+            if kind == "stats" and (job := getattr(dual.DUAL.current, "_chat_compile", None)) is not None:
+                runtime = value.setdefault("runtime", {})
+                job.observe(runtime.get("compile_route"), value["tps"])
+                runtime["compile_measurement"] = job.snapshot()
+                live = state.read()
+                if live["loaded"]:
+                    live["execution"]["compile_measurement"] = runtime["compile_measurement"]
+                    state.write(live)
             _write(out, kind, asdict(value) if kind == "done" else value)
         _write(out, "end", None)
     else:
@@ -394,6 +438,8 @@ def main(root, deadline):
                     watcher.join()
                     (directory / "finished").touch()
     from ..dual import DUAL
+    if (job := getattr(DUAL.current, "_chat_compile", None)) is not None:
+        job.close()
     DUAL.unload_all()
 
 

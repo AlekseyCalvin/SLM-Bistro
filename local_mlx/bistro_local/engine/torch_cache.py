@@ -1,14 +1,42 @@
 """Turn-local Transformers cache ownership and prefix reuse."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from .. import kv_formats, paths, progress
+
+
+@lru_cache(maxsize=1)
+def _compiled_layer():
+    from transformers.cache_utils import DynamicLayer
+
+    class CompiledDynamicLayer(DynamicLayer):
+        def update(self, *args, **kwargs):
+            fresh = not self.is_initialized
+            keys, values = super().update(*args, **kwargs)
+            if fresh:
+                self.keys, self.values = keys.contiguous(), values.contiguous()
+            return keys, values
+
+    return CompiledDynamicLayer
+
+
+def compile_layout(cache):
+    """Store the decode layout on the first update, preserving prefill's operands."""
+    from transformers.cache_utils import DynamicLayer
+
+    if not cache.layers or any(type(layer) is not DynamicLayer or layer.is_initialized for layer in cache.layers):
+        return False
+    layer_type = _compiled_layer()
+    cache.layers[:] = [layer_type() for _ in cache.layers]
+    return True
 
 
 def compatible(cache):
     from transformers.cache_utils import DynamicLayer
 
     layers = getattr(cache, "layers", ())
-    return bool(layers) and all(type(layer) is DynamicLayer for layer in layers)
+    return bool(layers) and all(type(layer) in (DynamicLayer, _compiled_layer()) for layer in layers)
 
 
 def _transformers_layer(codec, settings, layer):
