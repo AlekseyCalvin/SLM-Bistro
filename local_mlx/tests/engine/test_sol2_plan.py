@@ -10,7 +10,7 @@ from unittest.mock import patch
 from bistro_local import paths
 from bistro_local.engine.execution import KVSettings
 from bistro_local.engine.history import measured, record, remember, remembered
-from bistro_local.engine.launch_plan import cache_projection, weight_projection
+from bistro_local.engine.launch_plan import cache_projection, weight_projection, plan
 from bistro_local.engine.rpc import LoadSpec
 
 
@@ -64,3 +64,21 @@ class PlanTests(TestCase):
             self.assertEqual(measured(spec["repo"], spec, "mlx")["tok_s"], 42.)
             self.assertIsNone(measured(spec["repo"], dict(spec, context=4096), "mlx"))
             self.assertIsNone(measured(spec["repo"], spec, "torch-cpu"))
+
+    def test_launch_fit_charges_only_the_matching_active_kernel(self):
+        source = str(Path(__file__))
+        live = dict(loaded=True, repo=source, backend="torch-mps", remote=None,
+                    spec=dict(precision="fp16", kernel_policy="auto"),
+                    memory=dict(weight_bytes=8192, kernel_resident_bytes=512))
+        with patch("bistro_local.engine.state.read", return_value=live):
+            fixture = dict(self.model, source_path=source, files=[], hidden=32,
+                           components={"modules": [{"name": "model.layers.0.mlp.down_proj", "in": 32, "out": 64,
+                                                    "params": 2048, "bytes": 4096, "layer": 0}]})
+            with patch("bistro_local.engine.launch_plan._facts", return_value=fixture), patch(
+                "bistro_local.engine.launch_plan._catalogue", return_value=[]
+            ), patch("bistro_local.engine.launch_plan._disk_weights", return_value=4096):
+                chosen = plan(source, dict(backend="torch-mps", precision="fp16", kernel_policy="auto"))
+                plain = plan(source, dict(backend="torch-mps", precision="fp16", kernel_policy="builtin"))
+        self.assertEqual(chosen["weights"]["parts"]["kernel"], 512)
+        self.assertEqual(chosen["weights"]["bytes"] - plain["weights"]["bytes"], 512)
+        self.assertNotIn("kernel", plain["weights"]["parts"])

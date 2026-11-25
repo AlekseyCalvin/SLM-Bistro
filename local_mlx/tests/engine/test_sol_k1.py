@@ -1,5 +1,7 @@
 """CPU fixtures for the K1 launch contract, reversible patches and MaxSim."""
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -14,6 +16,41 @@ from bistro_local.representations import maxsim_scores
 
 
 class KernelSetupTests(TestCase):
+    def test_salon_matches_checkpoint_and_reports_actual_kernel_separately(self):
+        from bistro_local.evals import engines, runner
+        from bistro_local.registration import _fingerprint
+
+        with TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            checkpoint = Path(tmp) / "model"
+            checkpoint.mkdir()
+            weights = checkpoint / "config.json"
+            weights.write_text("{}")
+            choice = {"winner": "hub-gdn-decode", "label": "Metal GDN decode", "version": "2:test",
+                      "checkpoint_revision": _fingerprint(checkpoint)}
+            live = {"loaded": True, "backend": "torch-mps", "repo": "a/model", "path": str(checkpoint),
+                    "precision": "fp16", "execution": {"kernel_choice": choice}, "kv": {"scheme": "full"}}
+            match = engines._matching_metal_load
+            self.assertIs(match("a/model", "a/model", "mps", "", live), live)
+            self.assertIsNone(match("a/model", "a/model", "cpu", "", live))
+            self.assertIsNone(match("a/model", "a/model", "mps", "adapter", live))
+            self.assertIsNone(match("a/other", "a/other", "mps", "", live))
+            weights.write_text('{"modified": true}')
+            self.assertIsNone(match("a/model", "a/model", "mps", "", live))
+            builtin = {"winner": "builtin", "label": "Built-in", "version": ""}
+            engine = Mock(kernel_choice=builtin)
+            with patch("bistro_local.engine.state.read", return_value=live), patch.object(
+                engines, "TorchEngine", return_value=engine
+            ) as loader, patch("bistro_local.paths.apply_env"), patch("bistro_local.account.apply"), patch.object(
+                runner, "emit"
+            ):
+                runner.run({"model": "a/model", "framework": "torch", "device": "cpu", "tasks": []}, job)
+            self.assertIs(loader.call_args.kwargs["live"], live)
+            receipt = json.loads((job / "results.json").read_text())
+            self.assertEqual(receipt["active_kernel_choice"]["winner"], choice["winner"])
+            self.assertEqual(receipt["kernel_choice"], builtin)
+
     def test_compile_note_applies_to_auto_measurement_for_mps(self):
         _, _, notes = execution.configure(LoadSpec("fixture", compile=True, kernel_policy="auto"), "torch-mps")
         self.assertIn("compile", notes)

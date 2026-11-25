@@ -5,6 +5,68 @@ pld_index.zig and pld.zig. Defaults are conservative for small Mac checkpoints.
 """
 from __future__ import annotations
 
+from pathlib import Path
+import threading
+
+_LOCAL_BLOCK_LOCK = threading.RLock()
+
+
+def _local_drafter_dir(repo) -> tuple[Path | None, str]:
+    raw = str(repo)
+    base, _, variant = raw.partition("::")
+    if not base:
+        return None, variant
+    root = Path(base).expanduser()
+    return (root if root.is_absolute() and root.is_dir() else None), variant
+
+
+def install_local_block_drafter() -> None:
+    """Let `bistro.speculative.BlockDrafter` read local drafter folders through the same constructor."""
+    from bistro import speculative
+
+    orig_init = speculative.BlockDrafter.__init__
+    if getattr(orig_init, "_bistro_local_dirs", False):
+        return
+
+    def _init_with_local_folders(self, repo, target, token=None):
+        root, variant = _local_drafter_dir(repo)
+        if root is None:
+            return orig_init(self, str(repo), target, token=token)
+        import huggingface_hub
+
+        passed_repo = str(root) + (f"::{variant}" if variant else "")
+        with _LOCAL_BLOCK_LOCK:
+            orig_list = huggingface_hub.list_repo_files
+            orig_dl = huggingface_hub.hf_hub_download
+
+            def local_list_repo_files(repo_id, *args, **kwargs):
+                if str(repo_id) == str(root):
+                    return sorted(
+                        p.relative_to(root).as_posix()
+                        for p in root.rglob("*")
+                        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
+                    )
+                return orig_list(repo_id, *args, **kwargs)
+
+            def local_hf_hub_download(repo_id, filename, *args, **kwargs):
+                if str(repo_id) == str(root):
+                    candidate = root / filename
+                    if not candidate.is_file():
+                        raise FileNotFoundError(f"Missing `{filename}` in local drafter folder `{root}`")
+                    return str(candidate)
+                return orig_dl(repo_id, filename, *args, **kwargs)
+
+            huggingface_hub.list_repo_files = local_list_repo_files
+            huggingface_hub.hf_hub_download = local_hf_hub_download
+            try:
+                return orig_init(self, passed_repo, target, token=token)
+            finally:
+                huggingface_hub.list_repo_files = orig_list
+                huggingface_hub.hf_hub_download = orig_dl
+
+    _init_with_local_folders._bistro_local_dirs = True
+    speculative.BlockDrafter.__init__ = _init_with_local_folders
+
 
 def repetition_score(tokens, width=3):
     window = tokens[-2048:]
@@ -55,14 +117,14 @@ def prepare_torch(bundle, spec, why):
         why["speculative"] = "Choose a draft checkpoint first."
         spec["mode"] = "off"
         return
+    install_local_block_drafter()
     import torch
     from bistro import speculative
     from .. import library
-    from pathlib import Path
 
     lease = None
     try:
-        if "::" not in source and not Path(source).is_dir():
+        if "::" not in source and not Path(source).expanduser().is_dir():
             lease = library.Lease(source)
             source = str(lease.prepare())
         if mode == "draft model":

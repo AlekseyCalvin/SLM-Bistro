@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -388,8 +389,15 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
     from transformers import StoppingCriteriaList, TextIteratorStreamer
 
     from bistro.chat import _CancelStoppingCriteria
+    from .kernel_chooser import exact_forward
 
     model, tok = b.model, b.tokenizer
+    # The tools that install steering have already loaded this module. Keep
+    # it lazy for the first ordinary chat on a fresh process.
+    steering = sys.modules.get("bistro.interp.steering")
+    if steering is not None:
+        steering.STEER.sync(model)
+    hooked = exact_forward(model)
     dev = next(model.parameters()).device
     inp = torch.tensor([ids], device=dev)
     origin = started_at or time.perf_counter()
@@ -547,7 +555,7 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
                     if req.seed is not None:
                         torch.manual_seed(int(req.seed))
                     res["out"] = model.generate(**kw)
-                if hasattr(res["out"], "sequences"):
+                if not hooked and hasattr(res["out"], "sequences"):
                     save(b, ids, res["out"], int(getattr(b, "_engine_kv", {}).get("hot_mb", 0)) << 20)
         except Exception as e:
             res["err"] = e

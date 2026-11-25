@@ -98,11 +98,12 @@ def _prefix_store(bundle, kv):
 def acquire(bundle, ids, settings, kwargs):
     """Attach the selected cache, leaving one prompt token for fresh logits."""
     from transformers.cache_utils import DynamicCache
+    from ..kernel_chooser import exact_forward
     from .torch_paged import PagedLayer, restore_prefix
 
     kv = getattr(bundle, "_engine_kv", {})
-    if not paths.settings().get("kv_prefix_reuse", True):
-        kv = dict(kv, reuse=False) if kv else kv
+    if kv and (exact_forward(getattr(bundle, "model", None)) or not paths.settings().get("kv_prefix_reuse", True)):
+        kv = dict(kv, reuse=False)
     if getattr(settings, "num_beams", 1) > 1 or getattr(bundle.config, "is_encoder_decoder", False):
         return 0
     if not kv:
@@ -143,11 +144,13 @@ def acquire(bundle, ids, settings, kwargs):
 
 
 def save(bundle, ids, result, max_bytes):
+    from ..kernel_chooser import exact_forward
     from .torch_paged import PagedLayer, save_prefix
 
     kv = getattr(bundle, "_engine_kv", {})
     cache = getattr(result, "past_key_values", None)
-    if not paths.settings().get("kv_prefix_reuse", True) or not kv.get("reuse") or cache is None or not hasattr(result, "sequences"):
+    if (exact_forward(getattr(bundle, "model", None)) or not paths.settings().get("kv_prefix_reuse", True)
+            or not kv.get("reuse") or cache is None or not hasattr(result, "sequences")):
         return
     length = cache.get_seq_length()
     if length < 2 or int(result.sequences.shape[0]) != 1:

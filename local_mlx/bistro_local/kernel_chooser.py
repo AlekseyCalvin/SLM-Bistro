@@ -78,6 +78,11 @@ def _hooked(modules) -> bool:
     )
 
 
+def exact_forward(model) -> bool:
+    """Activation reads and edits require Built-in arithmetic throughout the model."""
+    return bool(getattr(model, "_bistro_interp_hooks", 0))
+
+
 def _noop():
     pass
 

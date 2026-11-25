@@ -1,12 +1,14 @@
 """Pinned Metal Gated DeltaNet decode, selected from the instantiated layer contract."""
 from __future__ import annotations
 
+from collections import Counter
 from inspect import signature
+from itertools import chain
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
 
-from ..kernel_chooser import Candidate, _hooked
+from ..kernel_chooser import Candidate, _RestoreFailure, _hooked, exact_forward
 from .probe import isolated, package_site
 
 ID = "hub-gdn-decode"
@@ -79,17 +81,25 @@ def _load(snapshot):
     return kernel
 
 
+def _projections(layer):
+    return tuple(getattr(layer, name).weight for name in _PROJECTIONS)
+
+
+def _key(weights):
+    return tuple((id(w), w._version, w.untyped_storage()._cdata, w.storage_offset()) for w in weights)
+
+
 def _payload(layer):
     """Supply the merged bank yourself. The published helper reassigns Parameters."""
     import torch
 
-    ops = [getattr(layer, name) for name in _PROJECTIONS]
     values = {name: getattr(layer, name) for name in (*_MODULES, *_GEOMETRY, "layer_idx", "activation")}
-    return SimpleNamespace(
-        **values,
-        _metal_in_proj=({"weight": torch.cat([op.weight.detach() for op in ops])}, None),
-        _metal_gate_params=(layer.A_log.detach().float(), layer.dt_bias.detach().float()),
-    )
+    with torch.inference_mode(False), torch.no_grad():
+        return SimpleNamespace(
+            **values,
+            _metal_in_proj=({"weight": torch.cat(_projections(layer))}, None),
+            _metal_gate_params=(layer.A_log.detach().float(), layer.dt_bias.detach().float()),
+        )
 
 
 def _probe(snapshot, shapes):
@@ -132,7 +142,7 @@ def _probe(snapshot, shapes):
 
 
 class Decode:
-    """One model's candidate. Keep packed projections private and reversibly patch only leaf calls."""
+    """Reversibly patch cached steps and use disjoint weight views for admitted models."""
 
     def __init__(self, layers, snapshot, version, *, device="mps", asset_seconds=None):
         self.layers = tuple(layer for layer, _ in layers)
@@ -144,17 +154,76 @@ class Decode:
         self.active = False
         self._state = {}
         self._kernel = None
+        self.resident_bytes = 0
+        self.aliased_bytes = 0
 
     @property
     def weight_bytes(self):
-        return sum(getattr(layer, name).weight.nbytes for layer in self.layers for name in _PROJECTIONS)
+        return sum(weight.nbytes for layer in self.layers for weight in _projections(layer))
 
     def preflight(self):
         return isolated(ID, __name__, "_probe", {"snapshot": str(self.snapshot), "shapes": self.shapes},
                         revision=self.version, artifact=self.snapshot / "build" / "torch-metal",
                         paths=(package_site("kernels"),), timeout_s=45.)
 
-    def install(self, _model):
+    def deploy(self, model):
+        """Use the bank as backing storage when all four weights own their allocations."""
+        import torch
+
+        storage_ids = {w.untyped_storage()._cdata for layer in self.layers for w in _projections(layer)}
+        uses = Counter()
+        for _, tensor in chain(model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)):
+            if tensor.device.type == self.device and tensor.layout == torch.strided:
+                storage = tensor.untyped_storage()._cdata
+                if storage in storage_ids:
+                    uses[storage] += 1
+        bound = {}
+
+        def restore():
+            with torch.inference_mode(False), torch.no_grad():
+                for layer in self.layers:
+                    for weight, view in bound.pop(layer, ()):
+                        if weight.is_set_to(view):
+                            weight.data = weight.detach().clone()
+                    self._state.pop(layer, None)
+            self.resident_bytes = self.aliased_bytes = 0
+
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                for layer in self.layers:
+                    weights = _projections(layer)
+                    gates = (layer.A_log, layer.dt_bias)
+                    payload = _payload(layer)
+                    bank = payload._metal_in_proj[0]["weight"]
+                    if all(uses[w.untyped_storage()._cdata] == 1 and w.storage_offset() == 0
+                           and w.untyped_storage().nbytes() == w.nbytes for w in weights):
+                        views = bound[layer] = []
+                        for weight, view in zip(weights, bank.split([w.shape[0] for w in weights])):
+                            weight.data = view
+                            views.append((weight, view))
+                        self.aliased_bytes += bank.nbytes
+                    else:
+                        self.resident_bytes += bank.nbytes
+                    self.resident_bytes += sum(
+                        cast.nbytes for cast, source in zip(payload._metal_gate_params, gates)
+                        if cast.dtype != source.dtype
+                    )
+                    self._state[layer] = (_key((*weights, *gates)), payload)
+            undo_forward = self._patch_forwards(model)
+        except Exception:
+            try:
+                restore()
+            except Exception as exc:
+                raise _RestoreFailure(ID) from exc
+            raise
+
+        def undo():
+            undo_forward()
+            restore()
+
+        return undo
+
+    def _patch_forwards(self, model):
         import torch
 
         self.active = True
@@ -169,7 +238,7 @@ class Decode:
                 def plain():
                     return original(hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
 
-                if (failed or layer.training or torch.is_grad_enabled() or hidden_states.ndim != 3
+                if (failed or exact_forward(model) or layer.training or torch.is_grad_enabled() or hidden_states.ndim != 3
                         or hidden_states.shape[:2] != (1, 1) or hidden_states.device.type != self.device
                         or hidden_states.dtype != torch.float16 or attention_mask is not None
                         or kwargs.get("cu_seq_lens_q") is not None or cache_params is None
@@ -180,15 +249,17 @@ class Decode:
                     self._kernel = _load(self.snapshot)
                 if not self._kernel.supports(layer, hidden_states, cache_params, attention_mask):
                     return plain()
-                weights = (*[getattr(layer, name).weight for name in _PROJECTIONS], layer.A_log, layer.dt_bias)
+                if any(type(getattr(layer, name)) is not torch.nn.Linear for name in (*_PROJECTIONS, "out_proj")):
+                    return plain()
+                weights = (*_projections(layer), layer.A_log, layer.dt_bias)
                 if any(torch.is_inference(weight) for weight in weights):
                     return plain()
-                key = tuple((id(weight), weight._version) for weight in weights)
-                entry = self._state.get(layer)
-                if entry is None or entry[0] != key:
-                    self._state[layer] = entry = (key, _payload(layer))
+                key, payload = self._state[layer]
+                # An in-place transform or adapter can change the measured layout.
+                if key != _key(weights) or any(getattr(layer, name) is not getattr(payload, name) for name in _MODULES):
+                    return plain()
                 try:
-                    output = self._kernel.gated_delta_net_step(entry[1], hidden_states, cache_params)
+                    output = self._kernel.gated_delta_net_step(payload, hidden_states, cache_params)
                 except Exception:
                     # The kernel may already have changed this cache. Never
                     # replay it through the fallback with partially live state.
@@ -213,11 +284,12 @@ class Decode:
 
     def candidate(self):
         setup = () if self.asset_seconds is None else (("Pinned Hub artifact", self.asset_seconds),)
-        return Candidate(ID, "Metal GDN decode", self.version, self.install, setup, hook_safe=True,
-                         targets=("passes", "launches"), expected_reduction=.5, preflight=self.preflight)
+        return Candidate(ID, "Metal GDN decode", self.version, self.deploy, setup, hook_safe=True,
+                         targets=("passes", "launches"), expected_reduction=.5,
+                         preflight=self.preflight)
 
 
-def build(model, kernels_version):
+def build(model, kernels_version, *, fetch=True):
     if not kernels_version:
         return None
     layers = layers_for(model)
@@ -228,12 +300,14 @@ def build(model, kernels_version):
     from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
     snapshot = Path(HF_HUB_CACHE) / ("kernels--" + REPO.replace("/", "--")) / "snapshots" / REVISION
-    decode = Decode(layers, snapshot, f"1:{REVISION}:{kernels_version}")
+    decode = Decode(layers, snapshot, f"2:{REVISION}:{kernels_version}")
     from ..headroom import host
 
     if host()["headroom"] < decode.weight_bytes + (128 << 20):
         return None
     if not (snapshot / "build" / "torch-metal" / "metadata.json").is_file():
+        if not fetch:
+            return None
         # Only the user-selected measurement path calls this. Stage data
         # here and defer all execution to the isolated capability probe.
         start = perf_counter()

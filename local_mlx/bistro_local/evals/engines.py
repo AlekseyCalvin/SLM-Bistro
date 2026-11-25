@@ -200,20 +200,60 @@ class NativeEngine(_Base):
 
 
 class TorchEngine(_Base):
-    def __init__(self, model: str, adapter: str = "", device: str = "cpu", seed: int = 1234):
+    def __init__(self, model: str, adapter: str = "", device: str = "cpu", seed: int = 1234, *, live=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
         self.torch, self.device = torch, device
         torch.manual_seed(seed)
         src = resolve_model(model)
+        recipe = _matching_metal_load(model, src, device, adapter, live or {})
+        self.kernel_choice = {"winner": "builtin", "label": "Built-in", "version": "",
+                              "reason": "This evaluation uses its own Built-in model load."}
+        self.cache = None
+        self._undo = None
+        self._decode = None
+        auto = AutoModelForCausalLM
+        options = {"dtype": torch.float32 if device == "cpu" else "auto"}
+        if recipe:
+            from bistro import prepare_torchvision
+            prepare_torchvision()
+            from transformers import AutoConfig, AutoModelForImageTextToText
+
+            src = recipe["path"]
+            config = AutoConfig.from_pretrained(src)
+            if getattr(config, "vision_config", None) is not None:
+                auto = AutoModelForImageTextToText
+            options = {"config": config, "dtype": torch.float16}
+            if attention := recipe["execution"].get("attention"):
+                options["attn_implementation"] = attention
         tok = AutoTokenizer.from_pretrained(src)
-        m = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32 if device == "cpu" else "auto")
+        m = auto.from_pretrained(src, **options)
         if adapter:
             from peft import PeftModel
             m = PeftModel.from_pretrained(m, str(Path(adapter).expanduser()))
         self.model = m.to(device).eval()
         self._setup(tok)
         self._depth_parts()
+        if recipe:
+            self._activate_measurement(recipe)
+
+    def _activate_measurement(self, live):
+        from types import SimpleNamespace
+
+        from ..kernel_chooser import activate
+        from ..kernels.metal_candidates import evaluation_candidate
+
+        measured = live["execution"]["kernel_choice"]
+        self.kernel_choice = {k: measured[k] for k in ("winner", "label", "version")}
+        candidates, self._decode = evaluation_candidate(self.model, measured)
+        self._undo = activate(self.model, self.kernel_choice, candidates)
+        if self.kernel_choice["winner"] == "builtin":
+            self._decode = None
+        self.kernel_choice["precision"] = "float16"
+        if self._decode:
+            self.kernel_choice.update(resident_bytes=self._decode.resident_bytes, cached_decode_calls=0)
+        self.cache = dict(live["kv"])
+        self.cache_bundle = SimpleNamespace(model=self.model, runtime="torch · mps", config=self.model.config)
 
     def _depth_parts(self):
         base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
@@ -243,16 +283,26 @@ class TorchEngine(_Base):
             kw.update(temperature=None, top_p=None, top_k=None)
         if any(until):
             kw.update(stop_strings=[u for u in until if u], tokenizer=self.hf)
+        if self.cache:
+            from ..engine.torch_cache import build
+
+            pages = bool(self.cache["reuse"] and self.cache["cold_gb"] and len(ids[0]) + max_new >= 256)
+            kw["past_key_values"] = build(self.cache_bundle, {**self.cache, "disk": False}, pages=pages)
         with torch.no_grad():
             out = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), **kw)
+        if self._decode:
+            self.kernel_choice["cached_decode_calls"] = self._decode.calls
         return self.hf.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
 
     def depth(self, ctx: str, conts: list[str], gold: int) -> dict | None:
         """Logit lens: score every choice from each layer's residual stream (final norm and unembedding applied) and
         find the first layer at which the gold choice leads, and the layer from which it stays ahead."""
+        from bistro.interp.hooks import HookSet
+
         torch = self.torch
         per_layer = None
-        with torch.no_grad():
+        with torch.no_grad(), HookSet() as scope:
+            scope.watch(self.model)
             for ci, cont in enumerate(conts):
                 c_ids, k_ids = self.split(ctx, cont)
                 ids = c_ids + k_ids
@@ -281,6 +331,32 @@ class TorchEngine(_Base):
         return {"correct": correct, "first": first, "settled": settled / L}
 
     def close(self):
+        if self._undo is not None:
+            self._undo()
+            self._undo = None
+        self.cache = self.cache_bundle = None
+        self._decode = None
         self.model = None
         if self.device == "mps":
             self.torch.mps.empty_cache()
+
+
+def _matching_metal_load(model, src, device, adapter, live):
+    """SALON has its own process and weights. Reuse proofs only for the same checkpoint and route."""
+    if device != "mps" or adapter or not live.get("loaded") or live.get("backend") != "torch-mps":
+        return None
+    execution = live.get("execution") or {}
+    kv = live.get("kv") or {}
+    choice = execution.get("kernel_choice") or {}
+    revision = choice.get("checkpoint_revision")
+    path = Path(live.get("path") or "")
+    if (choice.get("winner") in (None, "builtin") or not revision or not path.is_dir()
+            or live.get("precision") not in ("fp16", "float16") or execution.get("adapter_details", {}).get("rows")
+            or execution.get("attention") not in (None, "", "eager", "sdpa")
+            or kv.get("scheme") not in ("full", "affine") or kv.get("window") or kv.get("resident_tokens") is not None):
+        return None
+    if model != live.get("repo") and Path(src).resolve() != path.resolve():
+        return None
+    from ..registration import _fingerprint
+
+    return live if _fingerprint(path) == revision else None

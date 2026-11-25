@@ -526,6 +526,19 @@ def plan(repo, spec):
     if weights["bytes"] is None and precision == "keep" and disk_bytes:
         # no tensor headers to read (a .bin or .pt checkpoint): loading as stored costs about its file bytes
         weights.update(bytes=disk_bytes, basis="Stored file bytes")
+    live = read()
+    traffic_weights = weights
+    loaded_spec = live.get("spec") or {}
+    loaded_kernel_bytes = int(live["memory"].get("kernel_resident_bytes") or 0)
+    live_choice = live.get("execution", {}).get("kernel_choice") or {}
+    if ((loaded_kernel_bytes or live_choice.get("winner") not in (None, "builtin"))
+            and live["loaded"] and not remote and not live.get("remote")
+            and live["repo"] == repo and live["backend"] == backend
+            and canonical(loaded_spec.get("precision", "keep")) == precision
+            and (loaded_spec.get("revision") or "") == revision
+            and request.get("kernel_policy", loaded_spec.get("kernel_policy")) == "auto"):
+        weights = dict(weights, parts={**weights["parts"], "kernel": loaded_kernel_bytes},
+                       bytes=weights["bytes"] + loaded_kernel_bytes if weights["bytes"] is not None else None)
     if backend in kv_formats.GGUF and Path(path).is_dir() and gguf:
         path = str(Path(path) / gguf)
     c = model.get("config", {})
@@ -548,8 +561,8 @@ def plan(repo, spec):
             volume = next((r for r in rows() if r["root"] == target), {})
             disk = dict(volume, path=None, stored_bytes=disk_bytes, expected_read_s=None, prospective=True)
     h = headroom.host()
-    live = read()
-    reclaim = int(live["memory"].get("weight_bytes") or 0) if live["loaded"] and not live.get("remote") else 0
+    reclaim = (int(live["memory"].get("weight_bytes") or 0) + loaded_kernel_bytes
+               if live["loaded"] and not live.get("remote") else 0)
     device = (_cuda_limit(int(time.monotonic() / 5)) if backend in ("torch-cuda", "llama.cpp-cuda") else
               _metal_limit() if backend in ("mlx", "mlx-vlm", "torch-mps", "llama.cpp", "llama.cpp-metal") else None)
     if remote:
@@ -595,7 +608,7 @@ def plan(repo, spec):
                                               weights, runtime, fit, speed, source_tokens)
     fit["tight"] = fit["status"] == "fits" and required > .85 * budget
     fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
-    performance = _performance(model, weights, backend, precision, context, kv_settings, source_tokens,
+    performance = _performance(model, traffic_weights, backend, precision, context, kv_settings, source_tokens,
                                request, remote)
     return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(
                 repo, {"scheme": precision} if precision != "keep" else model.get("quantized")),

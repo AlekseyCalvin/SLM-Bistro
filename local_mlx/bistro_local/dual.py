@@ -596,3 +596,7 @@ def torch_stream_response(*a, **k):
         if str(kw.get("quant_choice", "")).startswith("mlx"):
             kw["quant_choice"] = "none"
     yield from _TORCH_STREAM(**kw)
+
+
+from .engine.speculation import install_local_block_drafter as _install_local_block_drafter
+_install_local_block_drafter()

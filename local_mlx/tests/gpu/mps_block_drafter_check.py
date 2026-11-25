@@ -60,9 +60,6 @@ def run_pair(target, drafter, device="mps", dtype=torch.float16, direct=False):
         torch.backends.quantized.engine = torch.backends.quantized.supported_engines[0]
     tok = AutoTokenizer.from_pretrained(target)
     model = AutoModelForCausalLM.from_pretrained(target, dtype=dtype).to(device).eval()
-    if device == "cpu" and "fbgemm" not in torch.backends.quantized.supported_engines \
-            and "x86" not in torch.backends.quantized.supported_engines:
-        speculative._quantize_tree = lambda root, scheme: 0  # QNNPACK has no fp16 prepack: keep the drafter fp32
     if direct:  # the Space constructor, bypassing the local engine's library lease
         d = speculative.BlockDrafter(drafter, model, None)
     else:

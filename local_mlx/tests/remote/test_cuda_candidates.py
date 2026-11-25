@@ -327,6 +327,206 @@ class SpeculativeDevicePlacementTests(unittest.TestCase):
             self.assertEqual(bd.device, torch.device("cpu"))
             self.assertEqual(bd.dtype, torch.float32)
 
+    def test_block_drafter_local_folder_and_lease_via_same_constructor(self):
+        import json
+        from safetensors.torch import save_file
+        from bistro import speculative
+        from bistro_local import library
+        from bistro_local.engine.speculation import install_local_block_drafter, prepare_torch
+
+        install_local_block_drafter()
+
+        torch.manual_seed(0)
+        qcfg = Qwen3Config(hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+                           num_attention_heads=4, num_key_value_heads=2, head_dim=8, vocab_size=128)
+        qm = Qwen3ForCausalLM(qcfg).eval()
+        qids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+        with torch.inference_mode():
+            plain = qm.generate(input_ids=qids, max_new_tokens=8, do_sample=False, pad_token_id=0)[0, qids.shape[1]:].tolist()
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            cfg = {
+                "speculators_model_type": "dflash",
+                "block_size": 4,
+                "mask_token_id": 99,
+                "aux_hidden_state_layer_ids": [0, 1],
+                "transformer_layer_config": {
+                    "hidden_size": 32, "intermediate_size": 48, "num_hidden_layers": 1,
+                    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+                    "rms_norm_eps": 1e-6, "hidden_act": "silu", "rope_theta": 10000.0,
+                },
+            }
+            (tp / "config.json").write_text(json.dumps(cfg))
+            weights = {
+                "fc.weight": torch.randn(32, 64) * 0.02,
+                "hidden_norm.weight": torch.ones(32),
+                "norm.weight": torch.ones(32),
+                "layers.0.input_layernorm.weight": torch.ones(32),
+                "layers.0.post_attention_layernorm.weight": torch.ones(32),
+                "layers.0.self_attn.q_proj.weight": torch.randn(32, 32) * 0.02,
+                "layers.0.self_attn.k_proj.weight": torch.randn(16, 32) * 0.02,
+                "layers.0.self_attn.v_proj.weight": torch.randn(16, 32) * 0.02,
+                "layers.0.self_attn.o_proj.weight": torch.randn(32, 32) * 0.02,
+                "layers.0.mlp.gate_proj.weight": torch.randn(48, 32) * 0.02,
+                "layers.0.mlp.up_proj.weight": torch.randn(48, 32) * 0.02,
+                "layers.0.mlp.down_proj.weight": torch.randn(32, 48) * 0.02,
+            }
+            save_file(weights, str(tp / "model.safetensors"))
+            # AppleDouble junk file on exFAT/macOS must be ignored by local folder listing
+            (tp / "._model.safetensors").write_bytes(b"not a safetensors header")
+            # Variant subfolder (`dir::v03`)
+            (tp / "v03").mkdir()
+            (tp / "v03" / "config.json").write_text(json.dumps({**cfg, "block_size": 5}))
+            save_file(weights, str(tp / "v03" / "model.safetensors"))
+
+            with (
+                patch("huggingface_hub.list_repo_files", side_effect=AssertionError("Hub must not be queried for local dir")),
+                patch("huggingface_hub.hf_hub_download", side_effect=AssertionError("Hub must not be downloaded for local dir")),
+            ):
+                bd = speculative.BlockDrafter(str(tp), qm)
+                self.assertEqual(bd.c.block, 4)
+                bd_path = speculative.BlockDrafter(tp, qm)
+                self.assertEqual(bd_path.c.block, 4)
+                bd_var = speculative.BlockDrafter(f"{tp}::v03", qm)
+                self.assertEqual(bd_var.c.block, 5)
+
+                # Simulate library.Lease preparing a Hub id into a local folder handed to BlockDrafter
+                lease_events = []
+
+                class FakeLease:
+                    def __init__(self, repo):
+                        self.repo = repo
+
+                    def prepare(self):
+                        lease_events.append(("prepare", self.repo))
+                        return tp
+
+                    def success(self):
+                        lease_events.append(("success", self.repo))
+
+                    def fail(self):
+                        lease_events.append(("fail", self.repo))
+
+                bundle = type("Bundle", (), {"runtime": "torch · cpu", "model": qm, "tokenizer": None})()
+                spec = {"mode": "block drafter", "repo": "owner/local-leased-drafter", "tokens": 4}
+                why = {}
+                with patch.object(library, "Lease", FakeLease):
+                    prepare_torch(bundle, spec, why)
+                self.assertEqual(why, {})
+                self.assertEqual(spec["mode"], "block drafter")
+                self.assertEqual(lease_events, [("prepare", "owner/local-leased-drafter"), ("success", "owner/local-leased-drafter")])
+
+                buf = []
+                stream = type("S", (), {"put": lambda s, v: buf.append(v.reshape(-1).tolist()), "end": lambda s: None})()
+                speculative.block_generate(
+                    qm, bundle._engine_block,
+                    {"input_ids": qids, "max_new_tokens": 8, "do_sample": False, "streamer": stream},
+                    speculative.SpecStats(),
+                )
+                self.assertEqual([x for chunk in buf[1:] for x in chunk], plain)
+
+    def test_block_drafter_cpu_quantized_engine_branches_x86_and_arm(self):
+        import json
+        from safetensors.torch import save_file
+        from torch.ao.nn.quantized.dynamic import Linear as DynLinear
+        from torch.ao.quantization import default_dynamic_qconfig, float16_dynamic_qconfig
+        from bistro import speculative
+        from bistro_local.engine.speculation import install_local_block_drafter
+
+        install_local_block_drafter()
+
+        qm = Qwen3ForCausalLM(Qwen3Config(
+            hidden_size=64, intermediate_size=96, num_hidden_layers=2,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=16, vocab_size=128,
+        )).eval()
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            (tp / "config.json").write_text(json.dumps({
+                "speculators_model_type": "dflash", "block_size": 4, "mask_token_id": 15,
+                "aux_hidden_state_layer_ids": [0, 1],
+                "transformer_layer_config": {
+                    "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 1,
+                    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+                    "rms_norm_eps": 1e-6, "hidden_act": "silu", "rope_theta": 10000.0,
+                },
+            }))
+            save_file({
+                "fc.weight": torch.randn(64, 128) * 0.02,
+                "hidden_norm.weight": torch.ones(64),
+                "norm.weight": torch.ones(64),
+                "layers.0.input_layernorm.weight": torch.ones(64),
+                "layers.0.post_attention_layernorm.weight": torch.ones(64),
+                "layers.0.self_attn.q_proj.weight": torch.randn(64, 64) * 0.02,
+                "layers.0.self_attn.k_proj.weight": torch.randn(32, 64) * 0.02,
+                "layers.0.self_attn.v_proj.weight": torch.randn(32, 64) * 0.02,
+                "layers.0.self_attn.o_proj.weight": torch.randn(64, 64) * 0.02,
+                "layers.0.mlp.gate_proj.weight": torch.randn(96, 64) * 0.02,
+                "layers.0.mlp.up_proj.weight": torch.randn(96, 64) * 0.02,
+                "layers.0.mlp.down_proj.weight": torch.randn(64, 96) * 0.02,
+            }, str(tp / "model.safetensors"))
+
+            class FakeQuantBackend:
+                def __init__(self, supported, engine):
+                    self.supported_engines = supported
+                    self.engine = engine
+
+            # 1. x86 / fbgemm branch must keep exact original behavior: dynamic_fp16 by default, dynamic_int8 when target is int8.
+            seen_qconfigs = []
+
+            def fake_from_float(mod):
+                seen_qconfigs.append(mod.qconfig)
+                return torch.nn.Linear(mod.in_features, mod.out_features, bias=mod.bias is not None)
+
+            with (
+                patch.object(torch.backends, "quantized", FakeQuantBackend(["fbgemm", "x86", "qnnpack"], "fbgemm")),
+                patch.object(DynLinear, "from_float", side_effect=fake_from_float),
+                patch.object(speculative, "_target_scheme", return_value=None),
+            ):
+                bd_x86_fp = speculative.BlockDrafter(str(tp), qm)
+            self.assertTrue(bd_x86_fp.quant.startswith("dynamic_fp16 ("), bd_x86_fp.quant)
+            self.assertEqual(seen_qconfigs[0], float16_dynamic_qconfig)
+
+            seen_qconfigs.clear()
+            with (
+                patch.object(torch.backends, "quantized", FakeQuantBackend(["x86"], "x86")),
+                patch.object(DynLinear, "from_float", side_effect=fake_from_float),
+                patch.object(speculative, "_target_scheme", return_value="dynamic_int8"),
+            ):
+                bd_x86_i8 = speculative.BlockDrafter(str(tp), qm)
+            self.assertTrue(bd_x86_i8.quant.startswith("dynamic_int8 ("), bd_x86_i8.quant)
+            self.assertEqual(seen_qconfigs[0], default_dynamic_qconfig)
+
+            # 2. Arm / QNNPACK-only branch: even when engine starts at "none", picks dynamic_int8 & QNNPACK (not fp16).
+            arm_backend = FakeQuantBackend(["qnnpack"], "none")
+            with (
+                patch.object(torch.backends, "quantized", arm_backend),
+                patch.object(DynLinear, "from_float", side_effect=fake_from_float),
+                patch.object(speculative, "_target_scheme", return_value=None),
+            ):
+                bd_arm_fake = speculative.BlockDrafter(str(tp), qm)
+            self.assertEqual(arm_backend.engine, "qnnpack")
+            self.assertTrue(bd_arm_fake.quant.startswith("dynamic_int8 ("), bd_arm_fake.quant)
+
+            if ("fbgemm" not in torch.backends.quantized.supported_engines
+                    and "x86" not in torch.backends.quantized.supported_engines
+                    and "qnnpack" in torch.backends.quantized.supported_engines):
+                # Real QNNPACK execution end-to-end on Arm CPU host (no mocks).
+                bd_arm = speculative.BlockDrafter(str(tp), qm)
+                self.assertEqual(torch.backends.quantized.engine, "qnnpack")
+                self.assertTrue(bd_arm.quant.startswith("dynamic_int8 ("), bd_arm.quant)
+                qids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                plain = qm.generate(input_ids=qids, max_new_tokens=6, do_sample=False, pad_token_id=0)[0, qids.shape[1]:].tolist()
+                buf = []
+                stream = type("S", (), {"put": lambda s, v: buf.append(v.reshape(-1).tolist()), "end": lambda s: None})()
+                speculative.block_generate(qm, bd_arm, {"input_ids": qids, "max_new_tokens": 6, "do_sample": False, "streamer": stream}, speculative.SpecStats())
+                self.assertEqual([x for chunk in buf[1:] for x in chunk], plain)
+
+            # 3. No quantized engine at all falls back safely to float32 without crashing.
+            with patch.object(torch.backends, "quantized", FakeQuantBackend(["none"], "none")):
+                bd_none = speculative.BlockDrafter(str(tp), qm)
+            self.assertEqual(bd_none.quant, "float32")
+
 
 class UnpackedRemoteBundleTests(unittest.TestCase):
     def test_remote_bundle_contains_and_imports_cuda_modules(self):
@@ -502,6 +702,150 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             self.assertEqual(b2.receipt["execution"]["cuda_chooser"]["winner"], winner)
             self.assertEqual(calls, 2)
             remote_worker._release_chooser()
+
+    def test_remote_worker_restore_failure_unloads_and_fails_load(self):
+        import types
+        from dataclasses import dataclass
+        from bistro_local import compute_remote, paths
+        from bistro_local.engine import remote_worker, state
+
+        model = _tiny_qwen3()
+        fake_env = {
+            "device": "cuda:NVIDIA L4:sm_89",
+            "gpu_name": "NVIDIA L4",
+            "cc": "sm_89",
+            "vram_bytes": 24 << 30,
+            "native_bf16": True,
+            "bandwidth_gb_s": 300.0,
+            "weight_bytes": cuda_candidates.model_weight_bytes(model),
+            "versions": {"torch": torch.__version__, "transformers": "5.22.1", "cuda": "13.0",
+                         "cc": "sm_89", "triton": "", "kernels": "", "helion": "", "flash_attn": ""},
+        }
+        fixed_out = torch.ones((2, 256), dtype=torch.float32)
+        fixed_tok = torch.arange(20, dtype=torch.long)
+
+        def fake_replay(m, input_ids, *, max_new_tokens=20, **_kw):
+            return Replay(
+                outputs=fixed_out,
+                tokens=fixed_tok,
+                seconds=0.01,
+                units=max_new_tokens,
+                metrics={"decode_tok_s": max_new_tokens / 0.01},
+                trace=[
+                    cuda_candidates._trace_window("prefill", int(input_ids.shape[-1]), 1, 0.002, 0.001, 0.0, None),
+                    cuda_candidates._trace_window("decode", max(1, max_new_tokens - 1), max(1, max_new_tokens - 1),
+                                                  0.008, 0.006, 0.0, None),
+                ],
+            )
+
+        undo_called = 0
+
+        def bad_install(m):
+            def bad_undo():
+                nonlocal undo_called
+                undo_called += 1
+                raise RuntimeError("injected restore failure")
+            return bad_undo
+
+        bad_arm = Candidate("bad_restore", "Bad Restore", "v1", bad_install)
+        fake_bundle = type("FakeBundle", (), {"model": model, "tokenizer": None, "offload": None, "dtype_str": "float32"})()
+
+        class FakeDual:
+            def __init__(self):
+                self.current = fake_bundle
+                self.unload_calls = 0
+
+            def unload_all(self, prune_disk=False):
+                self.unload_calls += 1
+                self.current = None
+                return "unloaded"
+
+        fake_dual_instance = FakeDual()
+        fake_dual_mod = types.ModuleType("bistro_local.dual")
+        fake_dual_mod.DUAL = fake_dual_instance
+
+        @dataclass
+        class AutoLoadSpec:
+            repo: str
+            backend: str
+            gguf_file: str = ""
+            revision: str = ""
+            kernel_policy: str = "auto"
+
+        fake_rpc_mod = types.ModuleType("bistro_local.engine.rpc")
+        fake_rpc_mod.LoadSpec = AutoLoadSpec
+        fake_rpc_mod._load_model = lambda spec: {
+            "loaded": True, "backend": spec.backend, "revision": "rev-restore",
+            "context": 512, "effective": {"backend": spec.backend},
+        }
+        fake_host_mod = types.ModuleType("bistro_local.engine.host")
+        fake_host_mod.facts = lambda repo, rev=None: {"quantized": {}}
+
+        class FakeTransport:
+            def __init__(self, root):
+                self.session = {
+                    "id": "fixture-restore",
+                    "provider": "colab",
+                    "device": "cuda",
+                    "name": "Colab L4 · Standard",
+                    "hardware": {"gpu": "NVIDIA L4"},
+                    "deadline": 9e9,
+                }
+                self.root = root
+                self.closed = False
+
+            def boot(self, stop):
+                pass
+
+            def request(self, name, payload, stop=None):
+                from io import StringIO
+                import json as _json
+                import traceback
+                buf = StringIO()
+                try:
+                    remote_worker._request(
+                        {"name": name, "payload": dict(payload)},
+                        buf,
+                        type("C", (), {"is_set": lambda s: False})(),
+                    )
+                except Exception as exc:
+                    traceback.format_exc()
+                    buf.write(_json.dumps({"event": "error", "value": f"{type(exc).__name__}: {exc}"}) + "\n")
+                for line in buf.getvalue().splitlines():
+                    row = _json.loads(line)
+                    if row["event"] == "error":
+                        raise remote_runtime.RpcError(row["value"])
+                    yield row["event"], row["value"]
+
+            def disconnect(self):
+                self.closed = True
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict("sys.modules", {
+                "bistro_local.dual": fake_dual_mod,
+                "bistro_local.engine.rpc": fake_rpc_mod,
+                "bistro_local.engine.host": fake_host_mod,
+            }),
+            patch.object(paths, "SETTINGS_DIR", Path(td)),
+            patch.object(remote_env, "install", return_value=None),
+            patch.object(cuda_candidates, "cuda_environment", return_value=fake_env),
+            patch.object(cuda_candidates, "build_cuda_candidates", return_value=[bad_arm]),
+            patch.object(cuda_candidates, "replay_plain", side_effect=fake_replay),
+            patch.object(compute_remote, "colab_activity"),
+        ):
+            state.write({"loaded": True, "repo": "test/tiny-qwen3"})
+            transport = FakeTransport(Path(td))
+            with self.assertRaises(remote_runtime.RpcError) as ctx:
+                remote_runtime.load(AutoLoadSpec(repo="test/tiny-qwen3", backend="remote:fixture"), stop=None, transport=transport)
+            msg = str(ctx.exception).lower()
+            self.assertEqual(undo_called, 1)
+            self.assertIn("restore", msg)
+            self.assertIn("unloaded", msg)
+            self.assertEqual(fake_dual_instance.unload_calls, 1)
+            self.assertIsNone(fake_dual_instance.current)
+            self.assertFalse(state.read()["loaded"])
+            self.assertTrue(transport.closed)
 
 
 class CudaK2AndHelionFixTests(unittest.TestCase):

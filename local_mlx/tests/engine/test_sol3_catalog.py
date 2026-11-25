@@ -18,7 +18,7 @@ class PickerTests(TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.scratch = Path(temp.name)
+        self.scratch = Path(temp.name).resolve()  # macOS temp folders sit behind the /var symlink
         self.a, self.b, self.imports, self.settings = (self.scratch / d for d in ("a", "b", "imports", "settings"))
         for path in (self.a, self.b, self.imports, self.settings):
             path.mkdir()

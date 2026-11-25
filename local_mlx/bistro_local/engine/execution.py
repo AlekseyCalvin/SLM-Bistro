@@ -184,8 +184,13 @@ def _adapter_identity(bundle):
 def release_kernel_choice(bundle):
     undo = getattr(bundle, "_engine_kernel_undo", None)
     if undo is not None:
-        undo()
         bundle._engine_kernel_undo = None
+        try:
+            undo()
+        except Exception as exc:
+            from ..kernel_chooser import _RestoreFailure
+
+            raise _RestoreFailure("The selected kernel could not be removed") from exc
 
 
 def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
@@ -235,6 +240,7 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
     from .. import dual, serve
 
     kind = serve._kind(bundle)
+    release_kernel_choice(bundle)
     _adapters(bundle, kind, request.adapters, why)
     if kind == "mlx":
         from ..kv_tiers import signature

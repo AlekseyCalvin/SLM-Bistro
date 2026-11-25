@@ -15,6 +15,7 @@ import contextlib
 import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
+from weakref import WeakSet
 
 import torch
 import torch.nn as nn
@@ -240,9 +241,16 @@ class HookSet:
 
     def __init__(self):
         self.handles: list[Any] = []
+        self.models = WeakSet()
 
     def add(self, h):
         self.handles.append(h)
+
+    def watch(self, model):
+        """Expose the lifetime of activation reads/edits to local execution kernels."""
+        if model not in self.models:
+            self.models.add(model)
+            model._bistro_interp_hooks = getattr(model, "_bistro_interp_hooks", 0) + 1
 
     def remove(self):
         for h in self.handles:
@@ -251,6 +259,9 @@ class HookSet:
             except Exception:
                 pass
         self.handles = []
+        for model in self.models:
+            model._bistro_interp_hooks -= 1
+        self.models.clear()
 
     def __enter__(self):
         return self
@@ -289,6 +300,7 @@ def add_edit_hook(model: nn.Module, layer: int, site: str, fn: Callable[[torch.T
             return replace_first(out, fn(h))
 
         hs.add(mod.register_forward_hook(out_hook))
+    hs.watch(unwrap(model))
     return hs
 
 

@@ -96,9 +96,11 @@ def _receipt(bundle, spec):
                      kv=getattr(bundle, "_engine_kv", {}), attention=execution["attention"],
                      compile=execution["compile"], speculative=execution["speculative"],
                      adapters=execution["adapters"])
+    kernel_bytes = int(execution["kernel_choice"].get("resident_bytes") or 0)
     return dict(loaded=True, effective=effective, repo=spec.repo, name=name, backend=backend, path=source,
                 precision=precision, context=context_window() or None, kv=getattr(bundle, "_engine_kv", {}),
-                memory={"weight_bytes": weight_bytes}, spec=asdict(spec), execution=execution)
+                memory={"weight_bytes": weight_bytes, "kernel_resident_bytes": kernel_bytes},
+                spec=asdict(spec), execution=execution)
 
 
 def _load_model(settings, cancelled=None):
@@ -216,7 +218,12 @@ def _load_model(settings, cancelled=None):
             history.remember(settings.repo, asdict(settings), receipt["path"])
             return receipt
         except Exception as exc:
-            if dual.DUAL.current is None or id(dual.DUAL.current) != old_bundle:
+            from ..kernel_chooser import _RestoreFailure
+
+            if isinstance(exc, _RestoreFailure):
+                dual.DUAL.unload_all()
+                state.write(dict(loaded=False))
+            elif dual.DUAL.current is None or id(dual.DUAL.current) != old_bundle:
                 state.write(dict(loaded=False))
             failure = progress.current().get("error") or {}
             raise RpcError(str(exc), failure.get("action", "")) from exc
@@ -247,9 +254,11 @@ def unload(ctx=None):
 
     yield {"stage": "unload"}
     with serve.LOCK:
-        release_kernel_choice(dual.DUAL.current)
-        dual.DUAL.unload_all()
-        state.write(dict(loaded=False))
+        try:
+            release_kernel_choice(dual.DUAL.current)
+        finally:
+            dual.DUAL.unload_all()
+            state.write(dict(loaded=False))
     progress.activity("unload", "Model unloaded", done=True)
     return state.read()
 

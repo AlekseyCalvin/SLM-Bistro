@@ -146,6 +146,8 @@ def _request(row, out, cancel):
         receipt = _load_model(spec)
         if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
             if run_chooser:
+                from ..kernel_chooser import _RestoreFailure
+
                 try:
                     chooser = _run_cuda_chooser(
                         spec,
@@ -155,6 +157,15 @@ def _request(row, out, cancel):
                         repeats=chooser_repeats,
                         max_new_tokens=chooser_tokens,
                     )
+                except _RestoreFailure as exc:
+                    from .. import dual
+                    from . import state
+
+                    dual.DUAL.unload_all()
+                    state.write(dict(loaded=False))
+                    raise RuntimeError(
+                        f"Kernel measurement could not restore the original model cleanly ({exc}); unloaded the model."
+                    ) from exc
                 except Exception as exc:
                     chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
                                "rows": [], "error": f"{type(exc).__name__}: {exc}"}

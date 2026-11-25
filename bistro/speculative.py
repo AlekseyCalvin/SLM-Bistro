@@ -254,6 +254,19 @@ def _lin(x, m):
     return F.linear(x, w, getattr(m, "bias", None)).float()
 
 
+def _cpu_draft_scheme(tgt_scheme: str | None) -> str | None:
+    """The drafter's CPU Linear scheme. fbgemm/x86 keep the Space's choice; QNNPACK (Arm) has no fp16 prepack, so
+    it takes dynamic int8; with no quantized engine the drafter keeps its float weights."""
+    engines = set(getattr(torch.backends.quantized, "supported_engines", ()) or ())
+    if "fbgemm" in engines or "x86" in engines:
+        return "dynamic_int8" if tgt_scheme == "dynamic_int8" else "dynamic_fp16"
+    if "qnnpack" in engines:
+        if getattr(torch.backends.quantized, "engine", None) == "none":
+            torch.backends.quantized.engine = "qnnpack"
+        return "dynamic_int8"
+    return None
+
+
 def _quantize_tree(root: nn.Module, scheme: str) -> int:
     """Give each drafter matrix an fbgemm dynamic Linear (`_lin` prefers it). Drafter precision only moves the
     acceptance rate, never the output: the target verifies every token. The float weight stays for indexed lookups."""
@@ -393,8 +406,11 @@ class BlockDrafter:
         self.w = _tree(sd)
         tgt_scheme = _target_scheme(target)
         if dev.type == "cpu":
-            scheme = "dynamic_int8" if tgt_scheme == "dynamic_int8" else "dynamic_fp16"
-            self.quant = f"{scheme} ({_quantize_tree(self.w, scheme)} matrices)"
+            scheme = _cpu_draft_scheme(tgt_scheme)
+            if scheme is None:
+                self.quant = str(draft_dt).replace("torch.", "")
+            else:
+                self.quant = f"{scheme} ({_quantize_tree(self.w, scheme)} matrices)"
         else:
             self.quant = str(draft_dt).replace("torch.", "")
         self.n_layers = len(self.w.layers._modules)

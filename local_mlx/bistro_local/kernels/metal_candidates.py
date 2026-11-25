@@ -6,7 +6,7 @@ import time
 from importlib import metadata
 from pathlib import Path
 
-from ..kernel_chooser import Candidate, Case, ModelKey, Replay, activate, choose
+from ..kernel_chooser import Candidate, Case, ModelKey, Replay, activate, choose, exact_forward
 from ..perf import machine, workload
 from ..perf.measurement import Measurement
 
@@ -30,6 +30,22 @@ def _version(name):
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return ""
+
+
+def _versions():
+    return {name: _version(name) for name in ("torch", "transformers", "helion")}
+
+
+def evaluation_candidate(model, choice):
+    """Resolve a locally admitted version against the evaluation worker's runtime."""
+    from . import gdn_decode
+
+    if choice.get("runtime_versions") != _versions():
+        return [], None
+    if choice["winner"] == gdn_decode.ID:
+        decode = gdn_decode.build(model, _version("kernels"), fetch=False)
+        return ([decode.candidate()], decode) if decode else ([], None)
+    return _candidates(_gated_layers(model)), None
 
 
 def gated_reference(x, gate, scale, epsilon):
@@ -61,14 +77,15 @@ def _installer(layers, operation, *, fallback):
     """Patch the leaf forward only, preserving __call__, hooks and arguments."""
     import torch
 
-    def install(_model):
+    def install(model):
         def wrap(layer, decode_rows, original):
             failed = False
 
             def forward(hidden_states, gate=None):
                 nonlocal failed
                 x = hidden_states
-                if (gate is None or failed or layer.training or torch.is_grad_enabled() or x.device != layer.weight.device
+                if (gate is None or failed or exact_forward(model) or layer.training or torch.is_grad_enabled()
+                        or x.device != layer.weight.device
                         or x.dtype != layer.weight.dtype or gate.dtype != x.dtype or gate.device != x.device
                         or x.shape != gate.shape or x.shape[-1] != 128 or x.numel() != decode_rows * 128):
                     return original(x, gate)
@@ -335,8 +352,8 @@ def measure(bundle, request, *, cache, context, cancelled=None):
         revision = _fingerprint(Path(location))
     else:
         revision = getattr(model.config, "_commit_hash", "") or ""
-    key = ModelKey(request.repo, revision, facts["device"],
-                   {name: _version(name) for name in ("torch", "transformers", "helion")},
+    versions = _versions()
+    key = ModelKey(request.repo, revision, facts["device"], versions,
                    {"version": 3, "dtype": "float16", "context": context, "new_tokens": _NEW_TOKENS, "cache": cache,
                     "event_diagnostics": events,
                     "attention": getattr(model.config, "_attn_implementation", "")})
@@ -346,4 +363,9 @@ def measure(bundle, request, *, cache, context, cancelled=None):
     choice["measurement_s"] = time.perf_counter() - start
     if cancelled is not None and cancelled.is_set():
         raise InterruptedError("Kernel measurement cancelled")
-    return choice, activate(model, choice, arms)
+    undo = activate(model, choice, arms)
+    if choice["winner"] != "builtin":
+        choice.update(checkpoint_revision=revision, runtime_versions=versions)
+    if fused and choice["winner"] == gdn_decode.ID:
+        choice.update(resident_bytes=fused.resident_bytes, aliased_bytes=fused.aliased_bytes)
+    return choice, undo

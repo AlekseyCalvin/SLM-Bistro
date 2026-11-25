@@ -62,6 +62,26 @@ class GeometryTests(TestCase):
 
 
 class TorchCacheTests(TestCase):
+    def test_interpretability_neither_reads_nor_replaces_the_unsteered_prefix(self):
+        from transformers import LlamaConfig, LlamaForCausalLM
+        from bistro.interp.hooks import add_edit_hook
+        from bistro_local.engine.torch_cache import acquire, save
+
+        cfg = LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                          num_key_value_heads=1, num_hidden_layers=1)
+        model = LlamaForCausalLM(cfg).eval()
+        kv = KVSettings(format="full", hot_mb=4, cold_gb=0, reuse=True).describe()
+        prefix = object()
+        bundle = SimpleNamespace(model=model, config=cfg, runtime="torch · cpu",
+                                 _engine_kv=kv, _engine_prefix=prefix)
+        with add_edit_hook(model, 0, "resid_post", lambda h: h), patch.object(paths, "settings", return_value={}):
+            kwargs = {}
+            self.assertEqual(acquire(bundle, [1, 2, 3], None, kwargs), 0)
+            self.assertIs(bundle._engine_prefix, prefix)
+            result = SimpleNamespace(past_key_values=kwargs["past_key_values"], sequences=object())
+            save(bundle, [1, 2, 3], result, 1 << 20)
+            self.assertIs(bundle._engine_prefix, prefix)
+
     def test_packed_bytes_match_registry(self):
         import torch
         from bistro_local.engine.torch_kv_codec import decode, encode

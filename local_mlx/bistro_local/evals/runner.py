@@ -42,6 +42,9 @@ def run(s: dict, job: Path) -> None:
     except Exception:
         pass
     from . import core
+    from ..engine import state
+
+    live = state.read()
     t0 = time.time()
     fw, dev = s.get("framework"), s.get("device")
     label = s.get("target_label") or f"{fw}:{dev}"
@@ -72,7 +75,7 @@ def run(s: dict, job: Path) -> None:
             probes.remove("depth")
     else:
         from .engines import TorchEngine
-        eng = TorchEngine(s["model"], s.get("adapter") or "", dev or "cpu", int(s.get("seed", 1234)))
+        eng = TorchEngine(s["model"], s.get("adapter") or "", dev or "cpu", int(s.get("seed", 1234)), live=live)
         if "depth" in probes and not eng.has_depth:
             emit("log", text="This model's final norm or unembedding was not found; the depth probe is skipped.")
     opts = {"seed": int(s.get("seed", 1234)), "max_new_tokens": int(s.get("max_new_tokens") or 0),
@@ -84,6 +87,12 @@ def run(s: dict, job: Path) -> None:
            "quant": s.get("quant") or "none", "kv": s.get("kv"), "runtime": "mlx-vlm" if native else fw,
            "target": label, "framework": fw, "device": dev, "seed": opts["seed"], "probes": probes, "tasks": {},
            "started": time.time(), "stopped": False, "finished": None, "wall_seconds": None}
+    active_choice = live["execution"].get("kernel_choice") or {}
+    out["active_kernel_choice"] = {key: active_choice[key] for key in ("winner", "label", "version")
+                                   if key in active_choice}
+    out["kernel_choice"] = getattr(eng, "kernel_choice", {"winner": "builtin", "label": "Built-in", "version": ""})
+    if getattr(eng, "cache", None) and isinstance(eng.cache, dict):
+        out["effective_kv"] = eng.cache
     items = (job / "items.jsonl").open("w", encoding="utf-8")
     token = os.environ.get("HF_TOKEN") or None
     try:

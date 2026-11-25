@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify the real Setup load, cached reload and guarded speculative replay on MPS."""
+"""Verify the packed GDN engine, chat, interpretation hooks and SALON on MPS."""
 from __future__ import annotations
 
 import argparse
 import gc
+import json
 import os
 import shutil
 import sys
@@ -25,7 +26,11 @@ def _run(args, report):
     bistro.prepare_torchvision()
     import torch
     from bistro import speculative
+    from bistro.interp.hooks import SITES, HookSet, add_edit_hook, capture, locate
+    from bistro.interp.steering import STEER, Intervention
     from bistro_local import dual, serve
+    from bistro_local.engine.launch_plan import plan
+    from bistro_local.engine.torch_cache import build
     from bistro_local.engine import rpc, state
     from bistro_local.kernels import gdn_decode, metal_candidates
     from mps_block_drafter_check import Collect, PROMPTS
@@ -56,7 +61,7 @@ def _run(args, report):
         gc.collect()
         torch.mps.empty_cache()
 
-    def served(bundle, prompt):
+    def served(bundle, prompt, *, chat=False):
         captured = []
         normal_generate = bundle.model.generate
 
@@ -69,11 +74,118 @@ def _run(args, report):
             return result
 
         seen = observed_calls[1]
-        req = serve.GenReq(bundle=bundle, prompt=prompt, temperature=0, max_tokens=16, endpoint="K2 GDN engine")
+        content = (dict(messages=[{"role": "user", "content": prompt}],
+                        template_kwargs={"enable_thinking": False}) if chat else {"prompt": prompt})
+        req = serve.GenReq(bundle=bundle, temperature=0, max_tokens=16, endpoint="K2 GDN engine", **content)
         with patch.object(bundle.model, "generate", observe), rpc._load_lock():
             events = list(serve.generate(req, Event()))
         assert captured and any(kind == "done" for kind, _ in events)
-        return captured, observed_calls[1] - seen
+        stats = next(out.runtime_stats for kind, out in events if kind == "done")
+        return captured, observed_calls[1] - seen, stats
+
+    def bank_geometry(bundle):
+        layers = [layer for layer in bundle.model.modules() if hasattr(layer, "in_proj_qkv")]
+        groups = [{w.untyped_storage()._cdata: w.untyped_storage().nbytes()
+                   for w in gdn_decode._projections(layer)} for layer in layers]
+        extra = sum(t.numel() * 4 for layer in layers for t in (layer.A_log, layer.dt_bias)
+                    if t.dtype == torch.float16)
+        return {"layers": len(layers), "allocations": sum(len(row) for row in groups),
+                "projection_bytes": sum(sum(row.values()) for row in groups), "fp32_gate_bytes": extra}
+
+    def projection_export(bundle):
+        from safetensors.torch import load_file, save_file
+
+        layer = next(layer for layer in bundle.model.modules() if hasattr(layer, "in_proj_qkv"))
+        weights = {name: w.detach() for name, w in zip(gdn_decode._PROJECTIONS, gdn_decode._projections(layer))}
+        with tempfile.TemporaryDirectory(dir=os.environ["BISTRO_SETTINGS_DIR"]) as tmp, rpc._load_lock():
+            checkpoint = str(Path(tmp) / "projections.safetensors")
+            save_file(weights, checkpoint)
+            restored = load_file(checkpoint)
+            return {name: torch.equal(weight.cpu(), restored[name]) for name, weight in weights.items()}
+
+    def hooked_forward(bundle, prompt):
+        model, tok = bundle.model, bundle.tokenizer
+        sites = locate(model)
+        layer = max(i for i, block in enumerate(sites.blocks) if getattr(block, "self_attn", None) is not None)
+        ids = tok(prompt, return_tensors="pt").input_ids.to("mps")
+        held = {}
+        seen = observed_calls[1]
+        with rpc._load_lock(), torch.inference_mode():
+            direct, _, _ = capture(model, tok, [prompt], [(site, layer) for site in SITES])
+            for site in SITES:
+                cache = build(bundle, bundle._engine_kv)
+                model(ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                activations = []
+
+                def edit(h):
+                    activations.append(h.detach().cpu())
+                    return h + .03125
+
+                with HookSet() as scope:
+                    add_edit_hook(model, layer, site, edit, scope)
+                    out = model(ids[:, -1:], past_key_values=cache, use_cache=True, logits_to_keep=1)
+                held[site] = (direct[site, layer].cpu(), activations[0], out.logits.cpu())
+        assert observed_calls[1] == seen
+        return held
+
+    def steered_chat(bundle, prompt):
+        sites = locate(bundle.model)
+        STEER.items = [Intervention("vector", sites.n_layers - 1, "resid_pre",
+                                    vector=torch.full((sites.d_model,), .03125), positions="generated")]
+        try:
+            # The engine must sync the pending intervention at chat entry.
+            return served(bundle, prompt, chat=True)
+        finally:
+            STEER.clear()
+
+    def salon(receipt, prompts):
+        from contextlib import nullcontext
+        from bistro_local.evals import runner, tasks
+        from bistro_local.evals.engines import TorchEngine
+
+        work = Path(os.environ["BISTRO_SETTINGS_DIR"]) / "salon"
+        work.mkdir()
+        (work / "rows.jsonl").write_text("".join(json.dumps({"prompt": p}) + "\n" for p in prompts))
+        (work / "gdn-replay.yaml").write_text(
+            "task: gdn-replay\noutput_type: generate_until\ndoc_to_text: '{{ prompt }}'\ndoc_to_target: ''\n"
+            "bistro: {scorer: exact, local_file: rows.jsonl, chat: false}\n"
+        )
+        eval_spec = dict(model=spec.repo, framework="torch", device="mps", max_new_tokens=16,
+                         temperature=0, tasks=[{"task": "gdn-replay"}])
+        activate_recipe = TorchEngine._activate_measurement
+        rows = {}
+        for mode in ("builtin", "measured"):
+            job = work / mode
+            job.mkdir()
+            tokens = []
+
+            def observe(engine, live):
+                activate_recipe(engine, live)
+                model_generate = engine.model.generate
+
+                def generate(*a, **kw):
+                    out = model_generate(*a, **kw)
+                    ids = kw["input_ids"]
+                    tokens.append(out[0, ids.shape[-1]:].cpu().tolist())
+                    return out
+
+                engine.model.generate = generate
+
+            selector = (patch.object(metal_candidates, "evaluation_candidate", return_value=([], None))
+                        if mode == "builtin" else nullcontext())
+            # The engine receipt is the worker's only connection to the live
+            # model. Replay it after unload so both models needn't fit at once.
+            with patch.object(state, "read", return_value=receipt), patch.object(tasks, "user_dir", return_value=work), \
+                    patch.object(TorchEngine, "_activate_measurement", observe), selector, rpc._load_lock():
+                runner.run(eval_spec, job)
+            results = json.loads((job / "results.json").read_text())
+            rows[mode] = {"tokens": tokens, "selection": results["kernel_choice"],
+                          "active": results["active_kernel_choice"], "rows": results["tasks"]["gdn-replay"]["n"]}
+        assert rows["builtin"]["tokens"] and rows["builtin"]["tokens"] == rows["measured"]["tokens"]
+        assert rows["measured"]["active"]["winner"] == gdn_decode.ID
+        assert rows["measured"]["selection"]["winner"] == gdn_decode.ID
+        assert rows["measured"]["selection"]["cached_decode_calls"] > 0
+        return rows
 
     def block_inputs(bundle, prompt):
         token = bundle.tokenizer
@@ -133,6 +245,9 @@ def _run(args, report):
         plain = load("builtin")
         assert plain["execution"]["kernel_choice"]["winner"] == "builtin"
         expected = [served(dual.DUAL.current, prompt)[0] for prompt in held]
+        plain_bank = bank_geometry(dual.DUAL.current)
+        expected_hooks = hooked_forward(dual.DUAL.current, held[0])
+        expected_steer = steered_chat(dual.DUAL.current, held[0])[0]
         expected_block = [ordinary(dual.DUAL.current, prompt) for prompt in PROMPTS]
         unload()
         with patch.object(gdn_decode, "_load", side_effect=observed_package):
@@ -144,7 +259,25 @@ def _run(args, report):
             bundle = dual.DUAL.current
             results = [served(bundle, prompt) for prompt in held]
             report["generation"] = [{"prompt": prompt, "exact_tokens": tokens == left, "fused_calls": calls}
-                                    for prompt, left, (tokens, calls) in zip(held, expected, results)]
+                                    for prompt, left, (tokens, calls, _) in zip(held, expected, results)]
+            packed_bank = bank_geometry(bundle)
+            launch = plan(spec.repo, asdict(spec))
+            report["memory"] = {"built_in": plain_bank, "packed": packed_bank, "resident_bytes": choice["resident_bytes"],
+                                "aliased_bytes": choice["aliased_bytes"], "plan_bytes": launch["weights"]["parts"]["kernel"]}
+            assert packed_bank["allocations"] == packed_bank["layers"] > 0
+            assert packed_bank["projection_bytes"] == plain_bank["projection_bytes"] == choice["aliased_bytes"]
+            assert choice["resident_bytes"] == packed_bank["fp32_gate_bytes"] == report["memory"]["plan_bytes"]
+            assert first["memory"]["kernel_resident_bytes"] == choice["resident_bytes"]
+            report["projection_export"] = projection_export(bundle)
+            assert all(report["projection_export"].values())
+            actual_hooks = hooked_forward(bundle, held[0])
+            report["hook_exact"] = {site: all(torch.equal(a, b) for a, b in zip(expected_hooks[site], actual_hooks[site]))
+                                    for site in SITES}
+            tokens, calls, stats = steered_chat(bundle, held[0])
+            report["steering"] = {"exact_tokens": tokens == expected_steer, "fused_calls": calls,
+                                  "reused": stats.get("reused", 0)}
+            assert all(report["hook_exact"].values())
+            assert tokens == expected_steer and calls == 0 and report["steering"]["reused"] == 0
             report["block"] = block_checks(bundle, expected_block)
             del bundle
             _write(args.out, report)
@@ -152,6 +285,8 @@ def _run(args, report):
             with patch.object(metal_candidates, "_run", side_effect=AssertionError("Cached load remeasured kernels")):
                 second = load("auto")["execution"]["kernel_choice"]
             report["reload"] = {"cached": second["cached"], "winner": second["winner"], "version": second["version"]}
+            unload()
+            report["salon"] = salon(first, held)
         assert all(row["exact_tokens"] and row["fused_calls"] > 0 for row in report["generation"])
         assert all(row["exact_tokens"] and row["drafted"] and
                    any(1 < width < max(row["layer_entry_widths"]) for width in row["layer_entry_widths"])
@@ -187,6 +322,11 @@ def main():
         report.update(status="failed", error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
     _write(args.out, report)
     print(f"K2 GDN engine · {report['status']} · {report.get('error', report.get('reload'))}")
+    if report["status"] == "measured":
+        m = report["memory"]
+        calls = report["salon"]["measured"]["selection"]["cached_decode_calls"]
+        print(f"{m['aliased_bytes']:,} bank bytes reused · {m['resident_bytes']:,} extra bytes · "
+              f"{len(report['hook_exact'])} exact hook sites · {calls} SALON fused calls")
     print(args.out)
     return int(report["status"] != "measured")
 
