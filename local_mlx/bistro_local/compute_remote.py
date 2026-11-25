@@ -153,7 +153,10 @@ def _colab_control(action, *args, timeout=30):
         if failed.get('reason') == 'capacity':
             raise RuntimeError('Colab refused the assignment. Check available capacity and active assignments, then retry.')
         status = failed.get('status')
-        if isinstance(status, int) and 400 <= status < 600:
+        if isinstance(status, int) and 500 <= status < 600:
+            # The CLI has already retried 502/503/504 within this call.
+            raise RuntimeError(f'Colab is unavailable for now (HTTP {status}). Try again in a few minutes.')
+        if isinstance(status, int) and 400 <= status < 500:
             raise RuntimeError(f'Colab returned HTTP {status}. Refresh the account and try again.')
         kind = failed.get('kind') if isinstance(failed.get('kind'), str) and failed['kind'].isidentifier() else ''
         if kind in ('ReadTimeout', 'ConnectTimeout', 'Timeout'):

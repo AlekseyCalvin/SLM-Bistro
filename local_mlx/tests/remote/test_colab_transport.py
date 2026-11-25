@@ -95,6 +95,10 @@ class ControlLimitTests(TestCase):
         self.assertEqual(timed_out["error"], "Colab did not answer in time. Try again in a minute.")
         other = self._call("assignments", json.dumps({"status": None, "reason": None, "kind": "ConnectionError"}), 1)
         self.assertIn("(ConnectionError)", other["error"])
+        unavailable = self._call("start-guarded", json.dumps({"status": 503, "reason": None, "kind": "ColabRequestError"}), 1)
+        self.assertEqual(unavailable["error"], "Colab is unavailable for now (HTTP 503). Try again in a few minutes.")
+        denied = self._call("assignments", json.dumps({"status": 401, "reason": None, "kind": "ColabRequestError"}), 1)
+        self.assertEqual(denied["error"], "Colab returned HTTP 401. Refresh the account and try again.")
         unnamed = self._call("assignments", "not json", 1)
         self.assertEqual(unnamed["error"], "Colab request failed. Check the Google connection and try again.")
 
