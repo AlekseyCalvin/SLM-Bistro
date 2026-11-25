@@ -695,7 +695,8 @@ def lightweight_direct(meta):
             def poll():
                 hf,orr=account.oauth_result(),account.openrouter_result()
                 done=hf is not None or orr is not None
-                if done:account.refresh_status(force=True)
+                if hf is not None:account.refresh_status(force=True)
+                if orr is not None:account.openrouter_status(force=True)
                 return (*all_status(),gr.update(active=not done))
             return poll
         if name=='<lambda>' and 'sign_out' in meta.get('ops',[]):

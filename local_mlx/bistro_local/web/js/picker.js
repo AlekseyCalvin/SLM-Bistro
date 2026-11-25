@@ -148,10 +148,20 @@ export async function openPicker(at, { focus = true } = {}) {
     list.replaceChildren(...kids, hubBox);
   };
   let timer = 0;
+  const REMOTE_RE = /^(openrouter|openai|anthropic|ollama):.+$/i;
   q.addEventListener('input', () => {
     draw();
     clearTimeout(timer); hubCtl?.abort(); hubCtl = null;
     const t = q.value.trim();
+    if (REMOTE_RE.test(t)) {
+      const b = h('button', { type: 'button', class: 'pk-row', role: 'option' },
+        h('span', { class: 'pk-name' }, t),
+        h('span', { class: 'pk-facts' }, 'Remote API'),
+        h('span', { class: 'pk-sub' }, 'Select this remote model id in the Menu'));
+      b.onclick = () => choose(t, t);
+      hubBox.replaceChildren(h('div', { class: 'pk-h' }, 'Remote model'), b);
+      return;
+    }
     if (t.length < 2) { hubBox.replaceChildren(); return; }
     hubBox.replaceChildren(h('div', { class: 'pk-h' }, 'Hugging Face Hub', h('span', null, 'searching…')));
     timer = setTimeout(async () => {

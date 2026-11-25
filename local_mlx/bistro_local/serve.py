@@ -205,6 +205,9 @@ def resolve(name: str):
 
 
 def _kind(b) -> str:
+    from . import remote as RM
+    if isinstance(b, RM.RemoteBundle):
+        return "remote"
     from .native import NativeBundle
     if isinstance(b, NativeBundle):
         return "mlx-vlm"
@@ -903,8 +906,9 @@ def generate(req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
         # Keep resolution and decoding in the same critical section. A request naming another model must not
         # unload a model after another request resolved its bundle but before that request starts decoding.
         b = req.bundle or resolve(req.model)
-        from . import native
-        gen = (native.events(b, req, stop) if isinstance(b, native.NativeBundle) else
+        from . import native, remote as RM
+        gen = (RM.generate_events(b, req, stop) if isinstance(b, RM.RemoteBundle) else
+               native.events(b, req, stop) if isinstance(b, native.NativeBundle) else
                _llama(b, req, stop) if _kind(b) == "llama" else _local(b, req, stop))
         out = None
         with closing(gen):
@@ -925,6 +929,9 @@ def generate(req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
 
 def count_tokens(req: GenReq) -> int:
     b = req.bundle or resolve(req.model)
+    if _kind(b) == "remote":
+        parts = [req.prompt or ""] + [str(m.get("content") or "") for m in (req.messages or [])]
+        return max(1, sum(len(p) for p in parts) // 4)
     if _kind(b) == "mlx-vlm":
         from .native import WORKER
         with LOCK:

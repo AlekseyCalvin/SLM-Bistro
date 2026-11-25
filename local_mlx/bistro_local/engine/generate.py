@@ -187,6 +187,8 @@ def count_tokens(text_or_messages: str | list[dict]) -> int:
                     result = data
             return int(result or 0)
         if isinstance(text_or_messages, str):
+            if serve._kind(bundle) == "remote":
+                return max(1, len(text_or_messages) // 4) if text_or_messages else 0
             if serve._kind(bundle) == "llama":
                 return len(serve.LL.post("/tokenize", {"content": text_or_messages}).get("tokens", []))
             if serve._kind(bundle) != "mlx-vlm":

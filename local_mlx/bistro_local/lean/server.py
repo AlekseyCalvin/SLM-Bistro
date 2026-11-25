@@ -60,7 +60,8 @@ def prepare():
     try:
         from . import schema as S
         from .runner import Runner
-        from .. import ui_host
+        from .. import account, ui_host
+        account.apply()
         t = time.time()
         STATE["schema"], host, STATE["legacy_css"] = S.files()
         STATE["runner"] = Runner(host)
@@ -838,10 +839,11 @@ def main():
     except Exception as exc:
         log(f"course backup scheduler unavailable: {exc}")
     atexit.register(shutdown)
-    from .. import compute_remote, ui_host
+    from .. import compute_remote, openrouter_free, ui_host
     from ..ui import module_settings
     module_settings.install_routes(sys.modules[__name__])
     compute_remote.install_routes(sys.modules[__name__])
+    openrouter_free.install_routes(sys.modules[__name__])
     # MANAGER's restart re-executes this process as it was started (interpreter flags, -m target), not the old host
     ui_host.RESTART = lambda: [sys.executable, *(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])[1:]]
     _watch_parent()

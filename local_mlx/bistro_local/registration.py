@@ -195,8 +195,33 @@ def fit(weight_bytes):
             'basis':'estimate: checkpoint bytes × 1.2; context/KV and other applications require additional memory'}
 
 
+def _remote_resolve(repo: str) -> dict | None:
+    from . import openrouter_free
+    parsed = openrouter_free.parse_remote(repo)
+    if parsed is None:
+        return None
+    provider, model_id = parsed
+    meta = openrouter_free.lookup_model(model_id) if provider == "openrouter" else None
+    ctx = meta.get("context_length") if meta else None
+    return {
+        "version": VERSION, "id": repo, "revision": "remote", "checked_at": time.time(),
+        "source": provider, "format": "remote", "formats": ["remote"],
+        "runtime": provider, "runtime_basis": f"{provider} API; no local weights downloaded",
+        "quantization": None, "already_quantized": False, "quantize_notice": "",
+        "size_bytes": 0, "weight_bytes": 0, "parameters": None, "context_length": ctx,
+        "fine_tune": {"as_is": False, "mode": "none", "reason": "Remote API models are inference only"},
+        "composition": [{"key": k, "label": LABELS[k], "params": 0, "bytes": 0, "tensors": 0, "dtypes": [], "weight_formats": []} for k in GROUPS],
+        "composition_basis": "remote API", "files": [], "variants": [],
+        "fits": {"status": "ok", "required_bytes": 0, "total_bytes": 0, "reserve_bytes": 0, "basis": "Runs via remote API; uses no local RAM"},
+        "warnings": [],
+    }
+
+
 def resolve(repo, *, token=None, revision=None, refresh=False):
     repo = str(repo).strip()
+    remote_data = _remote_resolve(repo)
+    if remote_data is not None:
+        return remote_data
     p = Path(repo).expanduser()
     cache = paths.SETTINGS_DIR/'registration'/(hashlib.sha256((repo+'@'+str(revision)).encode()).hexdigest()+'.json')
     old = statefiles.read(cache)

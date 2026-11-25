@@ -78,6 +78,28 @@ def _model_info(repo, revision=None, *, detail=False):
                     head_dim=None, max_context=None, vocab=None, dtype_stored=None, quantized=None, parts=[],
                     files=[], has_gguf=[], vision=False, audio=False, chat_template=False, reasoning=False,
                     tool_format=None, defaults=defaults({}, {}, {}), family="", backend=None)
+    from .. import openrouter_free
+    parsed = openrouter_free.parse_remote(repo)
+    if parsed is not None:
+        provider, model_id = parsed
+        meta = openrouter_free.lookup_model(model_id) if provider == "openrouter" else None
+        ctx = meta.get("context_length") if meta else None
+        inputs = meta.get("input_modalities") or ["text"] if meta else ["text"]
+        display = meta.get("name") if meta else model_id.split("/")[-1]
+        result = dict(
+            name=model_id, short_name=display, params=None, layers=None, hidden=None, heads=None, kv_heads=None,
+            head_dim=None, max_context=ctx, vocab=None, dtype_stored=None, quantized=None, parts=[], files=[],
+            has_gguf=[], vision="image" in inputs, audio="audio" in inputs, mtp=False, sliding_window=None,
+            chat_template=True, reasoning=True, tool_format="remote", tools=True,
+            defaults=defaults({}, {}, {}, ctx, repo=repo), family=provider, revision="remote",
+            trust_code_files=[], moe=False, backend="remote", warnings=[],
+        )
+        if detail:
+            result.update(source_path=repo, template=None, template_source="", special_tokens={},
+                          config={"max_position_embeddings": ctx} if ctx else {},
+                          raw_config={"max_position_embeddings": ctx} if ctx else {}, gguf={},
+                          components={"modules": []})
+        return result
     source = _source(repo, revision)
     mc = components(source, revision=revision)
     cfg = mc["raw_config"]

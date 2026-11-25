@@ -6,6 +6,7 @@ import { sectionSigil, glyph, DIALOG } from './sigils.js';
 import { signal, el, bind, each, effect, topic } from './rx.js';
 import { loadNotes, noteFor, shortcutKeys } from './notes.js';
 import { NAMES } from './jsonform.js';
+import { mountOpenRouterPopover } from './openrouter.js';
 
 const $ = s => document.querySelector(s);
 const textOf = html => { const d = document.createElement('div'); d.innerHTML = html || ''; return d.textContent.trim(); };
@@ -405,6 +406,7 @@ function openPop(name, anchor) {
     const f = field(id, sc, { wide: true });
     if (f) body.append(f);
   }
+  if (name === 'or') mountOpenRouterPopover(body, sc);
   popover(anchor, title, body, { width: name === 'prefs' ? 440 : 400, alignRight: true, scope: sc });
 }
 

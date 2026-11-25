@@ -50,6 +50,19 @@ def components(model, *, refresh=False, revision=None):
     model = str(model).strip()
     if not model:
         raise ValueError('Choose a model before inspecting its modules.')
+    from . import openrouter_free
+    parsed = openrouter_free.parse_remote(model)
+    if parsed is not None:
+        provider, model_id = parsed
+        meta = openrouter_free.lookup_model(model_id) if provider == 'openrouter' else None
+        ctx = meta.get('context_length') if meta else None
+        cfg = {'max_position_embeddings': ctx} if ctx else {}
+        return {
+            'layers': 0, 'hidden': None, 'layer_indices': [], 'pattern': [], 'extras': [], 'modules': [],
+            'totals': {'params': None, 'bytes': None}, 'quant': None, 'raw_config': cfg, 'files': [],
+            'gguf': {}, 'saved_precision': None, 'config': cfg, 'revision': 'remote',
+            'basis': f'{provider} API', 'warnings': [],
+        }
     p = Path(model).expanduser()
     # A short stat TTL keeps dragged controls fast, without traversing weights on
     # every call. Local file replacement is noticed within one second.

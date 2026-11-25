@@ -241,6 +241,15 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
 
     kind = serve._kind(bundle)
     release_kernel_choice(bundle)
+    if kind == "remote":
+        kv.scheme, kv.reuse, kv.disk = "remote", False, False
+        bundle._engine_kv = kv.describe()
+        bundle._engine_speculation = {"mode": "off"}
+        bundle._engine_limitations = {}
+        bundle._engine_adapter_paths = []
+        bundle._engine_adapter_details = {}
+        bundle._engine_kernel_choice = {"winner": "builtin", "label": "Remote API", "version": "", "cached": False, "rows": []}
+        return
     _adapters(bundle, kind, request.adapters, why)
     if kind == "mlx":
         from ..kv_tiers import signature

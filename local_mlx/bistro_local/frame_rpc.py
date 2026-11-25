@@ -84,7 +84,8 @@ def _status() -> dict:
 
 _BACKEND = {"mlx": "MLX", "torch": "PyTorch", "torch · MPS": "PyTorch · MPS", "torch · CPU": "PyTorch · CPU",
             "torch-mps": "PyTorch · MPS", "torch-cpu": "PyTorch · CPU", "torch-cuda": "PyTorch · CUDA",
-            "llama.cpp": "llama.cpp", "llama": "llama.cpp", "gguf": "llama.cpp", "native": "MLX · multimodal"}
+            "llama.cpp": "llama.cpp", "llama": "llama.cpp", "gguf": "llama.cpp", "native": "MLX · multimodal",
+            "remote": "Remote API", "openrouter": "OpenRouter", "openrouter API": "OpenRouter"}
 
 
 @rpc("frame.telemetry", where="host")

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, replace
 from math import isfinite
 
-BACKENDS = ("mlx", "mlx-vlm", "torch", "llama.cpp")
+BACKENDS = ("mlx", "mlx-vlm", "torch", "llama.cpp", "remote")
 LOCAL = ("mlx", "mlx-vlm", "torch")
 EMULATED = {
     name: LOCAL for name in ("typical_p", "top_n_sigma", "dry_multiplier", "dry_base", "dry_allowed_length",
@@ -57,13 +57,13 @@ class GenSettings:
     temperature: float = dial("Temperature", 0.8, "number", 0, None, .01, BACKENDS)
     top_p: float = dial("Top p", .95, "number", 0, 1, .01, BACKENDS)
     top_k: int = dial("Top k", 40, "integer", 0, "vocab", 1, BACKENDS)
-    min_p: float = dial("Min p", 0., "number", 0, 1, .01, ("mlx", "torch", "llama.cpp"))
+    min_p: float = dial("Min p", 0., "number", 0, 1, .01, ("mlx", "torch", "llama.cpp", "remote"))
     typical_p: float = dial("Typical p", 1., "number", 0, 1, .01)
     top_n_sigma: float = dial("Top n sigma", -1., "number", -1, None, .1)
-    repetition_penalty: float = dial("Repetition penalty", 1., "number", .01, None, .01, ("mlx", "torch", "llama.cpp"))
+    repetition_penalty: float = dial("Repetition penalty", 1., "number", .01, None, .01, ("mlx", "torch", "llama.cpp", "remote"))
     repetition_context_size: int = dial("Penalty range", 256, "integer", 0, "context", 1)
-    presence_penalty: float = dial("Presence penalty", 0., "number", -2, 2, .01, ("mlx", "llama.cpp"))
-    frequency_penalty: float = dial("Frequency penalty", 0., "number", -2, 2, .01, ("mlx", "llama.cpp"))
+    presence_penalty: float = dial("Presence penalty", 0., "number", -2, 2, .01, ("mlx", "llama.cpp", "remote"))
+    frequency_penalty: float = dial("Frequency penalty", 0., "number", -2, 2, .01, ("mlx", "llama.cpp", "remote"))
     no_repeat_ngram_size: int = dial("No-repeat n-gram size", 0, "integer", 0, "context", 1)
     dry_multiplier: float = dial("DRY multiplier", 0., "number", 0, None, .01)
     dry_base: float = dial("DRY base", 1.75, "number", 1, None, .01)
@@ -88,7 +88,7 @@ class GenSettings:
     ignore_eos: bool = dial("Ignore EOS", False, "boolean", supported=BACKENDS)
     sampler_lens: bool = dial("Capture token candidates", False, "boolean", supported=BACKENDS)
     logit_bias: dict = field(default_factory=dict, metadata=dict(label="Logit bias", type="object"))
-    seed: int = dial("Seed", -1, "integer", -1, 2**32 - 1, 1, ("mlx", "torch", "llama.cpp"))
+    seed: int = dial("Seed", -1, "integer", -1, 2**32 - 1, 1, ("mlx", "torch", "llama.cpp", "remote"))
     stop: tuple[str, ...] = dial("Stop strings", (), "list", supported=BACKENDS)
     num_beams: int = dial("Beams", 1, "integer", 1, None, 1)
     length_penalty: float = dial("Length penalty", 1., "number", step=.01)

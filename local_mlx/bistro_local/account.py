@@ -189,7 +189,12 @@ def set_key(name: str, value: str) -> None:
         else:
             os.environ.pop(env, None)
     if name == "openrouter":
-        OR_STATE.update(checked=0.0)
+        OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, error=None, checked=0.0)
+        try:
+            from . import openrouter_free
+            openrouter_free.invalidate_cache()
+        except Exception:
+            pass
 
 
 def has_key(name: str) -> bool:
@@ -198,7 +203,7 @@ def has_key(name: str) -> bool:
 
 # ------------------------------------------------------------------------------------------------ OpenRouter
 OR = "https://openrouter.ai"
-OR_STATE: dict = {"label": None, "usage": None, "limit": None, "error": None, "checked": 0.0, "flow": None}
+OR_STATE: dict = {"ok": False, "label": None, "usage": None, "limit": None, "remaining": None, "error": None, "checked": 0.0, "flow": None}
 
 
 def openrouter_redirect() -> str:
@@ -210,20 +215,28 @@ def openrouter_status(force: bool = False) -> dict:
     """The saved key's label, usage and limit from OpenRouter (cached for 10 minutes)."""
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not key:
-        OR_STATE.update(label=None, usage=None, limit=None, error=None, checked=time.time())
+        OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, error=None, checked=time.time())
         return OR_STATE
     if not force and time.time() - OR_STATE["checked"] < 600:
         return OR_STATE
-    OR_STATE.update(checked=time.time(), error=None)
+    OR_STATE.update(checked=time.time(), error=None, ok=False)
     try:
         req = urllib.request.Request(f"{OR}/api/v1/key", headers={"Authorization": f"Bearer {key}"})
         with urllib.request.urlopen(req, timeout=10) as r:
             d = json.loads(r.read().decode()).get("data") or {}
-        OR_STATE.update(label=d.get("label") or "key", usage=d.get("usage"), limit=d.get("limit"),
-                        free=d.get("is_free_tier"))
+        OR_STATE.update(ok=True, label=d.get("label") or "key", usage=d.get("usage"), limit=d.get("limit"),
+                        remaining=d.get("limit_remaining"), free=d.get("is_free_tier"))
     except Exception as e:
-        OR_STATE.update(label=None, error=f"{type(e).__name__}: {str(e)[:120]}")
+        OR_STATE.update(ok=False, label=None, error=f"{type(e).__name__}: {str(e)[:120]}")
     return OR_STATE
+
+
+def openrouter_valid(force: bool = False) -> bool:
+    """True only when an OpenRouter key is saved and `/api/v1/key` answered without error."""
+    if not has_key("openrouter"):
+        return False
+    st = openrouter_status(force=force)
+    return bool(st.get("ok") and not st.get("error"))
 
 
 def openrouter_start() -> str:

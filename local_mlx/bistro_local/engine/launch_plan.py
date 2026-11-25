@@ -457,6 +457,26 @@ def plan(repo, spec):
 
     if not repo:
         return dict(repo="", fit={"status": "unknown"}, precisions=[], saved_copies=[], speed=None)
+    from .. import openrouter_free
+    parsed = openrouter_free.parse_remote(repo)
+    if parsed is not None:
+        provider, model_id = parsed
+        model = _facts(repo, None, (0, 0))
+        ctx = model.get("max_context")
+        label = "OpenRouter" if provider == "openrouter" else provider
+        return dict(
+            repo=repo, backend="remote", precision="keep", name=model.get("short_name") or model_id.split("/")[-1],
+            context=ctx or 4096, max_context=ctx, memory_safe_context=ctx,
+            requested=dict(spec or {}, repo=repo),
+            effective=dict(backend="remote", precision="keep", context=ctx or 4096, kv={}),
+            weights={"bytes": 0, "parts": {}, "basis": f"{label} API"},
+            precisions=[], saved_copies=[], kv={"bytes": 0, "peak_bytes": 0, "policy": {"steps": []}, "projection": []},
+            runtime={"bytes": 0, "basis": f"{label} API"},
+            memory={"total_bytes": 0, "available_bytes": 0, "reserve_bytes": 0, "budget_bytes": 0},
+            required_bytes=0,
+            fit={"status": "fits", "tight": False, "summary": f"Runs via {label} API · no local memory used"},
+            disk={"path": None, "stored_bytes": 0}, speed=None, performance=None, warnings=[],
+        )
     request = dict(spec or {}, repo=repo)
     revision = request.get("revision") or ""
     try:

@@ -343,12 +343,12 @@ class DualEngine:
 
     @property
     def current(self):
-        return self.remote_inference or self._mlx_cur() or NT.current() or LL.current() or self.t.current
+        return self.remote_inference or self.remote or self._mlx_cur() or NT.current() or LL.current() or self.t.current
 
     @property
     def current_key(self):
-        cur = self._mlx_cur() or NT.current() or LL.current()
-        return cur.key if cur is not None else self.t.current_key
+        cur = self.remote or self._mlx_cur() or NT.current() or LL.current()
+        return getattr(cur, "key", None) or getattr(cur, "repo_id", None) if cur is not None else self.t.current_key
 
     @property
     def cache(self):
@@ -358,6 +358,7 @@ class DualEngine:
         from .representations import unload_if_loaded
         from .library import release
         previous = self.current
+        self.remote = None
         if self.remote_inference is not None:
             self.remote_inference.transport.disconnect()
             self.remote_inference = None
@@ -463,8 +464,15 @@ class DualEngine:
             self.t.current._nx_adapter = None
         if RM.parse(repo_id):
             if self.remote is None or self.remote.repo_id != repo_id.strip():
+                NT.unload()
+                if MLX is not None and MLX.current is not None:
+                    MLX.unload("remote API model requested")
+                LL.unload("remote API model requested")
+                if self.t.current is not None:
+                    self.t.unload_all()
                 self.remote = RM.load(repo_id)
             return self.remote
+        self.remote = None
         if LL.is_mode(load_mode):
             return self._load_llama(repo_id, quant_choice, gguf_file, rope_mode, rope_factor, hf_token)
         if is_mlx_mode(load_mode) and LL.wants(repo_id, gguf_file, (hf_token or "").strip() or None):

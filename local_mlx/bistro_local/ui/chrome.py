@@ -134,8 +134,9 @@ def _or_line() -> tuple[bool, str]:
     if not account.has_key("openrouter"):
         return False, "not connected"
     s = account.openrouter_status()
-    if s.get("error"):
-        return True, f"key saved · could not check it ({s['error'][:60]})"
+    if s.get("error") or not s.get("ok"):
+        err = s.get("error") or "verification failed"
+        return False, f"key could not be verified ({err[:60]})"
     use = f" · used ${float(s['usage'] or 0):.2f}" if s.get("usage") is not None else ""
     lim = f" of ${float(s['limit']):.2f}" if s.get("limit") else ""
     return True, f"{s.get('label') or 'key'}{use}{lim}"
@@ -145,16 +146,16 @@ def icons_html() -> str:
     hf_ok, hf_tip = _hf_line()
     or_ok, or_tip = _or_line()
     n_keys = sum(account.has_key(k) for k in ("openai", "anthropic"))
-    btn = ('<button type="button" class="nx-ico{cls}" data-pop="{pop}" data-tip="{tip}" aria-label="{tip}">'
+    btn = ('<button type="button" class="nx-ico{cls}" data-pop="{pop}"{extra} data-tip="{tip}" aria-label="{tip}">'
            '<span class="nx-ico-g">{svg}</span><span class="nx-ico-t">{txt}</span></button>')
     return ('<div class="nx-ico-row">'
-            + btn.format(cls=" on" if hf_ok else "", pop="hf", svg=_HF_ON if hf_ok else _HF_OFF,
+            + btn.format(cls=" on" if hf_ok else "", pop="hf", extra="", svg=_HF_ON if hf_ok else _HF_OFF,
                          txt="Signed In" if hf_ok else "Signed Out", tip=_h("Hugging Face · " + hf_tip))
-            + btn.format(cls=" on" if or_ok else "", pop="or", svg=_OR, txt="Signed In" if or_ok else "Signed Out",
-                         tip=_h("OpenRouter · " + or_tip))
-            + btn.format(cls=" on" if n_keys else "", pop="keys", svg=_KEY, txt=f"Keys {n_keys}" if n_keys else "Keys",
+            + btn.format(cls=" on" if or_ok else "", pop="or", extra=f' data-or-valid="{"1" if or_ok else "0"}"',
+                         svg=_OR, txt="Signed In" if or_ok else "Signed Out", tip=_h("OpenRouter · " + or_tip))
+            + btn.format(cls=" on" if n_keys else "", pop="keys", extra="", svg=_KEY, txt=f"Keys {n_keys}" if n_keys else "Keys",
                          tip=_h("OpenAI · Anthropic · Ollama endpoints for remote chat"))
-            + btn.format(cls=" nx-ico-gear", pop="prefs", svg=_GEAR, txt="",
+            + btn.format(cls=" nx-ico-gear", pop="prefs", extra="", svg=_GEAR, txt="",
                          tip="view preferences · open MANAGER")
             + '</div>')
 
@@ -168,7 +169,11 @@ def _hf_md() -> str:
 
 def _or_md() -> str:
     ok, line = _or_line()
-    return f"**{'Connected' if ok else 'Not connected'}** · {line}"
+    if ok:
+        return f"**Connected** · {line}"
+    if account.has_key("openrouter"):
+        return f"**Key not verified** · {line}"
+    return "**Not connected** · Paste a key below, or use Sign In with OpenRouter."
 
 
 def _keys_md() -> str:

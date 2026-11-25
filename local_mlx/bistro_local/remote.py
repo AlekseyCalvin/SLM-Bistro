@@ -45,6 +45,8 @@ class RemoteBundle:
     n_params: int = 0
     model: object = None
     tokenizer: object = None
+    max_context_length: int | None = None
+    dtype_str: str = ""
     reasoning: ReasoningCapability = field(default_factory=lambda: ReasoningCapability(
         supported=True, mechanism="remote", note="The provider applies the model's own template; Reasoning Mode "
                                                  "on/off asks for or skips its reasoning where the API has the switch."))
@@ -53,8 +55,14 @@ class RemoteBundle:
         return f"{self.repo_id} [{self.provider} API] · keys from the masthead sign-ins · nothing is loaded locally"
 
 
-def _key(env: str, who: str) -> str:
-    k = os.environ.get(env, "")
+def _key(env: str, who: str, secret_name: str = "") -> str:
+    k = os.environ.get(env, "").strip()
+    if not k and secret_name and env not in os.environ:
+        try:
+            from . import account
+            k = (account.secret_get(secret_name) or "").strip()
+        except Exception:
+            k = ""
     if not k:
         raise ValueError(f"No {who} key: sign in from the masthead icons first.")
     return k
@@ -63,14 +71,14 @@ def _key(env: str, who: str) -> str:
 def client(provider: str):
     if provider == "openrouter":
         import openai
-        return openai.OpenAI(base_url=OR_BASE, api_key=_key("OPENROUTER_API_KEY", "OpenRouter"),
+        return openai.OpenAI(base_url=OR_BASE, api_key=_key("OPENROUTER_API_KEY", "OpenRouter", "openrouter"),
                              default_headers={"X-Title": "SLM Bistro", "HTTP-Referer": "https://huggingface.co/spaces/AlekseyCalvin/SLM_Bistro"})
     if provider == "openai":
         import openai
-        return openai.OpenAI(api_key=_key("OPENAI_API_KEY", "OpenAI"))
+        return openai.OpenAI(api_key=_key("OPENAI_API_KEY", "OpenAI", "openai"))
     if provider == "anthropic":
         import anthropic
-        return anthropic.Anthropic(api_key=_key("ANTHROPIC_API_KEY", "Anthropic"))
+        return anthropic.Anthropic(api_key=_key("ANTHROPIC_API_KEY", "Anthropic", "anthropic"))
     import ollama
     return ollama.Client(host=os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434")
 
@@ -90,7 +98,27 @@ def load(repo: str) -> RemoteBundle:
         if p[1] not in names and f"{p[1]}:latest" not in names:
             raise ValueError(f"Ollama has no model {p[1]} (has: {', '.join(sorted(names)) or 'none'}). "
                              f"`ollama pull {p[1]}` first.")
-    return RemoteBundle(repo_id=repo.strip(), provider=p[0], name=p[1], load_s=time.perf_counter() - t0)
+    max_ctx = None
+    modality = "text"
+    if p[0] == "openrouter":
+        try:
+            from . import openrouter_free
+            meta = openrouter_free.lookup_model(p[1])
+            if meta:
+                max_ctx = meta.get("context_length")
+                if meta.get("is_vlm"):
+                    modality = "multimodal"
+        except Exception:
+            pass
+    return RemoteBundle(
+        repo_id=repo.strip(),
+        provider=p[0],
+        name=p[1],
+        load_s=time.perf_counter() - t0,
+        modality=modality,
+        runtime=f"{p[0]} API",
+        max_context_length=max_ctx,
+    )
 
 
 # ------------------------------------------------------------------------------------------------ streaming
@@ -272,3 +300,231 @@ def stream(b: RemoteBundle, kw: dict):
     log_space("GEN", f"{line} on `{b.repo_id}`")
     final_raw = raw_history + [{"role": "assistant", "content": shown()}]
     yield rebuild_display_history(final_raw, show), final_raw, b.summary(), tele(b.repo_id, line)
+
+
+def _openai_messages(msgs: list[dict]) -> list[dict]:
+    """Normalize harness/OpenAI messages, encoding local image paths as data URLs for remote VLMs."""
+    import base64
+    import mimetypes
+    from pathlib import Path
+
+    out = []
+    for m in msgs or []:
+        content = m.get("content")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if not isinstance(p, dict):
+                    parts.append({"type": "text", "text": str(p)})
+                elif p.get("type") == "image" and p.get("path"):
+                    fp = Path(p["path"])
+                    if fp.is_file():
+                        mime = p.get("mime_type") or mimetypes.guess_type(fp.name)[0] or "image/png"
+                        b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                else:
+                    parts.append(p)
+            out.append({**m, "content": parts})
+        else:
+            out.append(dict(m))
+    return out
+
+
+def generate_events(b: RemoteBundle, req, stop):
+    """Stream `serve.generate` events (`start`, `reasoning`, `text`, `tool`, `done`) for a `RemoteBundle`."""
+    from . import serve
+
+    msgs = _openai_messages(req.messages or ([{"role": "user", "content": req.prompt or ""}] if req.prompt else []))
+    tools = list(req.tools or [])
+    settings = getattr(req, "settings", None)
+    temp = req.temperature if req.temperature is not None else getattr(settings, "temperature", 0.7)
+    if temp is None:
+        temp = 0.7
+    top_p = req.top_p if req.top_p is not None else getattr(settings, "top_p", 0.95)
+    if top_p is None:
+        top_p = 0.95
+    max_tok = req.max_tokens or getattr(settings, "max_new_tokens", 1024) or 1024
+    stops = [s for s in (req.stop or []) if s][:4]
+    reasoning = getattr(settings, "reasoning", "auto") if settings is not None else "auto"
+    if isinstance(req.template_kwargs, dict) and "enable_thinking" in req.template_kwargs:
+        reasoning = "on" if req.template_kwargs["enable_thinking"] else "off"
+
+    t0 = time.perf_counter()
+    t_first = None
+    out = serve.GenOut(model=b.repo_id, runtime=b.provider)
+    calls: dict[int, dict[str, str]] = {}
+    prompt_est = max(1, sum(len(str(m.get("content") or "")) for m in msgs) // 4)
+    yield "start", {"prompt_tokens": prompt_est}
+
+    c = client(b.provider)
+    if b.provider in ("openai", "openrouter"):
+        body: dict = {
+            "model": b.name,
+            "messages": msgs,
+            "stream": True,
+            "max_completion_tokens": int(max_tok),
+            "temperature": float(temp),
+            "top_p": float(top_p),
+            "stream_options": {"include_usage": True},
+        }
+        if stops:
+            body["stop"] = stops
+        if req.seed is not None and int(req.seed) >= 0:
+            body["seed"] = int(req.seed)
+        if req.presence_penalty:
+            body["presence_penalty"] = float(req.presence_penalty)
+        if req.frequency_penalty:
+            body["frequency_penalty"] = float(req.frequency_penalty)
+        if tools:
+            body["tools"] = tools
+            if req.tool_choice is not None:
+                body["tool_choice"] = req.tool_choice
+        extra: dict = {}
+        if b.provider == "openrouter":
+            if req.top_k and int(req.top_k) > 0:
+                extra["top_k"] = int(req.top_k)
+            if req.min_p and float(req.min_p) > 0:
+                extra["min_p"] = float(req.min_p)
+            if req.repetition_penalty and float(req.repetition_penalty) != 1.0:
+                extra["repetition_penalty"] = float(req.repetition_penalty)
+            if reasoning in ("on", "off"):
+                extra["reasoning"] = {"enabled": reasoning == "on"}
+        stream_resp = c.chat.completions.create(**body, extra_body=extra or None)
+        try:
+            for ch in stream_resp:
+                if stop.is_set():
+                    out.finish = "cancelled"
+                    break
+                if getattr(ch, "usage", None):
+                    if ch.usage.prompt_tokens is not None:
+                        out.prompt_tokens = int(ch.usage.prompt_tokens)
+                    if ch.usage.completion_tokens is not None:
+                        out.completion_tokens = int(ch.usage.completion_tokens)
+                if not getattr(ch, "choices", None):
+                    continue
+                choice = ch.choices[0]
+                if getattr(choice, "finish_reason", None):
+                    out.finish = choice.finish_reason
+                d = choice.delta
+                r = getattr(d, "reasoning", None) or getattr(d, "reasoning_content", None) or ""
+                if r:
+                    t_first = t_first or time.perf_counter()
+                    out.reasoning += r
+                    yield "reasoning", r
+                txt = getattr(d, "content", None) or ""
+                if txt:
+                    t_first = t_first or time.perf_counter()
+                    out.text += txt
+                    yield "text", txt
+                for tc in getattr(d, "tool_calls", None) or []:
+                    t_first = t_first or time.perf_counter()
+                    entry = calls.setdefault(int(tc.index), {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc, "id", None):
+                        entry["id"] = tc.id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        entry["name"] += fn.name or ""
+                        entry["arguments"] += fn.arguments or ""
+        finally:
+            close_fn = getattr(stream_resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    elif b.provider == "anthropic":
+        system, am = _anthropic_messages(msgs)
+        body = {"model": b.name, "messages": am, "max_tokens": int(max_tok)}
+        if system:
+            body["system"] = system
+        if stops:
+            body["stop_sequences"] = stops
+        if tools:
+            body["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters") or {"type": "object", "properties": {}},
+                }
+                for t in tools
+            ]
+        if reasoning in ("on", "off"):
+            body["thinking"] = {"type": "adaptive" if reasoning == "on" else "disabled"}
+        idx = -1
+        with c.messages.stream(**body) as s:
+            for ev in s:
+                if stop.is_set():
+                    out.finish = "cancelled"
+                    break
+                et = getattr(ev, "type", "")
+                if et == "content_block_start" and getattr(ev.content_block, "type", "") == "tool_use":
+                    idx += 1
+                    calls[idx] = {"id": getattr(ev.content_block, "id", "") or "", "name": ev.content_block.name, "arguments": ""}
+                elif et == "content_block_delta":
+                    dt = getattr(ev.delta, "type", "")
+                    if dt == "text_delta" and ev.delta.text:
+                        t_first = t_first or time.perf_counter()
+                        out.text += ev.delta.text
+                        yield "text", ev.delta.text
+                    elif dt == "thinking_delta" and ev.delta.thinking:
+                        t_first = t_first or time.perf_counter()
+                        out.reasoning += ev.delta.thinking
+                        yield "reasoning", ev.delta.thinking
+                    elif dt == "input_json_delta" and idx in calls:
+                        calls[idx]["arguments"] += ev.delta.partial_json
+                elif et == "message_delta" and getattr(ev, "usage", None):
+                    out.completion_tokens = int(ev.usage.output_tokens or 0)
+    else:
+        opts: dict = {"temperature": float(temp), "top_p": float(top_p), "num_predict": int(max_tok)}
+        if req.top_k and int(req.top_k) > 0:
+            opts["top_k"] = int(req.top_k)
+        if req.min_p and float(req.min_p) > 0:
+            opts["min_p"] = float(req.min_p)
+        if req.repetition_penalty and float(req.repetition_penalty) != 1.0:
+            opts["repeat_penalty"] = float(req.repetition_penalty)
+        if stops:
+            opts["stop"] = stops
+        if req.seed is not None and int(req.seed) >= 0:
+            opts["seed"] = int(req.seed)
+        body = {"model": b.name, "messages": _ollama_messages(msgs), "stream": True, "options": opts}
+        if tools:
+            body["tools"] = tools
+        if reasoning in ("on", "off"):
+            body["think"] = reasoning == "on"
+        n = 0
+        for ch in c.chat(**body):
+            if stop.is_set():
+                out.finish = "cancelled"
+                break
+            m = ch.message
+            r = getattr(m, "thinking", None) or ""
+            if r:
+                t_first = t_first or time.perf_counter()
+                out.reasoning += r
+                yield "reasoning", r
+            if m.content:
+                t_first = t_first or time.perf_counter()
+                out.text += m.content
+                yield "text", m.content
+            for tc in m.tool_calls or []:
+                calls[n] = {"id": "", "name": tc.function.name, "arguments": json.dumps(dict(tc.function.arguments))}
+                n += 1
+            if ch.done:
+                out.prompt_tokens = int(ch.prompt_eval_count or 0)
+                out.completion_tokens = int(ch.eval_count or 0)
+
+    for i in sorted(calls):
+        item = calls[i]
+        call = {"id": item["id"] or TL.call_id(), "name": item["name"], "arguments": TL.args_dict(item["arguments"])}
+        out.calls.append(call)
+        yield "tool", call
+    if out.calls:
+        out.finish = "tool_calls"
+    if not out.prompt_tokens:
+        out.prompt_tokens = prompt_est
+    if not out.completion_tokens and (out.text or out.reasoning):
+        out.completion_tokens = max(1, (len(out.text) + len(out.reasoning)) // 4)
+    now = time.perf_counter()
+    out.ttft = (t_first - t0) if t_first is not None else (now - t0)
+    out.total_s = now - t0
+    yield "done", out
