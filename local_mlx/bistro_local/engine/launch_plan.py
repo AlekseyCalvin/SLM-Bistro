@@ -595,6 +595,8 @@ def plan(repo, spec):
                                               weights, runtime, fit, speed, source_tokens)
     fit["tight"] = fit["status"] == "fits" and required > .85 * budget
     fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
+    performance = _performance(model, weights, backend, precision, context, kv_settings, source_tokens,
+                               request, remote)
     return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(
                 repo, {"scheme": precision} if precision != "keep" else model.get("quantized")),
                 context=context, max_context=ceiling, memory_safe_context=safe_context,
@@ -602,4 +604,25 @@ def plan(repo, spec):
                 weights=weights, precisions=catalogue,
                 saved_copies=list(copies.values()), kv=kv, runtime=dict(bytes=runtime, basis="Prefill activations and 128 MiB scratch estimate"),
                 memory=memory, required_bytes=required, fit=fit,
-                disk=disk, speed=speed, warnings=warnings)
+                disk=disk, speed=speed, performance=performance, warnings=warnings)
+
+
+def _performance(model, weights, backend, precision, context, kv, source_tokens, request, remote):
+    from ..perf import bound, machine, workload
+
+    # Optional readout. Checkpoint and backend support for other parts of the
+    # launch plan must not depend on the estimator recognizing every layout.
+    try:
+        device = {"torch-mps": "mps", "mlx": "mlx", "mlx-vlm": "mlx",
+                  "torch-cpu": "cpu", "torch-cuda": "cuda"}.get(backend)
+        rates = machine.load(device, paths.SETTINGS_DIR) if device and not remote else None
+        if remote:
+            rates = remote.get("machine_facts")
+        geometry = layout(model, backend, _compute_bytes(model, precision, backend), kv, source_tokens)
+        speculative = request.get("speculative") or {}
+        width = int(speculative.get("tokens") or 0) if speculative.get("mode", "off") != "off" else 0
+        work = workload.projection(model, weights, geometry, precision=precision, context=context,
+                                   draft_tokens=max(0, width))
+        return {"machine": rates, "workloads": work, "bounds": {key: bound(w, rates) for key, w in work.items()}}
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        return None

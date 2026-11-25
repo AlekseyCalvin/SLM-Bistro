@@ -257,17 +257,24 @@ def _long_length(model, prefill_256: float, count: int) -> int:
     return n if n >= 512 else 0
 
 
-def _timed_long(model, dev, ids, n) -> tuple[float, int]:
-    """Seconds for one n-token prefill (last logits only) and the allocator growth it caused, in bytes."""
+def _long_kwargs(model):
     import inspect
-    import time
-    long = ids[:1].repeat(1, n // ids.shape[1] + 1)[:, :n]
+
     kwargs = {"use_cache": False}
     try:
         if "logits_to_keep" in inspect.signature(model.forward).parameters:
             kwargs["logits_to_keep"] = 1
     except (TypeError, ValueError):
         pass
+    return kwargs
+
+
+def _timed_long(model, dev, ids, n) -> tuple[float, int]:
+    """Seconds for one n-token prefill and allocator growth in bytes."""
+    import time
+
+    long = ids[:1].repeat(1, n // ids.shape[1] + 1)[:, :n]
+    kwargs = _long_kwargs(model)
     with torch.inference_mode():
         if dev.type == "mps":
             torch.mps.empty_cache()
@@ -284,6 +291,92 @@ def _timed_long(model, dev, ids, n) -> tuple[float, int]:
     if dev.type == "mps":
         torch.mps.empty_cache()
     return seconds, grown
+
+
+def _family(model, settings, sample):
+    from .kernel_chooser import measure_family
+
+    return measure_family(model, settings, lambda m: str(m.config._attn_implementation), _set, sample)
+
+
+def _perf_path(key, choice):
+    import hashlib
+
+    digest = hashlib.sha256(f"{key}|{choice}".encode()).hexdigest()
+    return _cache_file().parent / "attention-performance" / f"{digest}.json"
+
+
+def _perf_metrics(model, key, choice, *, short=None, long=None, reference=None, ids=None, n=None):
+    """Attach a shared receipt. Old cache hits have no phase timings."""
+    import json
+
+    model._bistro_attention_perf = None
+    path = _perf_path(key, choice)
+    if short is None:
+        try:
+            model._bistro_attention_perf = json.loads(path.read_text())
+        except (OSError, ValueError):
+            pass
+        return
+    if choice not in short or reference not in short:
+        return
+    try:
+        from .kernel_chooser import phase_accounts
+        from .perf import machine, workload
+        from .tuner import _atomic_write_bytes
+
+        p = next(model.parameters())
+        dev, dtype = p.device.type, str(p.dtype).removeprefix("torch.")
+        facts = machine.load(dev, _cache_file().parent)
+        stats = workload.torch_checkpoint(model, {"format": "full"}, dev, dtype)
+        length = min(256, ids.shape[1] * max(1, 256 // ids.shape[1]))
+        syncs = int(dev in ("mps", "cuda"))
+        prefill = workload.checkpoint(*stats, phase="prefill", tokens=length, context=0,
+                                      precision=dtype, syncs=syncs, sync_kind="queue_fence",
+                                      write_cache=bool(getattr(model.config, "use_cache", True)))
+        shared = [("Short prefill", "prefill", length, 0, "Warm synchronized forward", prefill,
+                   {"syncs": syncs, "target_passes": 1, "launched_tokens": length})]
+        if short[choice][1] > 0 and short[reference][1] > 0:
+            prompt = min(length, 32)
+            work = None
+            counts = {"syncs": syncs}
+            note = "Eight emitted tokens including prompt prefill"
+            if getattr(getattr(model, "generation_config", None), "use_cache", True):
+                stages = [
+                    workload.checkpoint(*stats, phase="prefill", tokens=prompt, context=0, precision=dtype,
+                                        output_rows=1, syncs=0),
+                    workload.checkpoint(*stats, phase="decode", tokens=7, context=prompt, precision=dtype,
+                                        syncs=syncs, sync_kind="queue_fence"),
+                ]
+                note = f"{prompt} prompt tokens and seven cached forward steps emit eight tokens"
+                work = {"phase": "decode", "tokens": 8, "stages": stages, "source": note}
+            shared.append(("Short generation", "decode", 8, 1, note, work, counts))
+        receipt = {"machine": facts, "label": choice, "reference": reference, "windows": {},
+                   "workloads": {}}
+        for label, phase, units, index, source, work, counts in shared:
+            receipt["workloads"][label] = work
+            receipt["windows"][label] = {
+                name: phase_accounts(dict(phase=phase, tokens=units, wall_s=short[arm][index], counts=counts,
+                                          source=source + ". Sync count covers the explicit end fence."),
+                                     work, facts)[phase]
+                for name, arm in (("before", reference), ("after", choice))
+            }
+        if long and n and choice in long and reference in long:
+            work = workload.checkpoint(*stats, phase="prefill", tokens=n, context=0, precision=dtype,
+                                       output_rows=_long_kwargs(model).get("logits_to_keep", n), write_cache=False,
+                                       syncs=syncs, sync_kind="queue_fence")
+            receipt["workloads"]["Long prefill"] = work
+            rec = receipt["windows"]["Long prefill"] = {}
+            for label, arm in (("before", reference), ("after", choice)):
+                rec[label] = phase_accounts(dict(phase="prefill", tokens=n, wall_s=long[arm][0],
+                                                  counts={"syncs": syncs, "target_passes": 1, "launched_tokens": n},
+                                                  source="One prefill with use_cache=False"), work, facts)["prefill"]
+                rec[label]["allocator_growth_bytes"] = long[arm][1]
+        model._bistro_attention_perf = receipt
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(path, json.dumps(receipt, allow_nan=False).encode())
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError, StopIteration):
+        pass
 
 
 def tune_v2(
@@ -312,6 +405,7 @@ def tune_v2(
 
     cfg = getattr(model, "config", None)
     cur = str(getattr(cfg, "_attn_implementation", "") or "")
+    model._bistro_attention_perf = None
     rep = {"was": cur or "model's own", "chose": cur or "model's own", "checked": {}, "why": "", "tuner": "v2"}
     if not cur or not hasattr(model, "set_attn_implementation") or cur.startswith(("flash", "paged")):
         rep["why"] = "the model has no switchable attention; it runs its own (remote eager functions get verified SDPA twins)"
@@ -345,6 +439,7 @@ def tune_v2(
                 profile=prof.name,
                 reselected=(existing.profile != prof),
             )
+            _perf_metrics(model, ev_key, chosen_rec.winner_id)
             return rep
     if reselect_only:
         rep["why"] = "no cached evidence available to reselect"
@@ -433,9 +528,8 @@ def tune_v2(
         # Time reference + all observed (finite) candidates so strict->relaxed reselect has timings too
         timed_targets = list(dict.fromkeys([*ok_impls, *[k for k, o in observations.items() if o.layout_match and o.nonfinite_exact]]))
         short_ms: dict[str, float] = {}
-        for impl in timed_targets:
-            _set(model, impl)
-            pre, dec = _timed(model, dev, ids, pad_id)
+        short = _family(model, timed_targets, lambda _: _timed(model, dev, ids, pad_id))
+        for impl, (pre, dec) in short.items():
             prefill_times[impl] = pre
             short_ms[impl] = (pre + dec) * 1e3
             rep["checked"][impl] = rep["checked"].get(impl, "reference") + f" · {short_ms[impl]:.0f} ms"
@@ -447,14 +541,16 @@ def tune_v2(
             while n >= 512 and max(prefill_times.values()) * (n / 256.0) * len(timed_targets) > remaining_s:
                 n //= 2
             if n >= 512:
-                for impl in timed_targets:
+                def sample(impl):
                     if time.perf_counter() - t_start >= budget_s:
-                        break
-                    _set(model, impl)
+                        return None
                     try:
-                        long_res[impl] = _timed_long(model, dev, ids, n)
+                        return _timed_long(model, dev, ids, n)
                     except Exception as exc:
                         rep["checked"][impl] += f" · {n} tokens failed ({type(exc).__name__})"
+                        return None
+                long_res = {impl: result for impl, result in _family(model, timed_targets, sample).items()
+                            if result is not None}
                 for k, (sec, grown) in long_res.items():
                     rep["checked"][k] += f" · {n} tokens {sec * 1e3:.0f} ms" + (f", +{grown >> 20} MB" if grown else "")
                 if long_res:
@@ -496,6 +592,8 @@ def tune_v2(
             profile=prof.name,
             evidence_digest=choice.evidence_digest,
         )
+        _perf_metrics(model, ev_key, choice.winner_id, short=short, long=long_res, n=rep.get("long_tokens"),
+                      reference=ref_name, ids=ids)
     except Exception as e:
         _set(model, cur)
         rep["why"] = f"tuning skipped ({type(e).__name__}: {str(e)[:120]})"
@@ -518,6 +616,7 @@ def tune(model, tok=None, key: str = "") -> dict:
         return tune_v2(model, tok=tok, key=key, profile=prof)
     cfg = getattr(model, "config", None)
     cur = str(getattr(cfg, "_attn_implementation", "") or "")
+    model._bistro_attention_perf = None
     rep = {"was": cur or "model's own", "chose": cur or "model's own", "checked": {}, "why": ""}
     if not cur or not hasattr(model, "set_attn_implementation") or cur.startswith(("flash", "paged")):
         rep["why"] = "the model has no switchable attention; it runs its own (remote eager functions get verified SDPA twins)"
@@ -532,6 +631,7 @@ def tune(model, tok=None, key: str = "") -> dict:
     hit = _cache().get(key)
     if hit and (hit == cur or _set(model, hit)):
         rep.update(chose=hit, why="cached measurement")
+        _perf_metrics(model, key, hit)
         return rep
     was_training = model.training
     model.eval()
@@ -580,23 +680,25 @@ def tune(model, tok=None, key: str = "") -> dict:
             rep["checked"][impl] = f"KL {float(kl.mean()):.3f}" + ("" if good else " ✗")
             if good:
                 ok[impl] = 0.0
+        short, long = None, {}
         if len(ok) > 1:
+            from .kernel_chooser import pick_latency
+
             prefill = {}
-            for impl in ok:
-                _set(model, impl)
-                prefill[impl], dec = _timed(model, dev, ids, pad_id)
+            short = _family(model, ok, lambda _: _timed(model, dev, ids, pad_id))
+            for impl, (prefill[impl], dec) in short.items():
                 ok[impl] = prefill[impl] + dec
             rep["checked"].update({k: rep["checked"].get(k, "reference") + f" · {v * 1e3:.0f} ms" for k, v in ok.items()})
             score = dict(ok)
             n = _long_length(model, max(prefill.values()), len(ok))
             if n:
-                long = {}
-                for impl in ok:
-                    _set(model, impl)
+                def sample(impl):
                     try:
-                        long[impl] = _timed_long(model, dev, ids, n)
+                        return _timed_long(model, dev, ids, n)
                     except Exception as exc:   # out of memory at n tokens is itself the answer
                         rep["checked"][impl] += f" · {n} tokens failed ({type(exc).__name__})"
+                        return None
+                long = {impl: result for impl, result in _family(model, ok, sample).items() if result is not None}
                 for k, (sec, grown) in long.items():
                     rep["checked"][k] += f" · {n} tokens {sec * 1e3:.0f} ms" + (f", +{grown >> 20} MB" if grown else "")
                 if long:
@@ -604,15 +706,16 @@ def tune(model, tok=None, key: str = "") -> dict:
                     # more than twice the smallest allocator growth (plus 128 MB) grows with the square of the context
                     score = {k: sec for k, (sec, grown) in long.items() if grown <= 2 * least + (128 << 20)}
                     rep["long_tokens"] = n
-            fast = min(score.values())
-            near = [k for k in score if score[k] <= fast * 1.05]
             # within timing noise: `bistro` (also serves attention weights), then `sdpa`, then the fastest
-            best = next((k for k in (NAME, "sdpa") if k in near), None) or min(near, key=score.get)
+            best = pick_latency(score, (NAME, "sdpa"))
         else:
             best = ref_name
         _set(model, best)
         rep.update(chose=best, why="fastest that matches eager" if ref_name == "eager" else f"fastest that matches {cur}")
         _remember(key, best)
+        if short:
+            _perf_metrics(model, key, best, short=short, long=long, n=rep.get("long_tokens"),
+                          reference=ref_name, ids=ids)
     except Exception as e:
         _set(model, cur)
         rep["why"] = f"tuning skipped ({type(e).__name__}: {str(e)[:120]})"

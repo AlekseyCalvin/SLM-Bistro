@@ -117,6 +117,7 @@ def block_kinds(model, ids: torch.Tensor) -> list:
     if key not in _KINDS:
         blocks = locate(model).blocks
         kinds = [None] * len(blocks)
+        dev = next((p.device for p in unwrap(model).parameters()), ids.device)
 
         def rec(i):
             def hook(mod, args, out):
@@ -124,7 +125,7 @@ def block_kinds(model, ids: torch.Tensor) -> list:
             return hook
         hs = [b.register_forward_hook(rec(i)) for i, b in enumerate(blocks)]
         try:
-            model(input_ids=ids[:, -8:], use_cache=False)
+            model(input_ids=ids[:, -8:].to(dev), use_cache=False)
         finally:
             for h in hs:
                 h.remove()
@@ -173,7 +174,8 @@ def pick_skip(model, tok_ids: torch.Tensor, f: float, mode: str) -> list[int]:
     if key in _SKIP_CACHE:
         return _SKIP_CACHE[key]
     pats = _skip_patterns(L, f)
-    ids = tok_ids[:, -48:]
+    dev = next((p.device for p in unwrap(model).parameters()), tok_ids.device)
+    ids = tok_ids[:, -48:].to(dev)
     if ids.shape[1] < 8:
         _SKIP_CACHE[key] = pats["even"]
         return pats["even"]
@@ -204,15 +206,18 @@ def _target_scheme(model) -> str | None:
     return None
 
 
-def _load_draft(repo: str, token: str | None, dtype: torch.dtype, scheme: str | None = None):
-    key = f"{repo}|{dtype}|{scheme}"
+def _load_draft(repo: str, token: str | None, dtype: torch.dtype, scheme: str | None = None, device: torch.device | str | None = None):
+    dev_key = str(torch.device(device)) if device is not None else "cpu"
+    key = f"{repo}|{dtype}|{scheme}|{dev_key}"
     if key in _DRAFTS:
         return _DRAFTS[key]
     from transformers import AutoModelForCausalLM, AutoTokenizer
     _DRAFTS.clear()
-    log_space("SPEC", f"Loading draft model `{repo}` ({str(dtype)[6:]}{' · ' + scheme if scheme else ''})")
+    log_space("SPEC", f"Loading draft model `{repo}` ({str(dtype)[6:]}{' · ' + scheme if scheme else ''}{' · ' + dev_key if dev_key != 'cpu' else ''})")
     m = AutoModelForCausalLM.from_pretrained(repo, dtype=dtype, token=token, trust_remote_code=True).eval()
-    if scheme == "dynamic_int8":
+    if dev_key != "cpu":
+        m = m.to(device)
+    elif scheme == "dynamic_int8":
         from .cpu_kernels import dynamic_int8_inplace
         dynamic_int8_inplace(m)
     elif scheme == "dynamic_fp16":
@@ -243,7 +248,10 @@ def _lin(x, m):
     q = m.__dict__.get("_q")
     if q is not None:
         return q(x[None]).squeeze(0) if x.dim() == 1 else q(x)
-    return F.linear(x, m.weight, getattr(m, "bias", None))
+    w = m.weight
+    if x.device != w.device or x.dtype != w.dtype:
+        x = x.to(device=w.device, dtype=w.dtype)
+    return F.linear(x, w, getattr(m, "bias", None)).float()
 
 
 def _quantize_tree(root: nn.Module, scheme: str) -> int:
@@ -358,17 +366,37 @@ class BlockDrafter:
                 raise ValueError(f"`{repo}` has no safetensors for variant `{variant}`")
         else:
             shards = [f for f in files if f.endswith(".safetensors") and "/" not in f and not re.search(r"_v\d+\.safetensors$", f)]
+        tgt = unwrap(target)
+        emb = tgt.get_input_embeddings()
+        first_fp = next((p for p in tgt.parameters() if p.is_floating_point()), None)
+        first_p = first_fp if first_fp is not None else next(tgt.parameters(), None)
+        if emb is not None and hasattr(emb, "qweight"):
+            dev = emb.qweight.device
+            out_dt = getattr(emb, "out_dtype", None)
+            tgt_dt = (out_dt if isinstance(out_dt, torch.dtype) and out_dt.is_floating_point
+                      else (first_fp.dtype if first_fp is not None else torch.float32))
+        elif emb is not None and "weight" in getattr(emb, "_parameters", {}):
+            ew = emb._parameters["weight"]
+            dev = ew.device if ew is not None else (first_p.device if first_p is not None else torch.device("cpu"))
+            tgt_dt = (ew.dtype if (ew is not None and ew.is_floating_point())
+                      else (first_fp.dtype if first_fp is not None else torch.float32))
+        else:
+            dev = first_p.device if first_p is not None else torch.device("cpu")
+            tgt_dt = first_fp.dtype if first_fp is not None else torch.float32
+        draft_dt = torch.float32 if dev.type == "cpu" else tgt_dt
+        self.device = dev
+        self.dtype = draft_dt
         sd = {}
         for f in shards:
             sd.update(load_file(hf_hub_download(repo, f, token=token)))
-        sd = {k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+        sd = {k: (v.to(device=dev, dtype=draft_dt) if v.is_floating_point() else v.to(device=dev)) for k, v in sd.items()}
         self.w = _tree(sd)
         tgt_scheme = _target_scheme(target)
-        if next(iter(sd.values())).device.type == "cpu":
+        if dev.type == "cpu":
             scheme = "dynamic_int8" if tgt_scheme == "dynamic_int8" else "dynamic_fp16"
             self.quant = f"{scheme} ({_quantize_tree(self.w, scheme)} matrices)"
         else:
-            self.quant = "float32"
+            self.quant = str(draft_dt).replace("torch.", "")
         self.n_layers = len(self.w.layers._modules)
         self.dflare = "layer_fusion_weights" in sd
         self.conv = "layers.0.attention_conv.base_kernel" in sd
@@ -377,8 +405,6 @@ class BlockDrafter:
         self.conf = "confidence_head.proj.weight" in sd
         self.qk_norm = "layers.0.self_attn.q_norm.weight" in sd
         # verifier-owned weights the checkpoint omits: raw input embedding and the LM head
-        tgt = unwrap(target)
-        emb = tgt.get_input_embeddings()
         self.embed_w = sd["embed_tokens.weight"] if "embed_tokens.weight" in sd else emb.weight
         self.head = None if "lm_head.weight" in sd else tgt.get_output_embeddings()
         self.d2t = None
@@ -386,10 +412,10 @@ class BlockDrafter:
             ids = torch.nonzero(sd["t2d"].bool()).squeeze(-1)
             d2t = sd["d2t"].long()
             # speculators stores offsets (target = draft + d2t); accept direct ids too
-            self.d2t = d2t if torch.equal(d2t, ids) else torch.arange(len(d2t)) + d2t
+            self.d2t = d2t if torch.equal(d2t, ids) else torch.arange(len(d2t), device=dev) + d2t
         half = int(c.hd * c.partial) // 2 * 2
         self.rot = half
-        inv = 1.0 / (c.theta ** (torch.arange(0, half, 2, dtype=torch.float32) / max(1, half)))
+        inv = 1.0 / (c.theta ** (torch.arange(0, half, 2, dtype=torch.float32, device=dev) / max(1, half)))
         self.inv_freq = inv / (c.rope_factor if c.rope_type == "linear" else 1.0)
         self.offset = -1 if c.convention == "hf" else 0     # aux id → block output index
         self.calib: dict[int, int] = {}
@@ -442,7 +468,7 @@ class BlockDrafter:
     def context_kv(self, feats: list[torch.Tensor], pos0: int) -> tuple[list, list]:
         ks, vs = [], []
         n = feats[0].shape[0]
-        pos = torch.arange(pos0, pos0 + n)
+        pos = torch.arange(pos0, pos0 + n, device=feats[0].device)
         for i in range(self.n_layers):
             a = self.w.layers._modules[str(i)].self_attn
             kp = a._modules.get("k_proj_target") or a.k_proj
@@ -472,10 +498,10 @@ class BlockDrafter:
         K = conv.base_kernel.shape[1]
         flat = h.view(B, G, g)
         out = torch.zeros_like(flat)
-        pos = torch.arange(B)
+        pos = torch.arange(B, device=h.device)
         for t in range(K):
             sh = flat if t == 0 else torch.cat([flat.new_zeros(t, G, g), flat[:-t]], dim=0)
-            coef = conv.base_kernel[which, t].view(1, G, g) + delta[:, t, :, None]
+            coef = conv.base_kernel[which, t].float().view(1, G, g) + delta[:, t, :, None]
             out = out + sh * coef * (pos >= t).view(-1, 1, 1)
         return out.view(B, H)
 
@@ -489,10 +515,10 @@ class BlockDrafter:
     def _forward_block(self, ids: list[int], P: int, ctx_k: list, ctx_v: list) -> torch.Tensor:
         c, w = self.c, self.w
         B = len(ids)
-        x = F.embedding(torch.tensor(ids), self.embed_w).float()
-        pos = torch.arange(P, P + B)
+        x = F.embedding(torch.tensor(ids, device=self.embed_w.device), self.embed_w).float()
+        pos = torch.arange(P, P + B, device=x.device)
         n_ctx = ctx_k[0].shape[0] if ctx_k else 0
-        ctx_pos = torch.arange(n_ctx)
+        ctx_pos = torch.arange(n_ctx, device=x.device)
         for i in range(self.n_layers):
             L = w.layers._modules[str(i)]
             a = L.self_attn
@@ -507,10 +533,11 @@ class BlockDrafter:
             vb = _lin(h, a.v_proj).view(B, c.nkv, c.hd).float()
             K = torch.cat([ctx_k[i], kb]) if n_ctx else kb
             V = torch.cat([ctx_v[i], vb]) if n_ctx else vb
-            m_ctx = torch.ones(B, n_ctx, dtype=torch.bool)
+            m_ctx = torch.ones(B, n_ctx, dtype=torch.bool, device=x.device)
             if sliding:
                 m_ctx = (ctx_pos >= P - int(c.window)).expand(B, n_ctx)
-            m_blk = torch.ones(B, B, dtype=torch.bool) if (not sliding or c.noncausal) else torch.ones(B, B, dtype=torch.bool).tril()
+            m_blk = (torch.ones(B, B, dtype=torch.bool, device=x.device) if (not sliding or c.noncausal)
+                     else torch.ones(B, B, dtype=torch.bool, device=x.device).tril())
             mask = torch.cat([m_ctx, m_blk], dim=1)
             rep = c.nq // c.nkv
             Kh = K.transpose(0, 1).repeat_interleave(rep, 0)
@@ -705,7 +732,7 @@ def _processors(kw: dict, eos: list[int], n_prompt: int):
     min_new = int(kw.get("min_new_tokens") or 0)
 
     def run(seq: list[int], logits: torch.Tensor) -> torch.Tensor:
-        ids = torch.tensor([seq])
+        ids = torch.tensor([seq], device=logits.device)
         s = logits.float()[None]
         if len(seq) - n_prompt < min_new and eos:
             s[0, eos] = -float("inf")
@@ -719,7 +746,9 @@ def _processors(kw: dict, eos: list[int], n_prompt: int):
 def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> None:
     """Draft-and-verify loop for DFlash-family drafters; streams through `kw['streamer']`."""
     streamer = kw.get("streamer")
-    ids = kw["input_ids"]
+    dev = next((p.device for p in unwrap(model).parameters()), kw["input_ids"].device)
+    ids = kw["input_ids"].to(dev)
+    attn_mask = kw["attention_mask"].to(dev) if kw.get("attention_mask") is not None else None
     prompt = ids[0].tolist()
     eos = kw.get("eos_token_id")
     eos = [eos] if isinstance(eos, int) else list(eos or [])
@@ -739,18 +768,18 @@ def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> 
             streamer.put(ids.cpu())
         enc_kw = {}
         if enc_dec:
-            enc_out = model.get_encoder()(input_ids=ids, attention_mask=kw.get("attention_mask"))
+            enc_out = model.get_encoder()(input_ids=ids, attention_mask=attn_mask)
             gc_, cfg = model.generation_config, model.config
             start = next((v for v in (getattr(gc_, "decoder_start_token_id", None), getattr(cfg, "decoder_start_token_id", None),
                                       getattr(getattr(cfg, "decoder", None), "bos_token_id", None), getattr(gc_, "bos_token_id", None),
                                       getattr(gc_, "pad_token_id", None)) if v is not None), 0)
             start = start[0] if isinstance(start, (list, tuple)) else start
-            enc_kw = {"encoder_outputs": enc_out, "attention_mask": kw.get("attention_mask")}
+            enc_kw = {"encoder_outputs": enc_out, "attention_mask": attn_mask}
             seq = [int(start)]
-            out = model(decoder_input_ids=torch.tensor([seq]), use_cache=True, **enc_kw)
+            out = model(decoder_input_ids=torch.tensor([seq], device=dev), use_cache=True, **enc_kw)
         else:
             seq = list(prompt)
-            out = model(input_ids=ids, attention_mask=kw.get("attention_mask"), use_cache=True)
+            out = model(input_ids=ids, attention_mask=attn_mask, use_cache=True)
         cache = out.past_key_values
         stats.passes += 1
         auxes = {off: cap.stack(v) for off, v in idx_for.items()}
@@ -789,7 +818,7 @@ def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> 
             emit(new)
             seq += new
             n_out += len(new)
-            if hit is not None or n_out >= max_new or any(bool(s(torch.tensor([seq]), None)) for s in stops):
+            if hit is not None or n_out >= max_new or any(bool(s(torch.tensor([seq], device=dev), None)) for s in stops):
                 break
             anchor, P = seq[-1], len(seq) - 1
             k = max(1, min(k_cap, max_new - n_out - 1, drafter.c.block - (0 if drafter.c.sfa else 1)))
@@ -801,9 +830,9 @@ def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> 
             snap = copy.deepcopy(cache) if not crop_ok else None
             t2 = time.perf_counter()
             if enc_dec:
-                out = model(decoder_input_ids=torch.tensor([block]), past_key_values=cache, use_cache=True, **enc_kw)
+                out = model(decoder_input_ids=torch.tensor([block], device=dev), past_key_values=cache, use_cache=True, **enc_kw)
             else:
-                out = model(input_ids=torch.tensor([block]), past_key_values=cache, use_cache=True)
+                out = model(input_ids=torch.tensor([block], device=dev), past_key_values=cache, use_cache=True)
             cache = out.past_key_values
             stats.passes += 1
             t3 = time.perf_counter()
@@ -817,7 +846,7 @@ def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> 
                 lg = proc(hist, logits[j])
                 if sample:
                     p = torch.softmax(lg, -1)
-                    if torch.rand(()) < p[d]:
+                    if torch.rand((), device=logits.device) < p[d]:
                         acc += 1
                         hist.append(d)
                         continue
@@ -848,9 +877,9 @@ def block_generate(model, drafter: BlockDrafter, kw: dict, stats: SpecStats) -> 
                         pend = valid
                     else:  # a long run of rejections: commit the prefix rather than grow every block
                         if enc_dec:
-                            out = model(decoder_input_ids=torch.tensor([valid]), past_key_values=cache, use_cache=True, **enc_kw)
+                            out = model(decoder_input_ids=torch.tensor([valid], device=dev), past_key_values=cache, use_cache=True, **enc_kw)
                         else:
-                            out = model(input_ids=torch.tensor([valid]), past_key_values=cache, use_cache=True)
+                            out = model(input_ids=torch.tensor([valid], device=dev), past_key_values=cache, use_cache=True)
                         cache = out.past_key_values
                         stats.passes += 1
                         stats.t_fix += time.perf_counter() - t3
@@ -893,8 +922,11 @@ def prepare(bundle, gen_kwargs: dict, token: str | None = None):
         LAST.note = ""
         return lambda **kw: block_generate(model, d, kw, LAST)
     if mode == "draft model":
-        dt = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.float32)
-        dm, dtok = _load_draft(ACCEL.spec_repo, token, dt if dt != torch.float16 else torch.float32, _target_scheme(model))
+        p = next((x for x in model.parameters() if x.is_floating_point()), None)
+        dt = p.dtype if p is not None else torch.float32
+        dev = p.device if p is not None else torch.device("cpu")
+        draft_dt = dt if (dev.type != "cpu" or dt != torch.float16) else torch.float32
+        dm, dtok = _load_draft(ACCEL.spec_repo, token, draft_dt, _target_scheme(model), device=dev)
         gen_kwargs["assistant_model"] = assistant = dm
         if not _same_vocab(bundle.tokenizer, dtok):
             gen_kwargs["tokenizer"] = bundle.tokenizer

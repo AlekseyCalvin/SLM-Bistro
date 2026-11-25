@@ -802,3 +802,53 @@ with spreads under 2 tok/s, where the single pass above reads 1,489 against 1,79
 v1 read 936 against 1,995. Unpacking the cache costs 0.2 of 6.7 ms per 8K attention call (synthetic, bf16), and v2
 holds 97% of fp16's attention speed from 1K to 8K. The MPS tuner chooses `fused_k8v4_v2` for every synthetic decode
 shape under its strict profile.
+
+## MoE expert cache router-sync optimization · 2026-11-24
+
+Paired interleaved comparisons against the `37c4613` baseline on the 16 GB Apple M3 (`tests/gpu/neon_m1_a1a2_expert_pool.py`,
+receipts `tests/gpu/neon_n3_{olmoe,ling}_v4_results.json`, `neon_n3_*_v5_*.json`, and `neon_n3_*_v6_*.json`). Models:
+`mlx-community/OLMoE-1B-7B-0125-Instruct-4bit` (16 MoE layers, 64 experts, top-8, resident 113.1 tok/s) and
+`rapid-mlx/Ling-3.0-tiny-MLX-4bit` (hybrid `bailing_hybrid`: 23 MoE layers, 128 experts, top-8, 18 linear-attention
+`ArraysCache` + 6 KV layers, resident 83.2 tok/s). Each arm loads fresh, runs a 16-token untimed warm lead (or full
+Turn 1 warm-up for all-hit), and times 40 greedy decode tokens in Latin-square balanced order under
+`perf.measurement.Measurement` (`looks=(9, 12, 15)`, extended to `(9, 12, 15, 20, 25, 30)` for the noisy OLMoE `off`
+parity rows, `relative_width=0.10`, `error=0.05`, stopping when `Measurement.decide` leaves `open`: `above` if `low > 1`,
+`below` if `high < 1`, `equal` if resolved and spanning 1).
+
+**Correctness (`oracle_failures=[]` across all v4, v5, and v6 runs):**
+- Every timed decode across every slot budget (`all-hit`, `32`, `16`, `8`), cache mode (`legacy`, `pooled`), and flag
+  profile matched resident greedy tokens identically.
+- Grouped prefill (`< 64` total pairs and `>= 64` pairs with `< 64`-pair subgroups) had max logit diff `0.0` in all six
+  modes; Ling's forced-rejection hybrid rollback matched plain resident decode bit-for-bit (`ArraysCache` max diff `0.0`
+  over 18 layers); pooled prompt-lookup drafts replayed identically against the resident model on both models.
+
+**Paired ratios vs `37c4613`** (`cand_tps / base_tps`, median `[low, high]`):
+
+| Model · cache · slots | Profile | Decision | Median [interval] | n | Base → Cand tok/s | Syncs/tok | Receipt |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| OLMoE · legacy · all-hit (64) | `default` / `sync_only` | **above** ×2 | **2.555 [1.328, 3.527]** · **1.614 [1.450, 4.035]** | 9 / 9 | 32.5→95.3 · 44.8→100.8 | 16.0 → 1.0 | v6 / v5 |
+| Ling · legacy · all-hit (128) | `default` / `sync_only` | **above** ×2 | **1.593 [1.167, 4.930]** · **1.621 [1.600, 1.828]** | 9 / 9 | 44.4→76.8 · 52.0→84.2 | 23.0 → 1.0 | v6 / v5 |
+| OLMoE · pooled · all-hit (64) | `sync_only` / `default`† | above / equal | 1.041 [1.021, 1.081] · 1.040 [0.984, 1.062] | 9 / 9 | 104.2→108.4 · 106.7→110.9 | 1.07 → 1.0 | v5 / v6 |
+| Ling · pooled · all-hit (128) | `sync_only` / `default`† | above / open | 1.047 [1.036, 1.471] · 0.929 [0.785, 1.090] | 9 / 15 | 80.0→83.7 · 74.3→69.9 | 1.05 → 1.0 | v5 / v6 |
+| OLMoE · legacy · all-hit (64) | `off` | above | 1.103 [1.002, 3.007] | 9 | 44.8 → 75.1 | 16.0 → 16.0 | v5 (`v4`: equal 1.004) |
+| OLMoE · pooled · all-hit (64) | `off` | equal | 0.999 [0.984, 1.047] | 9 | 104.2 → 104.2 | 1.07 → 1.07 | v5 |
+| OLMoE · legacy · 32 / 16 / 8 | `off` | equal ×3 | 0.988 [0.890, 1.036] · 0.996 · 1.031 | 30 / 15 / 9 | 25.9 · 20.4 · 19.9 | 16.0 → 16.0 | v6 / v4 / v4 |
+| OLMoE · pooled · 32 / 16 / 8 | `off` | equal ×3 | 1.000 [0.918, 1.045] · 1.009 [0.908, 1.068] · 0.971 | 25 / 20 / 15 | 30.8 · 21.8 · 19.2 | 16.0 → 16.0 | v6 / v6 / v5 |
+| Ling · legacy · all-hit (128) | `off` | above | 1.010 [1.001, 1.096] | 12 | 52.1 → 52.6 | 23.0 → 23.0 | v5 |
+| Ling · pooled · all-hit (128) | `off` | equal | 1.000 [0.956, 1.053] | 9 | 80.0 → 80.3 | 1.05 → 1.05 | v5 |
+| Ling · legacy · 32 / 16 / 8 | `off` | equal ×3 | 1.001 · 0.962 · 1.032 | 15 / 12 / 9 | 32.6 · 16.6 · 13.5 | 23.0 → 23.0 | v5 / v5 / v4 |
+| Ling · pooled · 32 / 16 / 8 | `off` | equal ×3 | 1.004 · 1.009 · 0.993 | 9 / 12 / 15 | 30.7 · 22.9 · 14.8 | 23.0 → 23.0 | v5 / v5 / v4 |
+| OLMoE · legacy · 32 / 16 | `both` | **above** ×2 | **1.445 [1.293, 1.974]** · **1.429 [1.299, 1.545]** | 9 / 12 | 23.6→33.2 · 20.5→29.7 | 16.0 → 16.0 | v5 / v4 |
+| OLMoE · legacy · 16 | `sync_only` | equal | 1.013 [0.937, 1.079] | 12 | 20.5 → 20.9 | 16.0 → 16.0 | v4 |
+| Ling · legacy · 32 | `both` | **below** | **0.562 [0.527, 0.934]** | 9 | 33.1 → 18.3 | 23.0 → 23.0 | v6 |
+| Ling · legacy · 16 / 8 | `both` | **above** ×2 | **1.118 [1.006, 1.332]** · **1.371 [1.314, 1.419]** | 12 / 15 | 16.8→19.0 · 13.6→18.9 | 23.0 → 23.0 | v6 / v4 |
+| Ling · legacy · 8 | `sync_only` | equal | 1.048 [0.966, 1.127] | 12 | 13.6 → 14.1 | 23.0 → 23.0 | v4 |
+| Ling · pooled · 8 | `sync_only` / `both` | **above** ×2 | **1.045 [1.005, 1.099]** · **1.154 [1.085, 1.182]** | 9 / 9 | 14.8→15.4 · 14.8→17.1 | 23.0 → 23.0 | v4 |
+| Ling · pooled · 32 | `both` | **below** | **0.663 [0.554, 0.946]** | 15 | 28.5 → 18.9 | 23.0 → 23.0 | v4 |
+
+†In v6, `default` briefly enabled `sync_opt` for both cache modes on all-hit; those two pooled rows decided the final legacy-only default below.
+
+**Final load-time default:**
+- **Flags-off parity holds everywhere:** every `off` row across both models, both cache modes, and all four slot budgets (`all-hit`, `32`, `16`, `8`) is decided `equal` or `above` against `37c4613`.
+- **`sync_opt` defaults ON only in `legacy` mode when every routed expert fits (`cap >= E`):** across v4, v5, and v6, legacy all-hit is consistently decided `above` (`1.59–2.56×`, dropping `16`/`23` router syncs/tok to `1.0`). In `pooled` mode, `37c4613` already uses `W = L` windows (`1.05–1.07` syncs/tok), and v6 showed no decided gain (`equal` `1.040 [0.984, 1.062]` on OLMoE; `open` `0.929 [0.785, 1.090]` on Ling after `below` in v4 and `above` in v5), so `pooled` stays off unless `BISTRO_MOE_SYNC_OPT=1` is set.
+- **`async_overlap` defaults OFF everywhere:** `both` is decidedly `below` on Ling at 32 slots in both `pooled` (`0.663 [0.554, 0.946]`, v4) and `legacy` (`0.562 [0.527, 0.934]`, v6), where splitting 23 fused GLA+MoE command buffers into 46 via `mx.async_eval` costs more than 32-slot I/O can overlap. Explicit `BISTRO_MOE_SYNC_OPT` / `BISTRO_MOE_ASYNC_OVERLAP` values always override.

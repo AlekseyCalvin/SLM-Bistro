@@ -36,7 +36,10 @@ from .headroom import log_space
 
 MB, GB = 1 << 20, 1 << 30
 CHUNK = 8 << 20                     # one preadv per 8 MB, so a block's reads spread over the pool
-IO = cf.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4), thread_name_prefix="bistro-io")   # 21 GB/s from the file cache with 8 on an M3, 16 with 4
+_NCPU = os.cpu_count() or 4
+IO = cf.ThreadPoolExecutor(max_workers=min(8, _NCPU), thread_name_prefix="bistro-io")   # 21 GB/s from the file cache with 8 on an M3, 16 with 4
+IO_DEMAND = cf.ThreadPoolExecutor(max_workers=min(8, _NCPU), thread_name_prefix="bistro-exp-io")
+IO_PREFETCH = cf.ThreadPoolExecutor(max_workers=min(8, _NCPU), thread_name_prefix="bistro-exp-pf")
 LCP_BASE, LCP_DECAY = 0.25, 128.0   # mlx-moe's LCP constants
 DRAFT_MIN_P = 0.3                   # a resident-layer draft stops at a token below this probability
 PROBE = ("The history of science shows how careful measurement, open debate and simple models together explain the "
@@ -100,12 +103,53 @@ def _pread(fd: int, mv: memoryview, off: int) -> int:
     return got
 
 
+def _pread_batch(items: list[tuple[int, memoryview, int]]) -> int:
+    """Read all tensor slices of one expert inside ONE worker task (9x fewer ThreadPoolExecutor futures)."""
+    tot = 0
+    for fd, mv, off in items:
+        got = 0
+        n_bytes = len(mv)
+        while got < n_bytes:
+            n = os.preadv(fd, [mv[got:]], off + got)
+            if n <= 0:
+                raise OSError(f"short read at byte {off + got}")
+            got += n
+        tot += got
+    return tot
+
+
 def read_async(jobs) -> list[cf.Future]:
     """jobs: (writable byte view, fd, file offset). The GIL is released during each read."""
     futs = []
     for mv, fd, off in jobs:
         for a in range(0, len(mv), CHUNK):
             futs.append(IO.submit(_pread, fd, mv[a:a + CHUNK], off + a))
+    return futs
+
+
+def read_expert_async(jobs, *, prefetch: bool = False) -> list[cf.Future]:
+    """Submit per-projection batched futures (e.g. 3 parallel futures for gate/up/down weight+scales+biases)
+    on the 8-worker demand or prefetch pool (preserves 21 GB/s page-cache bandwidth while cutting futures 3x)."""
+    if not jobs:
+        return []
+    groups = jobs if isinstance(jobs[0], list) else [jobs]
+    pool = IO_PREFETCH if prefetch else IO_DEMAND
+    futs: list[cf.Future] = []
+    for grp in groups:
+        if not grp:
+            continue
+        batch: list[tuple[int, memoryview, int]] = []
+        for mv, fd, off in grp:
+            if len(mv) <= CHUNK:
+                batch.append((fd, mv, off))
+            else:
+                for a in range(0, len(mv), CHUNK):
+                    futs.append(pool.submit(_pread, fd, mv[a:a + CHUNK], off + a))
+        if len(batch) == 1:
+            fd0, mv0, off0 = batch[0]
+            futs.append(pool.submit(_pread, fd0, mv0, off0))
+        elif batch:
+            futs.append(pool.submit(_pread_batch, batch))
     return futs
 
 
@@ -585,6 +629,10 @@ class Experts:
         `experts.{e}.*` and are stacked on load)."""
         self.layer, self.E, self.cap, self.router = layer, E, cap, router
         self.srcs = srcs
+        proj_map: dict[str, list[str]] = {}
+        for n in srcs:
+            proj_map.setdefault(n.partition(".")[0], []).append(n)
+        self._proj_groups: list[list[str]] = list(proj_map.values())
         self.loc, self.row, self.rowshape, self.dt = {}, {}, {}, {}
         for n, s in srcs.items():
             if isinstance(s, list):
@@ -609,14 +657,30 @@ class Experts:
         self.hits = self.misses = self.prefetched = self.pf_used = 0
         self.read_bytes = 0
         self.prof: dict[str, float] | None = None
+        self._group: _LegacySpecGroup | None = None
+        self._local_idx: int = 0
+        self._is_last: bool = False
+        self._sync_opt: bool = False
+        self._last_had_cold_before_pf: bool = False
+
+    def _bump_lookup(self) -> None:
+        if self._group is not None:
+            self._group.lookup_version += 1
 
     def expert_bytes(self) -> int:
         return sum(self.row.values())
 
-    def _settle(self, need: set, *, track_read: bool = False):
+    def _settle(self, need: set | None, *, track_read: bool = False, drain_all: bool = False):
+        if not self.pending:
+            return
         prof = self.prof if track_read else None
+        changed = False
         for e, (s, futs) in list(self.pending.items()):
-            if prof is not None:
+            need_this = (need is not None and e in need)
+            all_done = all(f.done() for f in futs)
+            if not drain_all and self._sync_opt and not need_this and not all_done:
+                continue
+            if prof is not None and not all_done:
                 t0 = time.perf_counter()
                 wait(futs)
                 prof["read_s"] += time.perf_counter() - t0
@@ -624,8 +688,11 @@ class Experts:
                 wait(futs)
             if self.owner[s] == e:
                 self.lookup[e] = s
-                self.pf_used += e in need
+                changed = True
+                self.pf_used += bool(need_this)
             del self.pending[e]
+        if changed:
+            self._bump_lookup()
 
     def _victims(self, n: int, keep: set) -> list[int]:
         busy = {s for s, _ in self.pending.values()}
@@ -634,60 +701,88 @@ class Experts:
         pri = lambda s: -1.0 if self.owner[s] < 0 else self.freq[self.owner[s]] * LCP_BASE ** (age[self.owner[s]] / LCP_DECAY)
         return sorted(cand, key=pri)[:n]
 
-    def _load(self, e: int, s: int) -> list:
+    def _load(self, e: int, s: int, *, prefetch: bool = False) -> list:
         old = self.owner[s]
         if old >= 0:
             self.lookup[old] = -1
+            self._bump_lookup()
         self.owner[s] = e
         self.read_bytes += self.expert_bytes()
-        return read_async([(self.views[n][s * r:(s + 1) * r],) + self.loc[n][e] for n, r in self.row.items()])
+        if self._sync_opt:
+            groups = [
+                [(self.views[n][s * self.row[n]:(s + 1) * self.row[n]],) + self.loc[n][e] for n in grp]
+                for grp in self._proj_groups
+            ]
+            return read_expert_async(groups, prefetch=prefetch)
+        jobs = [(self.views[n][s * r:(s + 1) * r],) + self.loc[n][e] for n, r in self.row.items()]
+        return read_async(jobs)
 
-    def ensure(self, ids: np.ndarray, counts: np.ndarray | None = None, *, is_decode: bool = False):
+    def ensure_ready(self, ids: np.ndarray, *, is_decode: bool = False) -> list[int]:
+        """Critical-path settle & miss-load ONLY (allows GPU SwitchGLU launch before LCP/prefetch update)."""
         prof = self.prof if is_decode else None
         t_start = time.perf_counter() if prof is not None else 0.0
         r0 = prof["read_s"] if prof is not None else 0.0
-        need = set(int(e) for e in ids)
-        self._settle(need, track_read=is_decode)
+        need = set(int(e) for e in ids.tolist())
+        self._last_had_cold_before_pf = any(int(self.lookup[e]) < 0 for e in need)
+        self._settle(need, track_read=is_decode, drain_all=(not self._sync_opt))
         miss = [e for e in need if self.lookup[e] < 0]
         self.hits += len(need) - len(miss)
         self.misses += len(miss)
+        if miss and prof is not None:
+            prof["miss_layers"] = prof.get("miss_layers", 0.0) + 1.0
         if miss:
             slots = self._victims(len(miss), need)
+            if len(slots) < len(miss) and self.pending:
+                self._settle(need, track_read=is_decode, drain_all=True)
+                miss = [e for e in need if self.lookup[e] < 0]
+                slots = self._victims(len(miss), need)
             if prof is not None:
                 t_io = time.perf_counter()
                 futs = []
                 for e, s in zip(miss, slots):
-                    futs += self._load(e, s)
+                    futs += self._load(e, s, prefetch=False)
                 wait(futs)
                 prof["read_s"] += time.perf_counter() - t_io
             else:
                 futs = []
                 for e, s in zip(miss, slots):
-                    futs += self._load(e, s)
+                    futs += self._load(e, s, prefetch=False)
                 wait(futs)
             for e, s in zip(miss, slots):
                 self.lookup[e] = s
+            self._bump_lookup()
+        if prof is not None:
+            prof["plan_s"] += max(0.0, (time.perf_counter() - t_start) - (prof["read_s"] - r0))
+        return miss
+
+    def finalize_access(self, ids: np.ndarray, counts: np.ndarray | None = None, *, is_decode: bool = False) -> None:
+        prof = self.prof if is_decode else None
+        t0 = time.perf_counter() if prof is not None else 0.0
         self.step += 1
         idx = np.asarray(ids, np.int64)
         self.freq[idx] += 1 if counts is None else counts
         self.last[idx] = self.step
         if prof is not None:
-            prof["plan_s"] += max(0.0, (time.perf_counter() - t_start) - (prof["read_s"] - r0))
+            prof["plan_s"] += time.perf_counter() - t0
+
+    def ensure(self, ids: np.ndarray, counts: np.ndarray | None = None, *, is_decode: bool = False):
+        self.ensure_ready(ids, is_decode=is_decode)
+        self.finalize_access(ids, counts, is_decode=is_decode)
 
     def prefetch(self, ids: np.ndarray, *, is_decode: bool = False):
         prof = self.prof if is_decode else None
         t0 = time.perf_counter() if prof is not None else 0.0
-        cand = [int(e) for e in ids if self.lookup[int(e)] < 0 and int(e) not in self.pending]
+        cand = [int(e) for e in ids.tolist() if self.lookup[int(e)] < 0 and int(e) not in self.pending]
         if not cand:
             if prof is not None:
                 prof["plan_s"] += time.perf_counter() - t0
             return
-        victims = self._victims(len(cand), set(int(x) for x in ids))
+        victims = self._victims(len(cand), set(int(x) for x in ids.tolist()))
         if prof is not None:
             t1 = time.perf_counter()
             prof["plan_s"] += t1 - t0
         for e, s in zip(cand, victims):
-            self.pending[e] = (s, self._load(e, s))
+            self.pending[e] = (s, self._load(e, s, prefetch=True))
             self.prefetched += 1
         if prof is not None:
             prof["read_s"] += time.perf_counter() - t1
@@ -697,7 +792,7 @@ class Experts:
         cap = max(self.k or 1, min(self.E, int(cap)))
         if cap == self.cap:
             return
-        self._settle(set())
+        self._settle(set(), drain_all=True)
         held = [s for s in range(self.cap) if self.owner[s] >= 0]
         age = self.step - self.last
         held.sort(key=lambda s: -self.freq[self.owner[s]] * LCP_BASE ** (age[self.owner[s]] / LCP_DECAY))
@@ -716,6 +811,7 @@ class Experts:
             owner[j] = self.owner[s0]
             lookup[owner[j]] = j
         self.slots, self.views, self.owner, self.lookup, self.cap = slots, views, owner, lookup, cap
+        self._bump_lookup()
         sw.update(tree_unflatten(list(self.slots.items())))
 
     def stats(self) -> dict:
@@ -723,36 +819,436 @@ class Experts:
         return {"hit": self.hits / n if n else 0.0, "prefetched": self.prefetched, "pf_used": self.pf_used}
 
 
+class _LegacySpecGroup:
+    """Shared GPU-side slot lookup table + Per-Layer Speculative Skipping + Free Piggyback Miss-Check
+    coordinator for consecutive `Experts` layers in the legacy cache."""
+
+    def __init__(
+        self,
+        chain: list[Experts],
+        block_indices: list[int],
+        *,
+        sync_opt: bool = False,
+        async_overlap: bool | None = None,
+    ):
+        from . import expert_pool as EP
+
+        self.chain = chain
+        self.block_indices = block_indices
+        self.L = len(chain)
+        self.E = chain[0].E if chain else 0
+        self.sync_opt = bool(sync_opt)
+        self.all_fit = bool(self.sync_opt and chain and all(C.cap >= C.E for C in chain))
+        self.async_overlap = EP.async_overlap_enabled(async_overlap)
+        self.window_ctrl = EP.OptimisticWindowController(self.L, sync_opt=self.sync_opt, all_fit=self.all_fit)
+        self._sort_min = _sort_min()
+        self.lead2_gate = EP.HintGate()
+        self.lookup_version = 1
+        self._gpu_lookup_ver = 0
+        self._gpu_lookup = None
+        self._in_optimistic = False
+        self._in_replay = False
+        self._replay_known: tuple[int, np.ndarray] | None = None
+        self._win_joint_p: float = 1.0
+        self._piggyback_entry: tuple | None = None
+        self._win_entries: list[tuple] = []
+        self._win_traces: list[tuple] = []
+        self.prof: dict[str, float] | None = None
+        for li, C in enumerate(chain):
+            C._group = self
+            C._local_idx = li
+            C._sync_opt = self.sync_opt
+
+    def gpu_lookup(self):
+        if self._gpu_lookup is None or self._gpu_lookup_ver != self.lookup_version:
+            mat = np.stack([C.lookup.astype(np.int32, copy=False) for C in self.chain], axis=0)
+            self._gpu_lookup = mx.array(mat, dtype=mx.int32)
+            self._gpu_lookup_ver = self.lookup_version
+        return self._gpu_lookup
+
+    def harvest_layer(self, li: int, *, wait_all: bool = False, track_read: bool = False) -> bool:
+        C = self.chain[li]
+        if not C.pending:
+            return False
+        C._settle(None, track_read=track_read, drain_all=wait_all)
+        return True
+
+    def harvest_done_all(self) -> None:
+        for C in self.chain:
+            if C.pending:
+                C._settle(None, track_read=False, drain_all=False)
+
+
+def _commit_legacy_spec_layers(group: _LegacySpecGroup, traces: list, all_idx_np: np.ndarray, count: int, is_single_tok: bool) -> None:
+    from . import expert_pool as EP
+
+    skip_lcp = group.all_fit
+    for idx in range(count):
+        tr = traces[idx]
+        li = tr[0]
+        cold_hints = tr[3] if len(tr) > 3 else None
+        C = group.chain[li]
+        uniq, cnts = EP._fast_unique_1d(all_idx_np[idx], is_single_tok)
+        C.hits += int(uniq.size)
+        if cold_hints is not None:
+            group.lead2_gate.observe_cold_preds(cold_hints, set(uniq.tolist()))
+        if not skip_lcp:
+            C.finalize_access(uniq, cnts, is_decode=False)
+
+
+def _replay_legacy_entries(group: _LegacySpecGroup, entries: list, start_x, replay_known: tuple[int, np.ndarray]):
+    cur_h = start_x
+    group._in_replay = True
+    group._replay_known = replay_known
+    try:
+        for _li, blk, _x_in, msk, c, a, kw, _cs in entries:
+            cur_h = super(type(blk), blk).__call__(cur_h, msk, c, *a, **kw)
+    finally:
+        group._in_replay = False
+        group._replay_known = None
+    return cur_h
+
+
 _SWITCH_CLS: dict[type, type] = {}
+_LEGACY_BLOCK_CLS: dict[type, type] = {}
+
+
+def _legacy_block_class(cls: type) -> type:
+    if cls in _LEGACY_BLOCK_CLS:
+        return _LEGACY_BLOCK_CLS[cls]
+    from . import expert_pool as EP
+
+    def __call__(self, x, mask=None, cache=None, *args, **kwargs):
+        group: _LegacySpecGroup = self._bx_leg_grp
+        li: int = self._bx_leg_li
+        sq = int(x.shape[1]) if x.ndim >= 2 else 1
+        k_est = max(1, group.chain[li].k or 8)
+
+        if group._in_replay or sq > 4 or (sq * k_est >= group._sort_min) or not group.sync_opt or not EP.can_rollback_cache_entry(cache):
+            return super(new, self).__call__(x, mask, cache, *args, **kwargs)
+
+        is_last = (li == group.L - 1)
+        do_spec, next_p = group.window_ctrl.should_skip_layer(
+            li, len(group._win_entries), group._win_joint_p, is_last=is_last,
+        )
+
+        if not do_spec:
+            if group._win_entries:
+                csnap = EP.snapshot_cache_entry(cache)
+                group._in_optimistic = False
+                group._piggyback_entry = (li, self, x, mask, cache, args, kwargs, csnap)
+                try:
+                    return super(new, self).__call__(x, mask, cache, *args, **kwargs)
+                except EP._SpecRollback as rb:
+                    return _replay_legacy_entries(group, rb.replay_entries, rb.start_x, rb.replay_known)
+                finally:
+                    group._piggyback_entry = None
+            return super(new, self).__call__(x, mask, cache, *args, **kwargs)
+
+        csnap = EP.snapshot_cache_entry(cache)
+        group._in_optimistic = True
+        group._win_joint_p = next_p
+        group._win_entries.append((li, self, x, mask, cache, args, kwargs, csnap))
+        h = super(new, self).__call__(x, mask, cache, *args, **kwargs)
+
+        if not is_last:
+            return h
+
+        entries = group._win_entries
+        traces = group._win_traces
+        group._win_entries = []
+        group._win_traces = []
+        group._in_optimistic = False
+        group._win_joint_p = 1.0
+
+        if len(traces) != len(entries):
+            mx.eval(h)
+            return h
+
+        prof = group.prof
+        t_sync0 = time.perf_counter() if prof is not None else 0.0
+        stacked_miss = mx.stack([t[2] for t in traces])
+        layer_ids = [t[0] for t in traces]
+        had_pf0 = bool(traces[0][4]) if len(traces[0]) > 4 else False
+
+        if group.all_fit and len(entries) == group.L:
+            # All-fit fast path: ONE Metal command buffer + ONE 1-byte scalar check (zero index stack,
+            # zero forced activation materialization, zero LCP updates on clean hit!).
+            any_miss = mx.any(stacked_miss)
+            mx.eval(h, any_miss)
+            if prof is not None:
+                t_p0 = time.perf_counter()
+                prof["router_sync_s"] += t_p0 - t_sync0
+                prof["syncs"] = prof.get("syncs", 0.0) + 1.0
+                prof["decode_tokens"] = prof.get("decode_tokens", 0.0) + 1.0
+                prof["decode_calls"] += len(entries)
+            if not bool(any_miss.item()):
+                for tr in traces:
+                    group.chain[tr[0]].hits += int(tr[1].size)
+                group.window_ctrl.observe_window(
+                    len(entries), first_miss_pos=None, layer_indices=layer_ids,
+                    is_compulsory=True, had_pf_at_0=False,
+                )
+                if prof is not None:
+                    prof["plan_s"] += time.perf_counter() - t_p0
+                return h
+            stacked_idx = mx.stack([t[1] for t in traces])
+            mx.eval(stacked_miss, stacked_idx)
+        else:
+            stacked_idx = mx.stack([t[1] for t in traces])
+            if group.async_overlap:
+                mx.async_eval(h)
+                mx.eval(stacked_miss, stacked_idx)
+            else:
+                mx.eval(h, stacked_miss, stacked_idx)
+            if prof is not None:
+                t_p0 = time.perf_counter()
+                prof["router_sync_s"] += t_p0 - t_sync0
+                prof["syncs"] = prof.get("syncs", 0.0) + 1.0
+                prof["decode_tokens"] = prof.get("decode_tokens", 0.0) + 1.0
+                prof["decode_calls"] += len(entries)
+
+        miss_flags = np.asarray(stacked_miss, dtype=np.bool_).tolist()
+        all_idx_np = np.asarray(stacked_idx, dtype=np.int64)
+        first_miss = next((idx for idx, m in enumerate(miss_flags) if m), None)
+
+        if first_miss is None:
+            _commit_legacy_spec_layers(group, traces, all_idx_np, len(traces), sq == 1)
+            group.harvest_done_all()
+            group.window_ctrl.observe_window(
+                len(entries), first_miss_pos=None, layer_indices=layer_ids,
+                is_compulsory=group.all_fit, had_pf_at_0=had_pf0,
+            )
+            if prof is not None:
+                prof["plan_s"] += time.perf_counter() - t_p0
+            return h
+
+        if prof is not None:
+            prof["rollbacks"] = prof.get("rollbacks", 0.0) + 1.0
+        _commit_legacy_spec_layers(group, traces, all_idx_np, first_miss, sq == 1)
+        for idx in range(first_miss, len(entries)):
+            c = entries[idx][4]
+            if c is not None:
+                EP.restore_cache_entry(c, entries[idx][7])
+        if prof is not None:
+            prof["plan_s"] += time.perf_counter() - t_p0
+
+        m_layer = traces[first_miss][0]
+        m_cold = traces[first_miss][3] if len(traces[first_miss]) > 3 else None
+        m_ids = all_idx_np[first_miss]
+        m_uniq, m_cnts = EP._fast_unique_1d(m_ids, sq == 1)
+        if m_cold is not None:
+            group.lead2_gate.observe_cold_preds(m_cold, set(m_uniq.tolist()))
+        m_C = group.chain[m_layer]
+        m_C.ensure(m_uniq, m_cnts, is_decode=True)
+        group.window_ctrl.observe_window(
+            len(entries), first_miss_pos=first_miss, layer_indices=layer_ids,
+            is_compulsory=(group.all_fit or bool(np.any(m_C.owner < 0))), had_pf_at_0=had_pf0,
+        )
+        return _replay_legacy_entries(group, entries[first_miss:], entries[first_miss][2], (m_layer, m_ids))
+
+    new = type(f"LegacySpecBlock{cls.__name__}", (cls,), {"__call__": __call__})
+    _LEGACY_BLOCK_CLS[cls] = new
+    return new
 
 
 def _switch_class(cls: type) -> type:
     if cls in _SWITCH_CLS:
         return _SWITCH_CLS[cls]
+    from . import expert_pool as EP
 
     def __call__(self, x, indices):
         C: Experts = self._bx
+        group = C._group
         prof = C.prof
+        k = int(indices.shape[-1])
+        C.k = k
+        n_tokens = int(indices.size // max(1, k))
+        call = lambda a, b: super(new, self).__call__(a, b)   # noqa: E731
+
+        # ── Fast path 1: Speculative GPU-side slot lookup (ZERO mx.eval, NEVER wait_all on prefetches!) ──
+        if group is not None and group._in_optimistic and not group._in_replay and n_tokens <= 4 and same_kernel(self, int(indices.size), C.E):
+            li = C._local_idx
+            cold_hints = group.lead2_gate.capture_cold_preds(li, C.lookup) if group.lead2_gate._pending_hints else None
+            had_pf = group.harvest_layer(li, wait_all=False, track_read=False) if C.pending else False
+            lut = group.gpu_lookup()[li]
+            raw_slots = lut[indices]
+            miss_flag = mx.any(raw_slots < 0)
+            safe_slots = mx.maximum(raw_slots, 0).astype(mx.uint32)
+            group._win_traces.append((li, indices, miss_flag, cold_hints, had_pf))
+            if prof is not None:
+                prof["spec_layers"] = prof.get("spec_layers", 0.0) + 1.0
+            return super(new, self).__call__(x, safe_slots)
+
+        # ── Fast path 2: First missed layer during replay (already loaded, ZERO extra mx.eval!) ──
+        if group is not None and group._in_replay and group._replay_known is not None and group._replay_known[0] == C._local_idx:
+            known_ids = group._replay_known[1]
+            group._replay_known = None
+            out = whole_call(self, call, x, C.lookup[known_ids], C.E)
+            if group.async_overlap:
+                mx.async_eval(out)
+            return out
+
         is_dec = bool(indices.size <= 64)
+        if prof is not None and is_dec and (group is None or not group._in_replay) and (
+            (group is not None and C._local_idx == group.L - 1) or C._is_last
+        ):
+            prof["decode_tokens"] = prof.get("decode_tokens", 0.0) + 1.0
+        piggy_entries = group._win_entries if (group is not None and is_dec and not group._in_replay and group._win_traces) else None
+        piggy_traces = group._win_traces if piggy_entries is not None else None
+        piggy_self = group._piggyback_entry if piggy_entries is not None else None
+
         t0 = time.perf_counter() if (prof is not None and is_dec) else 0.0
-        preds = []
-        if C.k and is_dec:   # decode-sized calls: the next layers' routers on this layer's input
-            for T in C.ahead:
+        preds: list[tuple[int, Experts, Any]] = []
+        if C.k and is_dec and C.ahead:
+            for lead_i, T in enumerate(C.ahead, start=1):
                 if T.router is not None:
-                    preds.append((T, _predict_topk(T.router, x, C.k)))
-        mx.eval([indices] + [p for _, p in preds])
+                    preds.append((lead_i, T, _predict_topk(T.router, x, C.k)))
+            # Dynamic lead-2 bridge prefetch only when `li + 1` is natively hot (>= 90%)
+            if (
+                group is not None
+                and not group._in_replay
+                and len(C.ahead) < 2
+                and C._local_idx + 2 < group.L
+                and group.window_ctrl.wants_lead2_prefetch(C._local_idx)
+            ):
+                T2 = group.chain[C._local_idx + 2]
+                if T2.router is not None and group.lead2_gate.should_predict(C._local_idx, 2):
+                    preds.append((2, T2, _predict_topk(T2.router, x, C.k)))
+
+        eval_list = [indices] + [p for _, _, p in preds]
+        stacked_miss = stacked_idx = None
+        if piggy_traces:
+            stacked_miss = mx.stack([t[2] for t in piggy_traces])
+            stacked_idx = mx.stack([t[1] for t in piggy_traces])
+            eval_list.append(stacked_miss)
+            eval_list.append(stacked_idx)
+
+        mx.eval(eval_list)
         if prof is not None and is_dec:
             t1 = time.perf_counter()
             prof["router_sync_s"] += t1 - t0
-            prof["decode_calls"] += 1
-        ids = np.array(indices)
-        C.k = int(ids.shape[-1])
-        uniq, counts = np.unique(ids, return_counts=True)
+            prof["syncs"] = prof.get("syncs", 0.0) + 1.0
+            prof["decode_calls"] += 1 + (len(piggy_traces) if piggy_traces else 0)
+
+        if piggy_traces is not None and piggy_entries is not None and group is not None:
+            group._win_entries = []
+            group._win_traces = []
+            group._piggyback_entry = None
+            group._win_joint_p = 1.0
+            miss_flags = np.asarray(stacked_miss, dtype=np.bool_).tolist()
+            all_idx_np = np.asarray(stacked_idx, dtype=np.int64)
+            first_miss = next((idx for idx, m in enumerate(miss_flags) if m), None)
+            layer_ids = [t[0] for t in piggy_traces]
+            had_pf0 = bool(piggy_traces[0][4]) if len(piggy_traces[0]) > 4 else False
+
+            if first_miss is None:
+                _commit_legacy_spec_layers(group, piggy_traces, all_idx_np, len(piggy_traces), n_tokens == 1)
+                group.window_ctrl.observe_window(
+                    len(piggy_entries), first_miss_pos=None, layer_indices=layer_ids,
+                    piggybacked=True, is_compulsory=group.all_fit, had_pf_at_0=had_pf0,
+                )
+            else:
+                if prof is not None:
+                    prof["rollbacks"] = prof.get("rollbacks", 0.0) + 1.0
+                _commit_legacy_spec_layers(group, piggy_traces, all_idx_np, first_miss, n_tokens == 1)
+                for idx in range(first_miss, len(piggy_entries)):
+                    c = piggy_entries[idx][4]
+                    if c is not None:
+                        EP.restore_cache_entry(c, piggy_entries[idx][7])
+                if piggy_self is not None and piggy_self[4] is not None:
+                    EP.restore_cache_entry(piggy_self[4], piggy_self[7])
+                if prof is not None and is_dec:
+                    prof["plan_s"] += time.perf_counter() - t1
+                m_layer = piggy_traces[first_miss][0]
+                m_cold = piggy_traces[first_miss][3] if len(piggy_traces[first_miss]) > 3 else None
+                m_ids = all_idx_np[first_miss]
+                m_uniq, m_cnts = EP._fast_unique_1d(m_ids, n_tokens == 1)
+                if m_cold is not None:
+                    group.lead2_gate.observe_cold_preds(m_cold, set(m_uniq.tolist()))
+                m_C = group.chain[m_layer]
+                m_C.ensure(m_uniq, m_cnts, is_decode=True)
+                group.window_ctrl.observe_window(
+                    len(piggy_entries), first_miss_pos=first_miss, layer_indices=layer_ids,
+                    piggybacked=True, is_compulsory=(group.all_fit or bool(np.any(m_C.owner < 0))),
+                    had_pf_at_0=had_pf0,
+                )
+                replay_list = piggy_entries[first_miss:] + ([piggy_self] if piggy_self is not None else [])
+                raise EP._SpecRollback(first_miss, piggy_entries[first_miss][2], replay_list, (m_layer, m_ids))
+
+        ids = np.asarray(indices, dtype=np.int64)
+        uniq, counts = EP._fast_unique_1d(ids, n_tokens == 1)
         if prof is not None and is_dec:
             prof["plan_s"] += time.perf_counter() - t1
         if len(uniq) <= C.cap:
+            if C._sync_opt and is_dec:
+                l2_cold = group.lead2_gate.capture_cold_preds(C._local_idx, C.lookup) if group is not None else None
+                if group is not None and group.async_overlap:
+                    miss = C.ensure_ready(uniq, is_decode=True)
+                    ts0 = time.perf_counter() if prof is not None else 0.0
+                    out = whole_call(self, call, x, C.lookup[ids], C.E)
+                    mx.async_eval(out)
+                    if prof is not None:
+                        prof["switch_s"] += time.perf_counter() - ts0
+                    for lead_i, T, p in preds:
+                        if prof is not None:
+                            tp0 = time.perf_counter()
+                            pu, _ = EP._fast_unique_1d(np.asarray(p, dtype=np.int64), n_tokens == 1)
+                            prof["plan_s"] += time.perf_counter() - tp0
+                        else:
+                            pu, _ = EP._fast_unique_1d(np.asarray(p, dtype=np.int64), n_tokens == 1)
+                        if lead_i == 2:
+                            group.lead2_gate.record_prediction(C._local_idx, 2, T._local_idx, set(pu.tolist()))
+                            st2 = group.lead2_gate._entry(C._local_idx, 2)
+                            if not st2.enabled and st2.passes >= group.lead2_gate.min_samples:
+                                continue
+                        T.prefetch(pu, is_decode=True)
+                    if not (group.all_fit and not miss):
+                        C.finalize_access(uniq, counts, is_decode=True)
+                    if l2_cold is not None:
+                        group.lead2_gate.observe_cold_preds(l2_cold, set(uniq.tolist()))
+                    if not group._in_replay:
+                        group.window_ctrl.observe_exact_layer(
+                            C._last_had_cold_before_pf,
+                            layer=C._local_idx,
+                            had_miss_after_pf=bool(miss),
+                            is_compulsory=(group.all_fit or bool(np.any(C.owner < 0))),
+                        )
+                    return out
+
+                # Fused single-CB order (no mx.async_eval CB-split when BISTRO_MOE_ASYNC_OVERLAP=0)
+                miss = C.ensure_ready(uniq, is_decode=True)
+                if not (group is not None and group.all_fit and not miss):
+                    C.finalize_access(uniq, counts, is_decode=True)
+                if l2_cold is not None and group is not None:
+                    group.lead2_gate.observe_cold_preds(l2_cold, set(uniq.tolist()))
+                for lead_i, T, p in preds:
+                    if prof is not None:
+                        tp0 = time.perf_counter()
+                        pu, _ = EP._fast_unique_1d(np.asarray(p, dtype=np.int64), n_tokens == 1)
+                        prof["plan_s"] += time.perf_counter() - tp0
+                    else:
+                        pu, _ = EP._fast_unique_1d(np.asarray(p, dtype=np.int64), n_tokens == 1)
+                    if lead_i == 2 and group is not None:
+                        group.lead2_gate.record_prediction(C._local_idx, 2, T._local_idx, set(pu.tolist()))
+                        st2 = group.lead2_gate._entry(C._local_idx, 2)
+                        if not st2.enabled and st2.passes >= group.lead2_gate.min_samples:
+                            continue
+                    T.prefetch(pu, is_decode=True)
+                ts0 = time.perf_counter() if prof is not None else 0.0
+                out = whole_call(self, call, x, C.lookup[ids], C.E)
+                if prof is not None:
+                    prof["switch_s"] += time.perf_counter() - ts0
+                if group is not None and not group._in_replay:
+                    group.window_ctrl.observe_exact_layer(
+                        C._last_had_cold_before_pf,
+                        layer=C._local_idx,
+                        had_miss_after_pf=bool(miss),
+                        is_compulsory=(group.all_fit or bool(np.any(C.owner < 0))),
+                    )
+                return out
             C.ensure(uniq, counts, is_decode=is_dec)
-            for T, p in preds:
+            for _lead_i, T, p in preds:
                 if prof is not None and is_dec:
                     tp0 = time.perf_counter()
                     pu = np.unique(np.array(p))
@@ -761,7 +1257,7 @@ def _switch_class(cls: type) -> type:
                 else:
                     T.prefetch(np.unique(np.array(p)))
             ts0 = time.perf_counter() if (prof is not None and is_dec) else 0.0
-            out = whole_call(self, lambda a, b: super(new, self).__call__(a, b), x, C.lookup[ids], C.E)
+            out = whole_call(self, call, x, C.lookup[ids], C.E)
             if prof is not None and is_dec:
                 prof["switch_s"] += time.perf_counter() - ts0
             return out
@@ -774,10 +1270,9 @@ def _switch_class(cls: type) -> type:
         y = None
         for g0 in range(0, len(uniq), C.cap):
             grp = uniq[g0:g0 + C.cap]
-            C.ensure(grp, counts[g0:g0 + C.cap])
+            C.ensure(grp, counts[g0:g0 + C.cap] if counts is not None else None)
             sel = np.nonzero(np.isin(flat, grp))[0]
-            ys = exact_call(self, lambda a, b: super(new, self).__call__(a, b), xf, sel // k, C.lookup[flat[sel]],
-                            flat.size, C.E)
+            ys = exact_call(self, call, xf, sel // k, C.lookup[flat[sel]], flat.size, C.E)
             if y is None:
                 y = mx.zeros((flat.size, ys.shape[-1]), dtype=ys.dtype)
             y[mx.array(sel)] = ys
@@ -949,6 +1444,7 @@ class Offload:
         self.streamer: Streamer | None = None
         self.experts: list[tuple[Experts, nn.Module]] = []
         self._pooled_banks: list = []
+        self._legacy_groups: list[_LegacySpecGroup] = []
         self._io_pool = None
         self.expert_mode = "legacy"
         self.src = ""
@@ -965,7 +1461,12 @@ class Offload:
                 "read_s": 0.0,
                 "switch_s": 0.0,
                 "decode_calls": 0.0,
+                "decode_tokens": 0.0,
                 "prefill_calls": 0.0,
+                "syncs": 0.0,
+                "spec_layers": 0.0,
+                "rollbacks": 0.0,
+                "miss_layers": 0.0,
             }
             if enabled
             else None
@@ -974,10 +1475,65 @@ class Offload:
         for C, _ in self.experts:
             if hasattr(C, "prof"):
                 C.prof = p
+        for g in self._legacy_groups:
+            g.prof = p
         for b in self._pooled_banks:
             b.prof = p
             b.directory.prof = p
         return p
+
+    def k2_trace(
+        self,
+        phase: str,
+        tokens: int,
+        wall_s: float,
+        prof: dict[str, float] | None,
+        *,
+        read_bytes: int = 0,
+        direct_bytes: int = 0,
+        source: str = "",
+    ) -> dict:
+        """Emit a validated Round K2 trace (`bistro_local.perf.trace`) from an offload profiling window.
+        Overlapping waits (`router_sync_s` includes queued GPU work; `plan_s`/`read_s` overlap SwitchGLU
+        when `async_overlap` is active) go in `observed_s` so exclusive `terms_s` never double-counts."""
+        from .perf.trace import trace as build_k2_trace
+
+        p = prof or {}
+        n_tok = max(1, int(tokens))
+        n_dec = int(round(p.get("decode_tokens") or 0)) or n_tok
+        syncs = int(round(p.get("syncs") or 0))
+        rollbacks = int(round(p.get("rollbacks") or 0))
+        d_bytes = max(0, int(direct_bytes))
+        pc_bytes = max(0, int(read_bytes) - d_bytes)
+        terms_s: dict[str, float | None] = {}
+        if read_bytes == 0:
+            terms_s["io"] = 0.0
+        observed_s = {
+            "host_completion_wait": float(p.get("router_sync_s") or 0.0),
+            "host_plan": float(p.get("plan_s") or 0.0),
+            "io_wait": float(p.get("read_s") or 0.0),
+            "switch_dispatch": float(p.get("switch_s") or 0.0),
+        }
+        return build_k2_trace({
+            "schema": 1,
+            "phase": phase,
+            "tokens": n_tok,
+            "wall_s": float(wall_s),
+            "terms_s": terms_s,
+            "counts": {
+                "syncs": syncs,
+                "disk_bytes": d_bytes,
+                "page_cache_bytes": pc_bytes,
+                "rollbacks": rollbacks,
+                "target_passes": n_dec,
+                "launched_tokens": n_dec,
+            },
+            "observed_s": observed_s,
+            "source": source or (
+                f"MLX offload ({self.expert_mode}) host timestamps & counters; "
+                "host_completion_wait overlaps queued GPU compute and host round trips"
+            ),
+        })
 
     # dense
     def install_layers(self, snap: Path, copy_dir: Path, n_resident: int, depth: int, tokenizer=None, probe=True):
@@ -1015,16 +1571,18 @@ class Offload:
     # MoE
     def install_experts(self, snap: Path, copy_dir: Path | None, capacity: int, predict: bool = True, srcs=None,
                         depth: int = 1, mode: str | None = None, conveyor_slots: int = 8, forced_window: int = 0,
-                        force_direct_io: bool | None = None):
+                        force_direct_io: bool | None = None, sync_opt: bool | None = None,
+                        async_overlap: bool | None = None):
+        from . import expert_pool
         chosen_mode = (mode or os.environ.get("BISTRO_EXPERT_CACHE", "legacy")).strip().lower()
         if chosen_mode == "pooled":
-            from . import expert_pool
             self.expert_mode = "pooled"
             expert_pool.install_pooled_experts(
                 self, snap, copy_dir, capacity,
                 predict=predict, srcs=srcs, depth=depth,
                 conveyor_slots=conveyor_slots, forced_window=forced_window,
-                force_direct_io=force_direct_io,
+                force_direct_io=force_direct_io, sync_opt=sync_opt,
+                async_overlap=async_overlap,
             )
             return
         self.expert_mode = "legacy"
@@ -1032,24 +1590,50 @@ class Offload:
         sw_map = moe_switches(self.model)
         if srcs is None:
             srcs, self.src = expert_sources(self.model, snap, self.files, copy_dir, sw_map)
-        chain: list[Experts] = []
+        layer_items: list[tuple[int, Any, dict, int, Any]] = []
         for i in sorted(sw_map):
             for name, sw, parent in sw_map[i]:
                 d = srcs[(i, name)]
                 E = _n_experts(d)
-                C = Experts(i, sw, d, E, min(E, capacity), _router(parent, E) if predict else None)
-                sw._bx = C
-                sw.__class__ = _switch_class(type(sw))
-                chain.append(C)
-                self.experts.append((C, sw))
+                layer_items.append((i, sw, d, E, _router(parent, E) if predict else None))
+        all_fit = bool(layer_items) and all(int(capacity) >= item[3] for item in layer_items)
+        use_sync_opt = expert_pool.sync_opt_enabled(sync_opt, all_fit=all_fit, mode="legacy")
+        use_async_overlap = expert_pool.async_overlap_enabled(async_overlap)
+        self._sync_opt = use_sync_opt
+        self._async_overlap = use_async_overlap
+        chain: list[Experts] = []
+        block_ids: list[int] = []
+        for i, sw, d, E, router in layer_items:
+            C = Experts(i, sw, d, E, min(E, capacity), router)
+            C._sync_opt = use_sync_opt
+            sw._bx = C
+            sw._bx_orig_cls = type(sw)
+            sw.__class__ = _switch_class(type(sw))
+            chain.append(C)
+            block_ids.append(i)
+            self.experts.append((C, sw))
         for j, C in enumerate(chain):
             C.ahead = chain[j + 1:j + 1 + max(1, int(depth))] if predict else []
+            C._is_last = (j == len(chain) - 1)
+        # Attach GPU-side slot lookup + per-layer speculative skipping ONLY when sync_opt is enabled
+        self._legacy_groups = []
+        if use_sync_opt and chain and len({C.E for C in chain}) == 1 and block_ids == list(range(block_ids[0], block_ids[0] + len(block_ids))):
+            layers, _ = layers_of(self.model)
+            grp = _LegacySpecGroup(chain, block_ids, sync_opt=use_sync_opt, async_overlap=use_async_overlap)
+            self._legacy_groups.append(grp)
+            for li, bidx in enumerate(block_ids):
+                blk = layers[bidx]
+                blk._bx_leg_grp = grp
+                blk._bx_leg_li = li
+                blk._bx_leg_orig_cls = type(blk)
+                blk.__class__ = _legacy_block_class(type(blk))
         gc.collect()
         mx.clear_cache()
         tot = sum(C.cap * C.expert_bytes() for C, _ in self.experts)
         log_space("MEMORY", f"expert cache: {len(self.experts)} MoE layers · {capacity} slots of "
                             f"{self.experts[0][0].E if self.experts else 0} experts per layer · {tot / GB:.2f} GB of "
                             f"slots · from {self.src} · router-ahead prefetch {max(1, int(depth)) if predict else 0} layers · "
+                            f"sync_opt={'on' if use_sync_opt else 'off'} · async_overlap={'on' if use_async_overlap else 'off'} · "
                             f"set up in {time.perf_counter() - t0:.1f}s")
 
     def resident_bytes(self) -> int:
@@ -1121,33 +1705,13 @@ class Offload:
             d = f" · drafts accepted {self.accepted}/{self.drafted}" if self.drafted else ""
             return (f"{s['streamed']} blocks streamed ({s['stream_bytes'] / MB:.0f} MB/pass from {self.src}) · "
                     f"read {s['read_gb']:.2f} GB · waited {s['wait_s']:.1f}s{d}")
-        if self._pooled_banks:
-            h = sum(C.hits for C, _ in self.experts)
-            m = sum(C.misses for C, _ in self.experts)
-            pf = sum(C.prefetched for C, _ in self.experts)
-            pu = sum(C.pf_used for C, _ in self.experts)
-            rd = sum(C.read_bytes for C, _ in self.experts)
-            b0 = self._pooled_banks[0]
-            wc = b0.window_ctrl
-            conv = sum(b.directory.conveyor_reads for b in self._pooled_banks)
-            win_info = f" · W={wc.window_size} (saved {wc.syncs_saved} syncs)"
-            conv_info = f" · conveyor {conv}" if conv else ""
-            return (f"pooled bank {b0.directory.hot_cap}+{b0.directory.conv_cap}/{b0.L * b0.E} · "
-                    f"hits {h / max(1, h + m):.0%} · prefetched {pf} (used {pu / max(1, pf):.0%}){win_info}{conv_info} · "
-                    f"read {rd / GB:.2f} GB from {self.src}")
-        if self.experts:
-            h = sum(C.hits for C, _ in self.experts)
-            m = sum(C.misses for C, _ in self.experts)
-            pf = sum(C.prefetched for C, _ in self.experts)
-            pu = sum(C.pf_used for C, _ in self.experts)
-            rd = sum(C.read_bytes for C, _ in self.experts)
-            C0 = self.experts[0][0]
-            return (f"expert cache {C0.cap}/{C0.E} per layer · hits {h / max(1, h + m):.0%} · prefetched {pf} "
-                    f"(used {pu / max(1, pf):.0%}) · read {rd / GB:.2f} GB from {self.src}")
+        if self._pooled_banks or self.experts:
+            from . import expert_pool
+            return expert_pool.format_offload_expert_summary(self)
         return ""
 
     def close(self):
-        """Wait for reads still landing in buffers, then close the files."""
+        """Wait for reads still landing in buffers, restore wrapped classes, and release slot views."""
         futs = []
         if self.streamer is not None:
             for ring in self.streamer.rings.values():
@@ -1156,20 +1720,32 @@ class Offload:
         if self._pooled_banks:
             layers, _ = layers_of(self.model)
             for b in self._pooled_banks:
+                block_indices = list(b.block_indices)
+                switches = list(b.switches)
                 b.close()
-                for bidx in b.block_indices:
+                for bidx in block_indices:
                     blk = layers[bidx]
                     orig = getattr(blk, "_bx_pool_orig_cls", None)
                     if orig is not None:
                         blk.__class__ = orig
-                for sw in b.switches:
+                    for attr in ("_bx_pool", "_bx_pool_li", "_bx_pool_orig_cls"):
+                        if hasattr(blk, attr):
+                            delattr(blk, attr)
+                for sw in switches:
                     orig_sw = getattr(sw, "_bx_orig_cls", None)
                     if orig_sw is not None:
                         sw.__class__ = orig_sw
+                    for attr in ("_bx", "_bx_orig_cls"):
+                        if hasattr(sw, attr):
+                            delattr(sw, attr)
+            self._pooled_banks.clear()
+            self.experts.clear()
             if self._io_pool is not None:
                 self._io_pool.close()
                 self._io_pool = None
             self.files.close()
+            gc.collect()
+            mx.clear_cache()
             return
         for C, _ in self.experts:
             for _, f in C.pending.values():
@@ -1179,7 +1755,45 @@ class Offload:
                 f.result()
             except Exception:
                 pass
+        if self._legacy_groups:
+            layers, _ = layers_of(self.model)
+            for grp in self._legacy_groups:
+                for bidx in grp.block_indices:
+                    blk = layers[bidx]
+                    orig = getattr(blk, "_bx_leg_orig_cls", None)
+                    if orig is not None:
+                        blk.__class__ = orig
+                    for attr in ("_bx_leg_grp", "_bx_leg_li", "_bx_leg_orig_cls"):
+                        if hasattr(blk, attr):
+                            delattr(blk, attr)
+                grp._gpu_lookup = None
+                grp._win_entries.clear()
+                grp._win_traces.clear()
+                grp._piggyback_entry = None
+                grp.chain.clear()
+            self._legacy_groups.clear()
+        for C, sw in self.experts:
+            C.pending.clear()
+            C.ahead.clear()
+            if C.dt:
+                try:
+                    sw.update(tree_unflatten([(n, mx.array([], dtype=dt)) for n, dt in C.dt.items()]))
+                except Exception:
+                    pass
+            C.views.clear()
+            C.slots.clear()
+            C._group = None
+            C.router = None
+            orig_sw = getattr(sw, "_bx_orig_cls", None)
+            if orig_sw is not None:
+                sw.__class__ = orig_sw
+            for attr in ("_bx", "_bx_orig_cls"):
+                if hasattr(sw, attr):
+                    delattr(sw, attr)
+        self.experts.clear()
         self.files.close()
+        gc.collect()
+        mx.clear_cache()
 
 
 def standby(model, snap: Path, depth: int = 1) -> Offload | None:

@@ -1893,6 +1893,16 @@
     "source": "Hugging Face Contributors, *Safetensors Format & Hub API* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).",
     "options": {}
   },
+  "bistro.kernels": {
+    "core": "**Measure kernels** tries compatible implementations during model load. The trial compares complete requests on the same model, runtime and device. It records candidate setup and first-use time separately from the warmed prefill and generated-token timing. The comparison uses a built-in replay as its reference, so an operator that is fast by itself still needs to improve the full request.",
+    "md": "On Torch MPS with the optional Hugging Face Kernels pack, a compatible model may fetch a pinned Metal artifact on its first measurement. The candidate must pass an isolated replay before the worker loads it.\n\nThe **oracle** checks that candidate outputs agree within the numeric tolerance and that greedy generation returns exactly the same tokens as the reference. A candidate must also preserve the model hooks used by the app. The measurement alternates candidate and reference and checks an interval for the median paired gain after 9, 12 and 15 pairs. An interval entirely above or below parity establishes direction even when the gain is imprecise. An interval that includes parity counts as a tie when both ends are within 10% of its median. A candidate is kept only when every measured prompt clears parity. The time limit can end a trial while its result is still open.",
+    "typical": "Built-in for ordinary loads. Use Measure kernels to check whether a compatible candidate helps this checkpoint and runtime.",
+    "source": "Bistro's shared chooser and measurement policy, [Hugging Face Kernels for Metal](https://huggingface.co/docs/kernels/en/builder/metal) and [PyTorch Helion autotuning](https://helionlang.com/deployment_autotuning.html).",
+    "options": {
+      "builtin": "Run with the backend's standard kernels and skip the timing trial at model load.",
+      "auto": "Replay the model on compatible candidates and save the resolved result for this model and runtime."
+    }
+  },
   "bistro.kv-bits": {
     "core": "Attention keys and values can be quantized independently of model weights. This selector asks the MLX path to store supported cache entries at eight or four bits after the configured start position; zero leaves that **quantization** disabled. Smaller codes reduce storage but add scale metadata, conversion work and numerical error. They are not a promise of an exact twofold or fourfold whole-app saving. Test long-context output against an unquantized cache, including tasks that need precise retrieval of earlier text.",
     "md": "- The cache contains input-dependent activations, whereas weight **quantization** changes fixed learned tensors. Their errors and useful tests differ. A small weight-file saving can be irrelevant when a long request’s live cache dominates, and a cache-bit change can matter only after many positions accumulate.\n- Group scales and any unquantized prefix add overhead. Use a long known-answer prompt, inspect retained positions and compare both prediction quality and allocation with cache quantization disabled. A four-bit cache is not a summary that preserves all earlier information exactly.",

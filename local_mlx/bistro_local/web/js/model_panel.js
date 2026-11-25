@@ -21,7 +21,8 @@ const POW2 = Array.from({ length: 24 }, (_, i) => 2 ** (i + 8));   // 256 … 2^
 
 // hover notes already written for these concepts (notes/*.md)
 const NOTE = { backend: 'bistro.execution-backend', precision: 'bistro.on-load-quantization', context: 'bistro.max-input-context-tokens',
-  attention: 'bistro.attention-kernel', compile: 'bistro.torch-compile', 'offload.gpu_layers': 'bistro.gpu-layers',
+  attention: 'bistro.attention-kernel', compile: 'bistro.torch-compile', kernel_policy: 'bistro.kernels',
+  'offload.gpu_layers': 'bistro.gpu-layers',
   trust_remote_code: 'bistro.trust-remote-code', gguf_file: 'bistro.gguf-file-optional',
   'kv.bits': 'bistro.kv-bits', 'kv.start': 'bistro.kv-quant-start', 'kv.window': 'bistro.rotating-kv-tokens',
   'kv.reuse': 'bistro.kv-tiers-ram-disk', 'kv.cold_gb': 'bistro.kv-tiers-ram-disk', 'kv.device_format': 'bistro.kv-format',
@@ -81,7 +82,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       try {
         const p = await rpc('engine.plan', { repo: r, spec: { ...nest(rest), backend } });
         if (n !== planSeq || r !== D.repo) return;
-        D.plan = p; D.planKey = key; drawFoot(); D.ctx?.refresh(); D.parts?.();
+        D.plan = p; D.planKey = key; drawFoot(); D.ctx?.refresh(); D.parts?.(); D.speedReadout?.();
       } catch { /* the estimate stays */ }
     }, 220);
   }
@@ -480,6 +481,114 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         provider, label: active?.provider === provider && selected ? selected.label + '…' : undefined,
         selected: active?.provider === provider, canUse: canUseMachine })))];
   }
+  const PERF_LABELS = { bytes: 'Weight and cache bandwidth', compute: 'Compute', passes: 'Intermediate traffic',
+    launches: 'Dispatch', syncs: 'Synchronization', io: 'Storage I/O', host: 'Host',
+    prefill: 'Prefill', decode: 'Decode', verify: 'Verification' };
+  const PERF_OUTCOMES = { kept: 'Kept', eligible: 'Eligible', pending: 'Within timing noise', excluded: 'Excluded',
+    unresolved: 'Unresolved',
+    budget_expired: 'Budget expired', failed: 'Failed', contract_violated: 'Oracle failed' };
+  const perfRate = t => Number.isFinite(t) && t > 0
+    ? `${(1 / t).toLocaleString(undefined, { maximumFractionDigits: 1 })} tok/s` : '—';
+  const perfShare = (term, wall) => Number.isFinite(term) && wall > 0
+    ? `${(100 * term / wall).toFixed(1)}%` : '—';
+  function perfTable(label, before, after, estimated) {
+    const bound = (a, b, estimate) => {
+      const first = perfRate(a), second = perfRate(b);
+      return before && after && first !== second ? `${first} → ${second}` : perfRate(b ?? a ?? estimate);
+    };
+    const measured = (fn) => [before, after].filter(Boolean).map(fn);
+    const values = (name) => {
+      const estimate = estimated?.terms_s?.[name];
+      return [bound(before?.terms?.[name]?.bound_s_per_token, after?.terms?.[name]?.bound_s_per_token,
+        estimate == null ? null : estimate / estimated.tokens),
+      ...measured(side => perfShare(side.terms?.[name]?.measured_s_per_token, side.wall_s_per_token))];
+    };
+    const abbreviations = { launches: 'launches', syncs: 'fences', disk_bytes: 'disk bytes',
+      page_cache_bytes: 'page-cache bytes', rollbacks: 'rollbacks', target_passes: 'target passes',
+      draft_passes: 'draft passes', launched_tokens: 'evaluated tokens' };
+    const counts = side => Object.entries(side?.counts || {}).filter(([, value]) => Number.isFinite(value))
+      .map(([key, value]) => `${value} ${abbreviations[key] || key}`).join(' · ');
+    const diagnostics = side => {
+      const labels = { device_interval: 'GPU event span', host_completion_wait: 'completion wait' };
+      return Object.entries(side?.observed_s || {}).filter(([key, secs]) => labels[key] && Number.isFinite(secs))
+        .map(([key, secs]) => `${labels[key]} ${perfShare(secs / side.tokens, side.wall_s_per_token)}`).join(' · ');
+    };
+    const row = (name, cells) => cells.some(cell => cell !== '—')
+      ? h('tr', {}, h('th', { scope: 'row' }, name), ...cells.map(s => h('td', {}, s))) : null;
+    const rows = [
+      ...Object.keys(PERF_LABELS).slice(0, 7).map(key => row(PERF_LABELS[key], values(key))),
+      row('Unattributed', ['—', ...measured(side => perfShare(side.unattributed_s_per_token, side.wall_s_per_token))]),
+      row('Whole step', [bound(before?.wall_floor_s_per_token, after?.wall_floor_s_per_token,
+        estimated?.wall_floor_s == null ? null : estimated.wall_floor_s / estimated.tokens),
+      ...measured(side => perfRate(side.wall_s_per_token))]),
+      row('Gap to roofline', ['—', ...measured(side => perfShare(side.wall_gap_s_per_token, side.wall_s_per_token))]),
+    ].filter(Boolean);
+    if (!rows.length) return null;
+    return h('div', { class: 'dk-perf-window' }, h('table', { class: 'dk-perf-table', 'aria-label': label },
+      h('thead', {}, h('tr', {}, ...[label, 'Roofline', ...(before ? [after ? 'Before' : 'Measured'] : []),
+        ...(after ? ['After'] : [])]
+        .map(s => h('th', { scope: 'col' }, s)))),
+      h('tbody', {}, ...rows)),
+      counts(before) ? h('div', { class: 'dk-perf-meta' }, 'Before · ' + counts(before)) : null,
+      counts(after) ? h('div', { class: 'dk-perf-meta' }, 'After · ' + counts(after)) : null,
+      diagnostics(before) ? h('div', { class: 'dk-perf-meta' }, 'Overlapping before · ' + diagnostics(before)) : null,
+      diagnostics(after) ? h('div', { class: 'dk-perf-meta' }, 'Overlapping after · ' + diagnostics(after)) : null);
+  }
+
+  function representativeCase(value) {
+    const samples = value?.samples?.filter(sample => sample.performance) || [];
+    samples.sort((a, b) => a.seconds - b.seconds);
+    return samples[Math.floor(samples.length / 2)]?.performance || value?.first?.performance || {};
+  }
+
+  function speedReadout(live, choice, plan) {
+    const attention = live?.execution?.attention_measurement;
+    const base = choice?.rows?.find(arm => arm.id === 'builtin');
+    const baseline = Object.entries(base?.cases || {}).flatMap(([name, value]) =>
+      Object.entries(representativeCase(value)).map(([phase, before]) =>
+        perfTable(`${PERF_LABELS[phase] || phase} · ${name}`, before))).filter(Boolean);
+    const arms = (choice?.rows || []).filter(arm => arm.id !== 'builtin').map(arm => {
+      const rows = Object.entries(arm.cases || {}).flatMap(([name, value]) => {
+        const before = representativeCase(base?.cases?.[name]);
+        return Object.entries(representativeCase(value)).map(([phase, after]) =>
+          perfTable(`${PERF_LABELS[phase] || phase} · ${name}`, before[phase], after));
+      });
+      const gain = Number.isFinite(arm.worst_gain) ? `${arm.worst_gain.toFixed(2)}× across prompts` : '';
+      const intervals = Object.entries(arm.cases || {}).flatMap(([name, c]) => {
+        const ci = c.gain_interval;
+        if (!ci) return [];
+        const range = Number.isFinite(ci.low) ? `${ci.low.toFixed(2)}–${ci.high.toFixed(2)}×` : 'unresolved';
+        return [h('div', { class: 'dk-perf-meta' }, `${name} · ${range} · ${ci.samples} pairs`)];
+      });
+      return h('details', {}, h('summary', {}, arm.label), h('div', { class: 'dk-perf-meta' },
+        [PERF_OUTCOMES[arm.outcome], arm.reason, gain].filter(Boolean).join(' · ')), ...intervals, ...rows);
+    });
+    if (attention?.windows) arms.push(h('details', {}, h('summary', {}, `Attention · ${attention.label}`),
+      ...Object.entries(attention.windows).map(([label, pair]) => perfTable(label, pair.before, pair.after))));
+    const bounds = Object.entries(plan?.bounds || {}).map(([phase, bound]) =>
+      perfTable(`${PERF_LABELS[phase] || phase} · ${bound.tokens} ${bound.tokens === 1 ? 'token' : 'tokens'}`,
+        null, null, bound)).filter(Boolean);
+    const machine = choice?.machine || attention?.machine || plan?.machine;
+    const candidates = choice?.machine?.candidates || plan?.machine?.candidates || attention?.machine?.candidates || {};
+    if (!baseline.length && !arms.length && !bounds.length && !Object.keys(candidates).length) return null;
+    const headroom = machine?.memory?.available_bytes;
+    const metal = Object.values(machine?.topology?.executors || {}).find(executor => typeof executor.unified === 'boolean');
+    const deviceName = metal?.name || machine?.device?.replace(/^(mps|mlx|cpu|cuda):/, '');
+    const device = [deviceName, metal ? (metal.unified ? 'Unified memory' : 'Dedicated GPU memory') : '',
+      Number.isFinite(headroom) ? `${(headroom / GB).toFixed(1)} GiB headroom` : '']
+      .filter(Boolean).join(' · ');
+    return h('details', { class: 'dk-perf' }, h('summary', { 'data-tiph': 'Performance breakdown',
+      'data-tipmd': 'Each roofline is the token rate implied by one resource limit. Measured terms are shares of the step. '
+        + 'The gap is the share of elapsed time above the whole-step estimate. Overlapping observations can exceed '
+        + 'the exclusive shares. A dash marks a quantity with no priced or measured value.' }, 'Performance breakdown'),
+      h('div', { class: 'dk-perf-meta' }, device),
+      ...Object.values(candidates).map(item =>
+        h('div', { class: 'dk-perf-meta', 'data-tiph': item.label, 'data-tipmd': item.probe_detail || item.reason },
+          [item.label, item.reason].filter(Boolean).join(' · '))),
+      baseline.length ? h('details', {}, h('summary', {}, 'Built-in'), ...baseline) : null, ...arms,
+      bounds.length ? h('details', {}, h('summary', {}, 'Checkpoint estimates'), ...bounds) : null);
+  }
+
   function speedStation() {
     const st = h('div', { class: 'dk-s dk-speed' }, head('Speed', note('backend')));
     D.backendControls = D.rows.backend ? h('div', { class: 'dk-backend-options' }, backendControls()) : null;
@@ -488,7 +597,39 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', value: val('attention') || 'auto',
       options: a.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('attention', v) }).el));
     const c = D.rows.compile;
-    if (c) st.append(onoff({ label: 'Compile', note: note('compile'), value: val('compile'), disabled: !c.available, why: c.why_not, onChange: v => setv('compile', v) }).el);
+    const k = D.rows.kernel_policy, measuring = k?.available && val('kernel_policy') === 'auto';
+    const state = topic('engine').value;
+    const live = state?.repo === D.repo && (state?.backend === val('backend') || val('backend') === 'auto') ? state : null;
+    const result = kernelReceipt(live);
+    if (c) st.append(onoff({ label: 'Compile', note: note('compile'), value: measuring ? false : val('compile'),
+      disabled: !c.available || measuring, why: measuring ? 'Kernel measurement chooses the forward path.' : c.why_not,
+      onChange: v => setv('compile', v) }).el);
+    if (k?.available) {
+      const selector = seg({ cls: 'dk-mini dk-names dk-wrap', label: k.label, value: val('kernel_policy') || 'builtin',
+        options: k.choices.map(c => ({ ...c, note: note('kernel_policy'), option: c.value })),
+        onPick: v => setv('kernel_policy', v, true) }).el;
+      st.append(stack(k.label, note('kernel_policy'), selector));
+      if (measuring && result) {
+        const elapsed = result.cached ? 'Saved measurement' : result.measurement_s != null ? result.measurement_s.toFixed(1) + ' s measured' : '';
+        const timings = result.rows?.map(arm => {
+          const setup = Object.entries(arm.setup_seconds || {}).map(([name, seconds]) => `${name} ${seconds.toFixed(2)} s`);
+          const first = Object.entries(arm.cases || {}).map(([name, sample]) =>
+            sample.first?.seconds != null ? `${name} first ${sample.first.seconds.toFixed(2)} s` : '').filter(Boolean);
+          return [arm.label, arm.reason, ...setup, ...first].filter(Boolean).join(' · ');
+        }) || [];
+        st.append(h('span', { class: 'dk-note has-info', 'data-tiph': 'Kernel measurement',
+          'data-tipmd': [result.reason, result.activation_error, ...timings].filter(Boolean).join('\n\n') },
+          [result.label, elapsed].filter(Boolean).join(' · ')));
+      }
+    }
+    const performance = h('div', { class: 'dk-perf-slot' });
+    D.speedReadout = () => {
+      const item = speedReadout(live, measuring ? result : null, D.planKey === JSON.stringify(D.spec) ? D.plan?.performance : null);
+      if (item) item.open = performance.firstElementChild?.open || false;
+      performance.replaceChildren(...(item ? [item] : []));
+    };
+    D.speedReadout();
+    st.append(performance);
     const s = D.rows['speculative.mode'];
     if (s?.available) {
       const mode = val('speculative.mode') || 'off';
@@ -670,7 +811,13 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     if (!pf) await modelPrefs;
     restoreReleasedBackend(topic('compute').value);
     const spec = D.repo === r && D.facts ? nest(D.spec) : nest(pf.get('spec:' + r, {}) || {});
-    return { repo: r, ...spec, backend: preferredBackend() };
+    const backend = preferredBackend();
+    if (spec.kernel_policy === 'auto' && isRemote(backend)) spec.compile = false;
+    return { repo: r, ...spec, backend };
+  }
+  function kernelReceipt(state) {
+    const result = state?.execution?.cuda_chooser || state?.execution?.kernel_choice;
+    return result?.label ? result : null;
   }
   async function load(r = open && D.repo ? D.repo : repo()) {
     if (!r) { toast({ kind: 'err', text: 'Choose a model in the Menu first.' }); return; }
@@ -680,7 +827,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     drawFoot();
     try {
       const st = await loading;
-      toast({ kind: 'ok', text: `Loaded ${st?.name || r.split('/').pop()}${st?.backend ? ' · ' + st.backend : ''}` });
+      const measured = spec.kernel_policy === 'auto' && kernelReceipt(st);
+      toast({ kind: 'ok', text: [`Loaded ${st?.name || r.split('/').pop()}`, st?.backend, measured?.label].filter(Boolean).join(' · ') });
       window.dispatchEvent(new Event('bistro:model'));
       toggle(false);
     } catch (e) {

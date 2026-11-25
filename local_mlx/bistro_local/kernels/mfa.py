@@ -15,14 +15,11 @@ records the reason in `status()`.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import threading
 from pathlib import Path
 from typing import Any
-
-import torch
-
-from bistro.telemetry import log_space
 
 REPO_ROOT = next(
     (p for p in Path(__file__).resolve().parents if (p / "universal-metal-flash-attention-main").is_dir()),
@@ -42,6 +39,8 @@ _NOTED: set[str] = set()
 
 
 def _note_once(key: str, msg: str) -> None:
+    from bistro.telemetry import log_space
+
     with _LOCK:
         if key in _NOTED:
             return
@@ -88,7 +87,13 @@ OPT_IN = "BISTRO_UMFA"
 def _probe_fingerprint() -> str:
     """Fingerprint tying a cached child-probe verdict to torch, OS, and compiled UMFA binaries."""
     import platform
-    parts = [platform.platform(), f"torch-{torch.__version__}"]
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        torch_version = version("torch")
+    except PackageNotFoundError:
+        torch_version = "uninstalled"
+    parts = [platform.platform(), f"torch-{torch_version}"]
     for p in (
         UMFA_SWIFT_RELEASE / "libMFAFFI.dylib",
         UMFA_SWIFT_DEBUG / "libMFAFFI.dylib",
@@ -145,7 +150,8 @@ def probe_safe(*, force: bool = False, timeout_s: float = 15.0, cache=None) -> d
 
 
 def is_available() -> bool:
-    import os
+    import torch
+
     mode = os.environ.get(OPT_IN, "")
     if mode == "probe":
         verdict = probe_safe()
@@ -153,8 +159,9 @@ def is_available() -> bool:
             _note_once("probe-fail", f"Metal Flash Attention disabled by isolated probe ({verdict.get('reason', 'failed')})")
             return False
     elif mode != "1":
-        _note_once("opt-in", "Metal Flash Attention is built but not loaded: its operator override traps on this torch "
-                   f"build's MPS stream (set {OPT_IN}=1 or {OPT_IN}=probe to test it safely in a separate process)")
+        if is_built():
+            _note_once("opt-in", "Metal Flash Attention is built but not loaded. Its process-wide SDPA override "
+                       f"requires an opt-in ({OPT_IN}=probe runs the isolated MPS check).")
         return False
     if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
         return False
@@ -168,9 +175,12 @@ def is_available() -> bool:
 
 
 def status() -> dict[str, Any]:
-    ext = _load_extension()
+    """Describe the current candidate without loading or probing the extension."""
+    with _LOCK:
+        ext, load_error, runtime_error = _EXT, _LOAD_ERROR, _RUNTIME_ERROR
+    built = is_built()
     ver = None
-    metal_ok = False
+    metal_ok = None
     if ext is not None:
         try:
             ver = tuple(ext.get_version())
@@ -180,18 +190,48 @@ def status() -> dict[str, Any]:
             metal_ok = bool(ext.is_metal_available())
         except Exception:
             metal_ok = False
+    mode = os.environ.get(OPT_IN, "")
+    verdict = None
+    if built and ext is None:
+        from ..tuner import KernelCache
+
+        verdict = KernelCache().load_probe("umfa_mps_sdpa", _probe_fingerprint())
+    if ext is not None:
+        state, reason = ("loaded", "The extension is loaded in this process") if metal_ok else (
+            "unavailable", "The loaded extension did not report an available Metal device")
+    elif load_error:
+        state, reason = "load_failed", load_error
+    elif not built:
+        state, reason = "missing", "The local Swift and PyTorch extension build is absent"
+    elif mode in ("1", "probe"):
+        state, reason = "not_loaded", "The extension is built and opt-in is set"
+    else:
+        state, reason = "disabled", "Off by default. It hasn’t been checked on this Torch build."
+        if verdict and verdict.get("ok"):
+            reason = "Off by default. It passed the isolated check on this Torch build."
+        elif verdict and verdict.get("crashed") and verdict.get("signal") == "SIGTRAP":
+            reason = "Off by default. Its attention override hit an MPS stream trap on this Torch build."
+        elif verdict and not verdict.get("timed_out"):
+            reason = "Off by default. It failed its isolated check on this Torch build."
+        elif verdict:
+            reason = "Off by default. Its isolated check timed out on this Torch build."
     return {
-        "built": is_built(),
+        "label": "Metal Flash Attention",
+        "state": state, "reason": reason,
+        "probe_detail": f"{verdict['fingerprint']} · {verdict.get('reason', '')}" if verdict else None,
+        "built": built,
         "loaded": ext is not None,
         "metal_available": metal_ok,
-        "mps_available": bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+        "mps_available": bool(getattr(getattr(sys.modules.get("torch"), "mps", None), "is_available", lambda: False)()),
         "version": ver,
-        "load_error": _LOAD_ERROR or None,
-        "runtime_error": _RUNTIME_ERROR or None,
+        "load_error": load_error or None,
+        "runtime_error": runtime_error or None,
     }
 
 
 def _can_use_umfa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
+    import torch
+
     return (
         query.device.type == "mps"
         and key.device.type == "mps"
@@ -213,6 +253,8 @@ def _call_umfa(
     scale: float | None = None,
     precision: str | None = None,
 ) -> torch.Tensor:
+    import torch
+
     global _RUNTIME_ERROR
     ext = _load_extension()
     if ext is None:

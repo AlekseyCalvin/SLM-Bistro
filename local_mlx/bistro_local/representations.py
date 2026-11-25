@@ -278,3 +278,50 @@ def _pool_modes(mode: str, config: dict) -> list[str]:
 def unload_if_loaded():
     if ENGINE.current is not None:
         ENGINE.unload()
+
+
+def maxsim_scores(queries, documents, query_lengths=None, document_lengths=None):
+    """Score projected token vectors, [B, Q, D] against [B, K, T, D], in FP32.
+
+    A document with no valid tokens scores -inf. Padding is excluded on both
+    axes. Inputs can already be normalized when the encoder uses cosine.
+    """
+    import torch
+
+    if (queries.ndim != 3 or documents.ndim != 4 or queries.shape[0] != documents.shape[0]
+            or queries.shape[-1] != documents.shape[-1] or not queries.shape[-1]):
+        raise ValueError("Expected queries [B,Q,D] and documents [B,K,T,D] with a shared batch and width")
+    if not queries.is_floating_point() or not documents.is_floating_point() or queries.device != documents.device:
+        raise ValueError("Token vectors must be floating tensors on the same device")
+    batches, q_tokens, width = queries.shape
+    _, candidates, d_tokens, _ = documents.shape
+    dev = queries.device
+
+    def lengths(values, shape, limit):
+        if values is None:
+            return torch.full(shape, limit, dtype=torch.long, device=dev)
+        values = torch.as_tensor(values)
+        if (values.shape != shape or values.dtype not in (torch.int32, torch.int64)
+                or bool(((values < 0) | (values > limit)).any())):
+            raise ValueError("Lengths must be integer counts within the padded tensor dimensions")
+        return values.to(dev)
+
+    q_lengths = lengths(query_lengths, (batches,), q_tokens)
+    d_lengths = lengths(document_lengths, (batches, candidates), d_tokens)
+    if not batches or not candidates or not q_tokens or not d_tokens:
+        return torch.zeros((batches, candidates), device=dev, dtype=torch.float32).masked_fill(d_lengths == 0, -torch.inf)
+
+    q_mask = torch.arange(q_tokens, device=dev) < q_lengths[:, None]
+    d_positions = torch.arange(d_tokens, device=dev)
+    q = queries.float()
+    # Bound the pair-score tensor and read each query only once per document chunk.
+    chunk = max(1, (1 << 20) // (batches * q_tokens * d_tokens))
+    scores = []
+    for begin in range(0, candidates, chunk):
+        d = documents[:, begin:begin + chunk].float().reshape(batches, -1, width)
+        sizes = d_lengths[:, begin:begin + chunk]
+        dots = torch.bmm(q, d.transpose(1, 2)).reshape(batches, q_tokens, -1, d_tokens)
+        best = dots.masked_fill(d_positions >= sizes[:, None, :, None], -torch.inf).amax(dim=-1)
+        totals = best.masked_fill(~q_mask[..., None], 0).sum(dim=1)
+        scores.append(totals.masked_fill(sizes == 0, -torch.inf))
+    return torch.cat(scores, dim=1)

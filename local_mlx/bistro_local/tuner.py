@@ -708,13 +708,12 @@ def select_from_evidence(
             pool = safe
 
     def _pick_fastest(group: list[CandidateEvidence]) -> CandidateEvidence:
-        fastest = min(c.latency_ms for c in group if c.latency_ms is not None)
-        near = [c for c in group if c.latency_ms is not None and c.latency_ms <= fastest * near_factor]
-        for pref in evidence.tie_prefer:
-            for c in near:
-                if c.id == pref:
-                    return c
-        return min(near, key=lambda c: (c.latency_ms if c.latency_ms is not None else math.inf, c.id))
+        from .kernel_chooser import pick_latency
+
+        ordered = sorted(group, key=lambda c: c.id)
+        winner = pick_latency({c.id: c.latency_ms for c in ordered if c.latency_ms is not None},
+                              evidence.tie_prefer, near_factor)
+        return next(c for c in ordered if c.id == winner)
 
     # 2. Precision tier admission within the memory-safe pool.
     admitted: list[CandidateEvidence] = []
@@ -1024,6 +1023,7 @@ def run_capability_probe(
                 "detail": detail,
                 "reason": (
                     f"child probe killed by {sig} (rc={rc})"
+                    + (f": {' | '.join(stderr_tail)[:240]}" if stderr_tail else "")
                     if sig
                     else f"child probe exited {rc}: {' | '.join(stderr_tail)[:240]}"
                 ),

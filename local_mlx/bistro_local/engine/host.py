@@ -309,7 +309,8 @@ def options(repo="", backend="auto"):
     effective = (model.get("backend") or ("mlx" if HAS_MLX else "torch-cpu")) if backend == "auto" else backend
     if effective == "torch":
         effective = next((k["id"] for k in kernels if k["available"] and k["id"] in ("torch-mps", "torch-cuda")), "torch-cpu")
-    if effective.startswith("remote:"):
+    remote = effective.startswith("remote:")
+    if remote:
         effective = "torch-cuda" if engine["device"] == "cuda" else "torch-cpu"
     mlx = str(effective).startswith("mlx")
     llama = effective in kv_formats.GGUF
@@ -343,15 +344,19 @@ def options(repo="", backend="auto"):
              why="Select a context limit for the GGUF server." if llama else ""),
         _row("compile", "Compile", "Speed", "boolean", False,
              why="" if effective in ("torch-cpu", "torch-cuda") else "Whole-model compilation runs with Torch on the CPU or CUDA."),
+        _row("kernel_policy", "Kernels", "Speed", "select", "builtin",
+             [choice("builtin", "Built-in"), choice("auto", "Measure kernels")],
+             why="" if effective == "torch-mps" or remote and effective == "torch-cuda"
+             else "This backend uses its built-in kernels."),
         _row("speculative.mode", "Speculative decoding", "Speed", "select", "off",
              [choice("off", "Off"), *([choice("prompt lookup", "Prompt lookup")] if mlx_text or str(effective).startswith("torch") else []),
-              *([choice("draft model", "Draft model")] if mlx_text or llama or effective == "torch-cpu" else []),
+              *([choice("draft model", "Draft model")] if mlx_text or llama or str(effective).startswith("torch") else []),
               *([choice("mtp", "Checkpoint MTP")] if model.get("mtp") and (llama or str(effective).startswith("torch")) else []),
               *([choice("self · early exit", "Self · early exit"), choice("self · layer skip", "Self · layer skip"),
-                 choice("block drafter", "Block drafter")] if effective == "torch-cpu" else [])],
+                 choice("block drafter", "Block drafter")] if str(effective).startswith("torch") else [])],
              why="The multimodal worker does not use this draft policy." if effective == "mlx-vlm" else ""),
         _row("speculative.repo", "Draft model", "Speed", "text", "",
-             why="" if mlx_text or llama or effective == "torch-cpu" else "This route uses prompt lookup."),
+             why="" if mlx_text or llama or str(effective).startswith("torch") else "This route uses prompt lookup."),
         _row("speculative.tokens", "Draft tokens", "Speed", "integer", 4, low=1, high=16, step=1),
         _row("adapters.0.path", "Adapter", "Adapters", "text", "",
              why="" if mlx_text or llama or str(effective).startswith("torch") else "This route does not attach adapters."),

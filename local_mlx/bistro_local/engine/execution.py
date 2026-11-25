@@ -159,7 +159,7 @@ def configure(request, backend):
             why["speculative"] = "This Torch route does not implement that proposal mode."
             mode = "off"
     _LOAD_CACHE.set(kv)
-    if request.compile and backend in ("mlx", "llama.cpp", "torch-mps"):
+    if request.compile and backend not in ("torch-cpu", "torch-cuda"):
         why["compile"] = "This kernel has no verified whole-model compile route."
     return kv, dict(mode=mode, repo=repo, tokens=draft_tokens, skip=spec.get("skip", .5)), why
 
@@ -181,7 +181,57 @@ def _adapter_identity(bundle):
                 stamps=file_stamps, legacy=getattr(bundle, "active_adapters", []))
 
 
-def attach(bundle, backend, kv, speculative, why, request):
+def release_kernel_choice(bundle):
+    undo = getattr(bundle, "_engine_kernel_undo", None)
+    if undo is not None:
+        undo()
+        bundle._engine_kernel_undo = None
+
+
+def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
+    old = getattr(bundle, "_engine_kernel_choice", {})
+    release_kernel_choice(bundle)
+    policy = getattr(request, "kernel_policy", "builtin")
+    choice = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False, "rows": []}
+    if policy == "auto":
+        if kind != "torch" or getattr(bundle, "runtime", None) != "torch · mps":
+            choice["reason"] = "No measured candidates for this local backend."
+        elif (speculative["mode"] != "off" or getattr(bundle, "_engine_adapter_paths", [])
+              or kv.scheme not in ("full", "affine")
+              or kv.window or kv.resident_tokens is not None):
+            choice["reason"] = "This setup uses the built-in kernels for its model, cache or generation settings."
+        else:
+            from ..kernels import metal_candidates
+            from ..kernel_chooser import _RestoreFailure
+
+            try:
+                measured, undo = metal_candidates.measure(
+                    bundle, request, cache=kv.describe(), context=getattr(bundle, "_engine_context", 0) or 0,
+                    cancelled=cancelled,
+                )
+            except _RestoreFailure:
+                raise
+            except InterruptedError:
+                choice["reason"] = "Kernel measurement was cancelled."
+            except Exception as exc:
+                choice["reason"] = f"Measurement could not run ({type(exc).__name__})."
+            else:
+                if measured is None:
+                    choice["reason"] = "No compatible candidate for the loaded model and precision."
+                else:
+                    choice = measured
+                    bundle._engine_kernel_undo = undo
+    bundle._engine_kernel_choice = choice
+    previous = (old.get("winner", "builtin"), old.get("version", ""))
+    current = (choice["winner"], choice["version"])
+    if previous != current:
+        bundle._engine_prefix = None
+    if current[0] != "builtin" and getattr(bundle, "_engine_cache_sig", None):
+        from ..kv_tiers import signature
+        bundle._engine_cache_sig = signature(base=bundle._engine_cache_sig, kernel=current)
+
+
+def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
     from .. import dual, serve
 
     kind = serve._kind(bundle)
@@ -315,6 +365,7 @@ def attach(bundle, backend, kv, speculative, why, request):
     if kv.resident_tokens is not None:
         from .kv_store import PAGE_TOKENS
         kv.resident_tokens = max(PAGE_TOKENS, kv.resident_tokens // PAGE_TOKENS * PAGE_TOKENS)
+    _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled)
     bundle._engine_kv = kv.describe()
     if kind == "mlx":
         KV.resident_tokens = kv.resident_tokens

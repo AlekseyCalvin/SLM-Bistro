@@ -320,6 +320,9 @@ def load(settings, stop, transport=None):
         result["remote"] = dict(session_id=sid, backend=result["backend"], device=device,
                                 label=session['name'].removesuffix(' · Standard'),
                                 hardware=session.get("hardware", {}), deadline=session["deadline"])
+        if "chooser" in result:
+            result["remote"]["chooser"] = result["chooser"]
+            result.setdefault("execution", {})["cuda_chooser"] = result["chooser"]
         result["backend"], result["spec"] = settings.backend, asdict(settings)
         result["effective"]["backend"] = settings.backend
         return RemoteBundle(settings.repo, device, result.get("context") or 0, transport, result)

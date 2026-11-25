@@ -14,9 +14,110 @@ import time
 import traceback
 
 
+_CHOOSER_UNDO = None
+
+
 def _write(file, event, value):
     file.write(json.dumps({"event": event, "value": value}, ensure_ascii=False) + "\n")
     file.flush()
+
+
+def _release_chooser():
+    global _CHOOSER_UNDO
+    if _CHOOSER_UNDO is not None:
+        try:
+            _CHOOSER_UNDO()
+        except Exception:
+            pass
+        _CHOOSER_UNDO = None
+
+
+def _run_cuda_chooser(spec, receipt, install_seconds, emit, *, repeats=3, max_new_tokens=20):
+    global _CHOOSER_UNDO
+    import torch
+    from .. import dual, paths
+    from ..cuda_candidates import activate, build_cuda_candidates, build_cuda_model_key, build_plain_case, choose, cuda_environment
+    from ..perf import machine as perf_machine, workload as perf_workload
+    from ..perf.measurement import Measurement
+
+    bundle = dual.DUAL.current
+    model = getattr(bundle, "model", None) if bundle is not None else None
+    if model is None or getattr(bundle, "offload", None) is not None:
+        return None
+    env = cuda_environment(model)
+    if not env["device"].startswith("cuda"):
+        return None
+    tok = getattr(bundle, "tokenizer", None)
+    prompt = "Explain why the sky is blue in three sentences."
+    if tok is not None and hasattr(tok, "encode"):
+        try:
+            if getattr(tok, "chat_template", None):
+                text = tok.apply_chat_template(
+                    [{"role": "user", "content": prompt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                ids = tok(text, return_tensors="pt").input_ids
+            else:
+                ids = tok(prompt, return_tensors="pt").input_ids
+        except Exception:
+            ids = None
+    else:
+        ids = None
+    if ids is None or ids.numel() == 0:
+        ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+
+    emit("Tuning CUDA kernels for checkpoint benchmarks")
+    dtype_name = getattr(bundle, "dtype_str", None) or "bfloat16"
+    setup_timings = {"hub_kernels": (("install", round(install_seconds, 4)),),
+                     "hub_activation_silu_mul": (("install", round(install_seconds, 4)),),
+                     "helion_triton": (("install", round(install_seconds, 4)),)} if install_seconds > 0 else None
+    key = build_cuda_model_key(
+        model,
+        repo=spec.repo,
+        revision=str(receipt.get("revision") or ""),
+        dtype=dtype_name,
+        cache_mode="dynamic",
+    )
+    arms = build_cuda_candidates(
+        model,
+        cache_len=max(1024, int(receipt.get("context") or 1024)),
+        include_compile=False,
+        include_helion=False,
+        setup_timings=setup_timings,
+    )
+    if not arms:
+        return {"winner": "builtin", "label": "Built-in", "version": "", "cached": False, "rows": [], "env": env}
+    facts = (
+        perf_machine.probe("cuda", paths.SETTINGS_DIR, cache_dir=paths.SETTINGS_DIR / "machine-facts")
+        if torch.cuda.is_available()
+        else perf_machine.load("cuda", paths.SETTINGS_DIR, paths.SETTINGS_DIR / "machine-facts")
+    )
+    work = None
+    try:
+        model_stats = perf_workload.torch_checkpoint(model, receipt.get("effective") or {}, "cuda", dtype_name)
+        n_prompt = int(ids.shape[-1])
+        work = [
+            perf_workload.checkpoint(*model_stats, phase="prefill", tokens=n_prompt, context=0,
+                                     precision=dtype_name, output_rows=1, syncs=1, sync_kind="device_fence"),
+            perf_workload.checkpoint(*model_stats, phase="decode", tokens=max(1, int(max_new_tokens) - 1), context=n_prompt,
+                                     precision=dtype_name, syncs=1, sync_kind="device_fence"),
+        ]
+    except Exception:
+        work = None
+    case = build_plain_case(ids, max_new_tokens=max_new_tokens, workload=work)
+    choice = choose(
+        model,
+        key,
+        arms,
+        [case],
+        cache_dir=paths.SETTINGS_DIR / "kernel-chooser",
+        repeats=repeats,
+        machine=facts,
+        measurement=Measurement(budget_s=120.0),
+    )
+    _CHOOSER_UNDO = activate(model, choice, arms)
+    return {**choice, "install_seconds": round(install_seconds, 4), "env": env}
 
 
 def _request(row, out, cancel):
@@ -24,15 +125,51 @@ def _request(row, out, cancel):
     if name == "load":
         from ..remote_env import inference_requirements, install
 
+        _release_chooser()
         scheme = payload.pop("_checkpoint_scheme", "")
-        install(inference_requirements(payload, scheme), report=lambda text: _write(
+        override = payload.pop("_cuda_chooser", None)
+        policy = str(payload.get("kernel_policy") or "builtin").strip().lower()
+        run_chooser = (policy == "auto") if override is None else bool(override)
+        chooser_repeats = int(payload.pop("_cuda_chooser_repeats", 3))
+        chooser_tokens = int(payload.pop("_cuda_chooser_tokens", 20))
+        req_payload = {**payload, **({"_cuda_chooser": True} if override else {})}
+        t_setup = time.perf_counter()
+        install(inference_requirements(req_payload, scheme), report=lambda text: _write(
             out, "activity", {"text": text, "stage": "setup"}))
+        install_seconds = time.perf_counter() - t_setup
         if payload["backend"].startswith("llama.cpp"):
             _ensure_llama(payload["backend"] == "llama.cpp-cuda")
         from .rpc import LoadSpec, _load_model
 
         _write(out, "stage", {"stage": "load"})
-        _write(out, "end", _load_model(LoadSpec(**payload)))
+        spec = LoadSpec(**payload)
+        receipt = _load_model(spec)
+        if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
+            if run_chooser:
+                try:
+                    chooser = _run_cuda_chooser(
+                        spec,
+                        receipt,
+                        install_seconds,
+                        lambda text: _write(out, "activity", {"text": text, "stage": "chooser"}),
+                        repeats=chooser_repeats,
+                        max_new_tokens=chooser_tokens,
+                    )
+                except Exception as exc:
+                    chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
+                               "rows": [], "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
+                           "rows": [], "policy": "builtin"}
+            if chooser is not None:
+                receipt["chooser"] = chooser
+                receipt.setdefault("execution", {})["cuda_kernel"] = {
+                    "winner": chooser.get("winner"),
+                    "label": chooser.get("label"),
+                    "version": chooser.get("version"),
+                    "cached": chooser.get("cached"),
+                }
+        _write(out, "end", receipt)
     elif name == "tokens":
         from .generate import count_tokens
 

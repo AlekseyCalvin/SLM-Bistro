@@ -46,6 +46,13 @@ def inference_requirements(spec, checkpoint_scheme=""):
         requirements["hqq"] = None
     if checkpoint_scheme in ("bitsandbytes", "bnb_4bit", "bnb_8bit"):
         requirements["bitsandbytes"] = None
+    if spec.get("backend") == "torch-cuda":
+        explicit = spec.get("cuda_kernels")
+        policy = str(spec.get("kernel_policy") or "builtin").strip().lower()
+        want = explicit if explicit is not None else (bool(spec.get("_cuda_chooser")) or policy != "builtin")
+        if want:
+            requirements["kernels"] = "0.17.2"
+            requirements["helion"] = None
     return requirements
 
 
@@ -75,6 +82,12 @@ def install(requirements, report=print):
         with TemporaryDirectory(prefix="bistro-wheels-") as tmp:
             held = Path(tmp) / "constraints.txt"
             pins = [f"{name}=={v}" for name in CORE if (v := package_version(name))]
+            if any(req == "kernels" or req.startswith("kernels>") for req in need):
+                try:
+                    from transformers.utils.import_utils import KERNELS_MAX_VERSION, KERNELS_MIN_VERSION
+                    pins.append(f"kernels>={KERNELS_MIN_VERSION},<{KERNELS_MAX_VERSION}")
+                except Exception:
+                    pass
             held.write_text("\n".join(pins) + "\n")
             subprocess.run([*pip, "install", "-q", "--only-binary=:all:", "-c", str(held), *need],
                            check=True, stdin=subprocess.DEVNULL, env=env)

@@ -44,8 +44,8 @@ def prepare_torch(bundle, spec, why):
     mode = spec["mode"]
     if mode in ("off", "prompt lookup"):
         return
-    if getattr(bundle, "runtime", "") != "torch · cpu":
-        why["speculative"] = "Draft and self-speculative Torch modes currently require the CPU path."
+    if not getattr(bundle, "runtime", "").startswith("torch · "):
+        why["speculative"] = "Draft and self-speculative Torch modes require a Torch runtime."
         spec["mode"] = "off"
         return
     if mode.startswith("self"):
@@ -55,6 +55,7 @@ def prepare_torch(bundle, spec, why):
         why["speculative"] = "Choose a draft checkpoint first."
         spec["mode"] = "off"
         return
+    import torch
     from bistro import speculative
     from .. import library
     from pathlib import Path
@@ -65,10 +66,13 @@ def prepare_torch(bundle, spec, why):
             lease = library.Lease(source)
             source = str(lease.prepare())
         if mode == "draft model":
-            dtype = next(bundle.model.parameters()).dtype
+            p = next((x for x in bundle.model.parameters() if x.is_floating_point()), None)
+            dtype = p.dtype if p is not None else torch.float32
+            device = p.device if p is not None else torch.device("cpu")
+            draft_dtype = dtype if (device.type != "cpu" or dtype != torch.float16) else torch.float32
             try:
                 bundle._engine_draft, tok = speculative._load_draft(
-                    source, None, dtype, speculative._target_scheme(bundle.model))
+                    source, None, draft_dtype, speculative._target_scheme(bundle.model), device=device)
             finally:
                 speculative._DRAFTS.clear()
             bundle._engine_draft_tokenizer = tok

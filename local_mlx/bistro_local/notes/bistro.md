@@ -432,6 +432,25 @@ Compile supported forward operations using TorchInductor with the kit’s dynami
 
 Request additional kernel autotuning and the kit’s freezing option. This can raise compile time and temporary resource use; a benefit on one shape does not establish a benefit on every prompt.
 
+### bistro.kernels
+
+**Measure kernels** tries compatible implementations during model load. The trial compares complete requests on the same model, runtime and device. It records candidate setup and first-use time separately from the warmed prefill and generated-token timing. The comparison uses a built-in replay as its reference, so an operator that is fast by itself still needs to improve the full request.
+
+On Torch MPS with the optional Hugging Face Kernels pack, a compatible model may fetch a pinned Metal artifact on its first measurement. The candidate must pass an isolated replay before the worker loads it.
+
+The **oracle** checks that candidate outputs agree within the numeric tolerance and that greedy generation returns exactly the same tokens as the reference. A candidate must also preserve the model hooks used by the app. The measurement alternates candidate and reference and checks an interval for the median paired gain after 9, 12 and 15 pairs. An interval entirely above or below parity establishes direction even when the gain is imprecise. An interval that includes parity counts as a tie when both ends are within 10% of its median. A candidate is kept only when every measured prompt clears parity. The time limit can end a trial while its result is still open.
+
+Typical: Built-in for ordinary loads. Use Measure kernels to check whether a compatible candidate helps this checkpoint and runtime.
+Source: Bistro's shared chooser and measurement policy, [Hugging Face Kernels for Metal](https://huggingface.co/docs/kernels/en/builder/metal) and [PyTorch Helion autotuning](https://helionlang.com/deployment_autotuning.html).
+
+#### builtin
+
+Run with the backend's standard kernels and skip the timing trial at model load.
+
+#### auto
+
+Replay the model on compatible candidates and save the resolved result for this model and runtime.
+
 ### bistro.gguf-file-optional
 
 Alias: frame.gguf-file

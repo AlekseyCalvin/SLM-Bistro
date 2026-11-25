@@ -41,6 +41,7 @@ class LoadSpec:
     trust_remote_code: bool = True
     revision: str = ""
     gguf_file: str = ""
+    kernel_policy: str = "builtin"
 
 
 @contextmanager
@@ -85,6 +86,8 @@ def _receipt(bundle, spec):
                     or sum(p["bytes"] for p in metadata.get("parts", [])) or None)
     execution = dict(device=getattr(bundle, "runtime", backend), attention=getattr(getattr(bundle, "config", None), "_attn_implementation", None),
                      compile=getattr(getattr(bundle, "model", None), "_bistro_compiled", "off"),
+                     kernel_choice=getattr(bundle, "_engine_kernel_choice", {}),
+                     attention_measurement=getattr(getattr(bundle, "model", None), "_bistro_attention_perf", None),
                      speculative=getattr(bundle, "_engine_speculation", {}),
                      adapters=getattr(bundle, "_engine_adapter_paths", []),
                      adapter_details=getattr(bundle, "_engine_adapter_details", {}),
@@ -104,6 +107,8 @@ def _load_model(settings, cancelled=None):
     from .execution import _LOAD_CACHE, attach, configure
     from .precision import TORCH_QUANTS, canonical, normalize_precision
 
+    if settings.kernel_policy not in ("builtin", "auto"):
+        raise RpcError("Unknown kernel policy", "Choose Built-in or Measure kernels in Setup.")
     if settings.backend.startswith("remote:"):
         from . import remote_runtime
         with serve.LOCK, _load_lock():
@@ -205,7 +210,7 @@ def _load_model(settings, cancelled=None):
                 bundle._engine_server_context = max(dual.LL.L.LSET.ctx, launch["memory_safe_context"] or 0)
             elif model_limit:
                 bundle._engine_context = min(model_limit, max(1, int(settings.context))) if settings.context else model_limit
-            attach(bundle, effective, kv, speculative, limitations, settings)
+            attach(bundle, effective, kv, speculative, limitations, settings, cancelled=cancelled)
             bundle._engine_spec = asdict(settings)
             receipt = state.write(_receipt(bundle, settings))
             history.remember(settings.repo, asdict(settings), receipt["path"])
@@ -238,9 +243,11 @@ def unload(ctx=None):
     """Release the live model, its caches and any inference subprocess."""
     from .. import dual, serve
     from . import state
+    from .execution import release_kernel_choice
 
     yield {"stage": "unload"}
     with serve.LOCK:
+        release_kernel_choice(dual.DUAL.current)
         dual.DUAL.unload_all()
         state.write(dict(loaded=False))
     progress.activity("unload", "Model unloaded", done=True)
