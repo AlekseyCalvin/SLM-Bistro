@@ -67,13 +67,12 @@ def build_mlx_atelier(bw: SimpleNamespace) -> SimpleNamespace:
         yield "", "loading dataset…"
         ds = load_dataset_universal("Hugging Face Hub", ds_id.strip(), "", split.strip() or "train", None, "", int(n),
                                     True, 42, True, "")
-        from transformers import AutoTokenizer
-
+        from ..mlx_compat import load_hf_tokenizer
         from ..mlx_engine import local_snapshot
 
         src = str(local_snapshot(model) or model)
         ad = default_adapter_dir(model)
-        n_tr, n_va, fmt, dropped = prepare_data(ds, ad / "data", tokenizer=AutoTokenizer.from_pretrained(src),
+        n_tr, n_va, fmt, dropped = prepare_data(ds, ad / "data", tokenizer=load_hf_tokenizer(src),
                                                 max_seq=int(seq), mask_prompt=bool(mask))
         log.append(f"data: {n_tr} train / {n_va} valid rows as `{fmt}` → {ad / 'data'}"
                    + (f" · {dropped} rows dropped (no target tokens within {int(seq)} tokens)" if dropped else ""))

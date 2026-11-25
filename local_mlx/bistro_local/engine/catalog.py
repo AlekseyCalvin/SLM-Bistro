@@ -71,7 +71,12 @@ def _model_module(package, family):
         return False
     modules = Path(next(iter(spec.submodule_search_locations))) / "models"
     file = modules / family.replace("-", "_")
-    return file.with_suffix(".py").is_file() or (file / "__init__.py").is_file()
+    if file.with_suffix(".py").is_file() or (file / "__init__.py").is_file():
+        return True
+    if package == "mlx_lm":
+        from ..mlx_models import has_model
+        return has_model(family)
+    return False
 
 
 def available():

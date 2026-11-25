@@ -53,6 +53,9 @@ def install() -> None:
     import mlx_lm_lora.utils as utils
     from pathlib import Path
     import json
+    from .. import mlx_compat
+
+    mlx_compat.install_tokenizer_fallback()
     spec_file = os.environ.get('BISTRO_TRAIN_SPEC')
     run_spec = json.loads(Path(spec_file).read_text()) if spec_file else None
     if run_spec:
@@ -76,6 +79,7 @@ def install() -> None:
             from huggingface_hub import hf_hub_download
             cfg_file = Path(hf_hub_download(str(source), 'config.json'))
         cfg = json.loads(cfg_file.read_text())
+        mlx_compat.install(cfg)
         if cfg.get('quantization') or cfg.get('quantization_config'):
             kw['quantized_load'] = None
             print('Training adapters on quantized weights as loaded; no requantization', flush=True)

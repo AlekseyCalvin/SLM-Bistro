@@ -10,6 +10,8 @@ Two kinds of fix:
 - Values the installed sanitize refuses outright (`_dequantize_mla_kv_b`)."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import re
 
 # (stored name, model name) for conversions that keep other module names. rapid-mlx/Ling-3.0-tiny-MLX-4bit
@@ -70,8 +72,85 @@ def _before(module_name: str):
     return None
 
 
-def install(config: dict | None) -> None:
+def _fallback_errors() -> tuple[type[BaseException], ...]:
+    errs: list[type[BaseException]] = [ValueError, KeyError]
+    try:
+        from huggingface_hub.errors import StrictDataclassError
+        errs.append(StrictDataclassError)
+    except Exception:
+        pass
+    return tuple(errs)
+
+
+def _has_tokenizer_json(model_path) -> bool:
+    p = Path(str(model_path)).expanduser()
+    if p.exists():
+        return (p / "tokenizer.json").is_file()
+    try:
+        from huggingface_hub import hf_hub_download
+        hf_hub_download(str(model_path), "tokenizer.json")
+        return True
+    except Exception:
+        return False
+
+
+def load_hf_tokenizer(model_path, *args, **kwargs):
+    """Load tokenizer with `PreTrainedTokenizerFast` fallback when `AutoConfig` rejects a new `model_type`."""
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    try:
+        return AutoTokenizer.from_pretrained(model_path, *args, **kwargs)
+    except _fallback_errors():
+        if not _has_tokenizer_json(model_path):
+            raise
+        return PreTrainedTokenizerFast.from_pretrained(model_path, *args, **kwargs)
+
+
+def load_config_dict_fallback(src, **kwargs):
+    """Load `AutoConfig`, falling back to raw `config.json` dict when `model_type` is unrecognized."""
+    from transformers import AutoConfig
+
+    try:
+        return AutoConfig.from_pretrained(src, **kwargs)
+    except _fallback_errors():
+        p = Path(str(src)).expanduser()
+        cfg_file = p / "config.json" if p.is_dir() else None
+        if cfg_file is None or not cfg_file.is_file():
+            from huggingface_hub import hf_hub_download
+            cfg_file = Path(hf_hub_download(str(src), "config.json", **({k: v for k, v in kwargs.items() if k in ("token", "revision", "local_files_only")})))
+        return json.loads(cfg_file.read_text())
+
+
+def install_tokenizer_fallback() -> None:
+    """Port ml-explore/mlx-lm PR #1988 fast-tokenizer fallback into `mlx_lm.tokenizer_utils` idempotently."""
+    import mlx_lm.tokenizer_utils as tu
+
+    orig_cls = getattr(tu, "AutoTokenizer", None)
+    if orig_cls is None or getattr(orig_cls, "_bistro_fast_fallback", False):
+        return
+
+    class _CompatAutoTokenizer:
+        _bistro_fast_fallback = True
+
+        @classmethod
+        def from_pretrained(cls, model_path, *args, **kwargs):
+            from transformers import PreTrainedTokenizerFast
+            try:
+                return orig_cls.from_pretrained(model_path, *args, **kwargs)
+            except _fallback_errors():
+                if not (Path(str(model_path)) / "tokenizer.json").is_file():
+                    raise
+                return PreTrainedTokenizerFast.from_pretrained(model_path, *args, **kwargs)
+
+    tu.AutoTokenizer = _CompatAutoTokenizer
+
+
+def install(config: dict | None = None) -> None:
     import inspect
+    from . import mlx_models
+
+    mlx_models.install(config)
+    install_tokenizer_fallback()
     try:
         from mlx_lm.utils import _get_classes
         Model, _ = _get_classes(dict(config or {}))

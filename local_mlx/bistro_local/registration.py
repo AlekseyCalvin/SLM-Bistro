@@ -24,7 +24,7 @@ def _group(name):
                        ('per_layer_embeddings', ('embed_tokens_per_layer', 'layer_embed', 'per_layer')),
                        ('experts', ('expert',)), ('lm_head', ('lm_head', 'output.weight', 'embed_out', 'output_layer')),
                        ('embeddings', ('embed', 'wte')), ('attention', ('attn', 'attention', 'q_proj', 'k_proj', 'v_proj', 'o_proj', 'qkv', 'query', 'key', 'value')),
-                       ('mlp', ('mlp', 'ffn', 'feed_forward', 'feedforward', 'gate_proj', 'up_proj', 'down_proj', 'fc1', 'fc2'))):
+                       ('mlp', ('mlp', 'ffn', 'feed_forward', 'feedforward', 'gate_up', 'gate_proj', 'up_proj', 'down_proj', 'fc1', 'fc2'))):
         if any(t in n for t in terms):
             return key
     return 'other'
@@ -180,7 +180,8 @@ def _runtime(cfg, files, quant):
             typ = str(cfg.get('model_type','')).replace('-','_')
             if any(cfg.get(k) for k in ('vision_config','audio_config','vision_tower')):
                 return 'mlx-vlm'
-            if (d/'models'/f'{typ}.py').is_file() and not quant and any(n.startswith('model') and n.endswith('.safetensors') for n in names):
+            from .mlx_models import has_model as _has_local_mlx_model
+            if ((d/'models'/f'{typ}.py').is_file() or _has_local_mlx_model(typ)) and not quant and any(n.startswith('model') and n.endswith('.safetensors') for n in names):
                 return 'mlx'
     return 'torch'
 

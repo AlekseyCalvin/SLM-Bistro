@@ -92,12 +92,22 @@ class _Base:
 
 class MLXEngine(_Base):
     def __init__(self, model: str, adapter: str = "", seed: int = 1234, work: Path | None = None):
+        import json
         import mlx.core as mx
+        from huggingface_hub import hf_hub_download
         from mlx_lm import load
+        from .. import mlx_compat
+        from ..mlx_engine import local_snapshot
+
         self.mx = mx
         mx.random.seed(seed)
+        repo = resolve_model(model)
+        snap = local_snapshot(repo)
+        cfg_file = (snap / "config.json") if snap is not None else Path(hf_hub_download(repo, "config.json"))
+        cfg = json.loads(cfg_file.read_text()) if cfg_file.is_file() else {}
+        mlx_compat.install(cfg)
         ad = mlx_adapter_dir(adapter, work or Path(".")) if adapter else None
-        self.model, tok = load(resolve_model(model), adapter_path=ad)
+        self.model, tok = load(repo, adapter_path=ad)
         self._setup(tok)
 
     def _ll(self, c_ids: list[int], k_ids: list[int]) -> float:
@@ -217,16 +227,21 @@ class TorchEngine(_Base):
         if recipe:
             from bistro import prepare_torchvision
             prepare_torchvision()
-            from transformers import AutoConfig, AutoModelForImageTextToText
+            from transformers import AutoModelForImageTextToText
+            from ..mlx_compat import load_config_dict_fallback
 
             src = recipe["path"]
-            config = AutoConfig.from_pretrained(src)
-            if getattr(config, "vision_config", None) is not None:
+            config = load_config_dict_fallback(src)
+            vision_cfg = config.get("vision_config") if isinstance(config, dict) else getattr(config, "vision_config", None)
+            if vision_cfg is not None:
                 auto = AutoModelForImageTextToText
-            options = {"config": config, "dtype": torch.float16}
+            options = {"dtype": torch.float16}
+            if not isinstance(config, dict):
+                options["config"] = config
             if attention := recipe["execution"].get("attention"):
                 options["attn_implementation"] = attention
-        tok = AutoTokenizer.from_pretrained(src)
+        from ..mlx_compat import load_hf_tokenizer
+        tok = load_hf_tokenizer(src)
         m = auto.from_pretrained(src, **options)
         if adapter:
             from peft import PeftModel

@@ -22,8 +22,9 @@ from . import macmon
 from .dual import DUAL, is_mlx_mode, torch_mode
 from .kv_tiers import KV
 from . import offload
-from .mlx_engine import (EXEC, MLX, MS, MLXBundle, _lookup, _make_cache, apply_memory_limits, cfg_processor,
-                         min_tokens_processor, no_repeat_ngram_processor, spec_generate, typical_processor)
+from .mlx_engine import (EXEC, MLX, MS, MLXBundle, _lookup, _make_cache, apply_memory_limits, can_rollback_cache,
+                         cfg_processor, min_tokens_processor, no_repeat_ngram_processor, spec_generate,
+                         typical_processor)
 
 _TORCH_STREAM = _chat.stream_response
 LAST: dict[str, Any] = {}
@@ -84,7 +85,8 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
         if cache is None and not spec:
             cache = _make_cache(model, MS.max_kv)
         trim_ok = (not spec) and can_trim_prompt_cache(cache)
-        pld_k = int(g["pld"]) if (g["pld"] > 0 and trim_ok and not spec) else 0
+        rollback_ok = (not spec) and can_rollback_cache(cache)
+        pld_k = int(g["pld"]) if (g["pld"] > 0 and rollback_ok and not spec) else 0
         sampler, procs = g["pipeline"]() if "pipeline" in g else (g["sampler"], list(g["procs"]))
         constraint = g.get("constraint")
         if constraint is not None:
@@ -119,9 +121,9 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
                 from .engine.speculation import LookupGate
                 drafter = LookupGate(ids, _lookup)
             off = b.offload
-            if off is not None and trim_ok and MS.offload_draft == "auto" and not g.get("plain"):
+            if off is not None and rollback_ok and MS.offload_draft == "auto" and not g.get("plain"):
                 # each pass over streamed weights or uncached experts is expensive: verify several drafted tokens in it
-                rd = offload.resident_drafter(model, cache, off) if off.streamer is not None else None
+                rd = offload.resident_drafter(model, cache, off) if (trim_ok and off.streamer is not None) else None
                 lk = pld_k or 4
                 if rd is not None:
                     def drafter(hist, y, n, rd=rd, lk=lk):
@@ -180,14 +182,18 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
         if g.get("lens") is not None and fed:
             stats["sampler_lens"] = g["lens"].result(b.tokenizer, len(fed) - 1)
         q.put(("end", stats))
-        if MS.kv_tiers and not spec and trim_ok:
+        if MS.kv_tiers and not spec:
+            end_trim_ok = can_trim_prompt_cache(cache)
             seq = ids + fed
             off = max((int(getattr(c, "offset", 0) or 0) for c in cache), default=0)
-            if off > len(seq):
-                trim_prompt_cache(cache, off - len(seq))
-            elif 0 < off < len(seq):
-                seq = seq[:off]
-            KV.insert(b.sig, seq, cache)
+            if trim_ok and end_trim_ok:
+                if off > len(seq):
+                    trim_prompt_cache(cache, off - len(seq))
+                elif 0 < off < len(seq):
+                    seq = seq[:off]
+                KV.insert(b.sig, seq, cache)
+            elif trim_ok and 0 < off <= len(seq):
+                KV.insert(b.sig, seq[:off], cache)
         b.last_used = time.time()
     except Exception as e:  # surfaced in the chat
         q.put(("error", e))

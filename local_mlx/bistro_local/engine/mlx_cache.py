@@ -92,6 +92,21 @@ class PackedMLXCache(lm_cache._BaseCache):
     def update_and_fetch(self, keys, values):
         q = keys.shape[-2]
         self.widths = (keys.shape[-1], values.shape[-1])
+        if not self.window and self.keys is not None:
+            tail_len = self.keys[0].shape[-2]
+            if self.spilled:
+                spilled_tokens = len(self.spilled) * PAGE_TOKENS
+                if self.offset < spilled_tokens:
+                    raise ValueError("PackedMLXCache offset rewound behind spilled disk pages")
+                keep_tail = self.offset - spilled_tokens
+                if keep_tail < tail_len:
+                    self.keys = self._cut(self.keys, 0, keep_tail)
+                    self.values = self._cut(self.values, 0, keep_tail)
+            elif self.offset == 0:
+                self.keys = self.values = None
+            elif self.offset < tail_len:
+                self.keys = self._cut(self.keys, 0, self.offset)
+                self.values = self._cut(self.values, 0, self.offset)
         self.offset += q
         if not self.converted and self.offset >= self.start:
             self.converted = True

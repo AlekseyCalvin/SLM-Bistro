@@ -292,7 +292,7 @@ def _streamed_class(cls: type) -> type:
         self.update(b.tree)
         S.prefetch_after(i)
         out = super(new, self).__call__(*a, **k)
-        c = k.get("cache", a[2] if len(a) > 2 else None)
+        c = next((x for x in (k.get("cache"), *a[1:]) if hasattr(x, "state")), None)
         extra = _arrays(getattr(c, "state", None)) if c is not None else []
         mx.eval(_arrays(out) + extra)
         if S.probe is not None and a and isinstance(a[0], mx.array) and isinstance(out, mx.array):

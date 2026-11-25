@@ -149,6 +149,10 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("PyTorch _dyn_quant_pack_4bit_weight / _dyn_quant_matmul_4bit (aten/src/ATen/native/cpu/int4mm_kernel.cpp)",
          "KleidiAI only on Arm, and only with bf16 group scales; elsewhere a scalar reference that stores float32",
          GH + "pytorch/pytorch/blob/main/aten/src/ATen/native/cpu/int4mm_kernel.cpp"),
+        ("ml-explore/mlx-lm PR #1988 (Paris Michalas)", "NVIDIA Dory looped nGPT architecture (`mlx_models/dory.py`) and "
+         "`PreTrainedTokenizerFast` fallback when `AutoConfig` lacks a model type", GH + "ml-explore/mlx-lm/pull/1988"),
+        ("internet-projects/dory-mlx (NetProjects · Apache-2.0)", "independent MLX reference forward implementation for "
+         "Nemotron-Labs Dory (`dory_mlx/model.py`)", GH + "internet-projects/dory-mlx"),
     ]),
     ("◉ LOCAL · MODELS LARGER THAN MEMORY", [
         ("szibis/mlx-flash", "expert slot tables over gather_qmm, LCP eviction, read-ahead, memory-pressure budgets, "

@@ -7,12 +7,14 @@ import re
 from .. import kv_formats as formats
 
 _RECURRENT = ("linear", "mamba", "conv", "recurrent", "ssm", "rwkv", "gated_delta")
+_CACHELESS = ("mlp", "ffn", "feed_forward", "none", "passthrough", "identity")
 
 
 def _layer_types(config, count, family):
     names = config.get("layer_types") or config.get("layers_block_type") or config.get("layers_block_types")
     if isinstance(names, (tuple, list)) and len(names) == count:
-        return ["fixed" if any(x in str(n).lower() for x in _RECURRENT) else
+        return ["none" if str(n).lower() in _CACHELESS else
+                "fixed" if any(x in str(n).lower() for x in _RECURRENT) else
                 "sliding" if "sliding" in str(n).lower() or "chunked" in str(n).lower() else "full" for n in names]
     for key in ("full_attn_idxs", "attention_layers_idx", "attn_layer_indices"):
         indices = config.get(key)
@@ -145,30 +147,48 @@ def layout(model, backend, dtype, kv, source_tokens=0):
             (heads, c.get("k_head_dim") or c.get("key_length") or dim,
              c.get("v_head_dim") or c.get("value_length") or dim))
     if isinstance(heads, list) and len(heads) == count:
-        kinds = ["fixed" if heads[i] == 0 else k for i, k in enumerate(kinds)]
+        kinds = [k if k == "none" else ("fixed" if heads[i] == 0 else k) for i, k in enumerate(kinds)]
     shared = max(0, int(c.get("num_kv_shared_layers") or 0))
     if shared and family.startswith("gemma4"):
         kinds[max(0, count - shared):] = ["shared"] * min(count, shared)
+    lo = max(0, int(c.get("n_input_layers") or 0))
+    rec = max(0, int(c.get("n_recurrent_layers") or 0))
+    loops = max(1, int(c.get("n_recurrent_loops") or 1))
+    hi = min(count, lo + rec)
+    per_loop = str(c.get("recurrent_kv_cache_mode") or "per_loop").lower() == "per_loop"
+    slots = []
+    for orig_i, kind in enumerate(kinds):
+        if kind in ("none", "shared"):
+            continue
+        if rec > 0 and loops > 1 and lo <= orig_i < hi:
+            if per_loop:
+                for _ in range(loops):
+                    slots.append((orig_i, kind))
+            else:
+                # last_loop rewinds recurrent offsets across passes, so sliding layers require full KV.
+                slots.append((orig_i, "full" if kind == "sliding" else kind))
+        else:
+            slots.append((orig_i, kind))
+    slot_kinds = [k for _, k in slots]
     selected = formats.resolve(backend, kv)
     if encoder or backend == "torch-cuda" and kv.host_offload:
         selected = formats.FULL
     dynamic = backend in formats.DYNAMIC
     requested_window = max(8, kv.window) if kv.window and dynamic else 0
-    fixed_count = kinds.count("fixed")
+    fixed_count = slot_kinds.count("fixed")
     fixed_each = recurrent_bytes(c, dtype, family) if fixed_count else 0
     fixed = fixed_count * fixed_each if fixed_each is not None else None
-    indices = [i for i, k in enumerate(kinds) if k in ("full", "sliding")]
+    kv_slots = [(slot_idx, orig_i, k) for slot_idx, (orig_i, k) in enumerate(slots) if k in ("full", "sliding")]
     n = formats.boundary_count(kv) if dynamic and backend != "mlx-vlm" else 0
-    protected = set(indices[:n] + indices[-n:]) if n else set()
+    protected = {slot_idx for slot_idx, _, _ in (kv_slots[:n] + kv_slots[-n:])} if n else set()
     layers = []
     known = bool(count)
-    for i in indices:
-        kind = kinds[i]
+    for slot_idx, orig_i, kind in kv_slots:
         nh, dk, dv = base
         if isinstance(nh, list):
-            nh = nh[i] if i < len(nh) else None
+            nh = nh[orig_i] if orig_i < len(nh) else None
         overrides = c.get("per_layer_config") or {}
-        override = overrides.get(i, overrides.get(str(i), {})) if isinstance(overrides, dict) else {}
+        override = overrides.get(orig_i, overrides.get(str(orig_i), {})) if isinstance(overrides, dict) else {}
         if kind == "full" and not mla:
             global_dim = c.get("global_head_dim") or None
             dk, dv = global_dim or dk, global_dim or dv
@@ -180,8 +200,8 @@ def layout(model, backend, dtype, kv, source_tokens=0):
             known = False
             continue
         group = kv.group if selected.codec in ("affine", "turbo", "quanto", "hqq") else selected.group
-        keep_full = i in protected or (kind == "sliding" and selected.codec in ("fp8", "quanto", "hqq", "velox")
-                                       or kind == "sliding" and backend == "mlx-vlm")
+        keep_full = slot_idx in protected or (kind == "sliding" and selected.codec in ("fp8", "quanto", "hqq", "velox")
+                                              or kind == "sliding" and backend == "mlx-vlm")
         if selected.codec == "velox" and requested_window:
             keep_full = True
         entry = formats.FULL if keep_full else selected
@@ -189,13 +209,15 @@ def layout(model, backend, dtype, kv, source_tokens=0):
         packed = entry.parts(nh, dk, dv, group=group, dtype_bytes=dtype)
         local = window if kind == "sliding" else 0
         limit = min(local, requested_window) if local and requested_window else local or requested_window
-        layers.append(Layer(i, kind, limit, exact, packed, entry.id))
+        layers.append(Layer(slot_idx, kind, limit, exact, packed, entry.id))
     cross = tuple(sum(layer.full[i] for layer in layers) if encoder else 0 for i in range(2))
     start = (0 if backend in formats.GGUF or selected.codec in ("extension", "fp8", "velox", "quanto", "hqq") else kv.start) if selected != formats.FULL else None
-    architecture = ("Encoder–decoder" if encoder else "MLA" if mla else "Recurrent" if fixed_count and not indices
+    architecture = ("Encoder–decoder" if encoder else "MLA" if mla else "Recurrent" if fixed_count and not kv_slots
                     else "GQA" if model.get("heads") != heads else "MHA")
-    counts = {k: kinds.count(k) for k in ("full", "sliding", "fixed")}
+    counts = {k: slot_kinds.count(k) for k in ("full", "sliding", "fixed")}
     if shared:
         counts["shared"] = kinds.count("shared")
+    if none_count := kinds.count("none"):
+        counts["none"] = none_count
     return Layout(tuple(layers), counts, architecture, family, fixed, cross, source_tokens, window, requested_window,
                   selected, start, known)

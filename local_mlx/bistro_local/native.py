@@ -65,6 +65,9 @@ def _has_model(package: str, model_type: str) -> bool:
         base = Path(root) / "models"
         if (base / f"{name}.py").is_file() or (base / name / "__init__.py").is_file():
             return True
+    if package == "mlx_lm":
+        from .mlx_models import has_model
+        return has_model(name)
     return False
 
 

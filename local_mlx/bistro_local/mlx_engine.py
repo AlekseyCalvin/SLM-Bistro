@@ -161,6 +161,8 @@ def check_mlx_support(repo_id: str, token: str | None) -> dict:
         raise MLXUnsupported(f"{qm} checkpoint format")
     if "model_type" not in cfg:
         raise MLXUnsupported("config.json has no model_type")
+    from . import mlx_models
+    mlx_models.install(cfg)
     try:
         if not cfg.get("model_file"):
             _get_classes(cfg)
@@ -781,6 +783,190 @@ def cfg_processor(model, neg_ids: list[int], scale: float, max_kv: int = 0):
 
 # ── prompt lookup decoding (Saxena 2023) as a lossless draft-and-verify loop ─────────────────────────────────────
 
+def _iter_cache_leaves(entry):
+    if hasattr(entry, "caches") and isinstance(entry.caches, (list, tuple)):
+        for sub in entry.caches:
+            yield from _iter_cache_leaves(sub)
+    else:
+        yield entry
+
+
+def _is_rotating_kv(c) -> bool:
+    return type(c).__name__ == "RotatingKVCache"
+
+
+def _is_packed_mlx(c) -> bool:
+    return type(c).__name__ == "PackedMLXCache"
+
+
+def _can_rollback_entry(c) -> bool:
+    if c is None:
+        return True
+    if type(c).__name__.startswith("Batch"):
+        # Speculation runs one stream; per-row offsets in batched caches have no verified rollback.
+        return False
+    if hasattr(c, "caches"):
+        caches = getattr(c, "caches", None)
+        return isinstance(caches, (list, tuple)) and all(_can_rollback_entry(sub) for sub in caches)
+    if _is_rotating_kv(c):
+        max_size = getattr(c, "max_size", None)
+        keep = getattr(c, "keep", None)
+        offset = getattr(c, "offset", None)
+        idx = getattr(c, "_idx", None)
+        if not (type(max_size) is int and max_size > 0 and type(keep) is int and 0 <= keep < max_size):
+            return False
+        if not (type(offset) is int and offset >= 0 and type(idx) is int and idx >= 0):
+            return False
+        keys, vals = getattr(c, "keys", None), getattr(c, "values", None)
+        if keys is not None:
+            if vals is None or getattr(keys, "ndim", 0) != 4 or getattr(vals, "ndim", 0) != 4:
+                return False
+            if idx > keys.shape[2]:
+                return False
+        return True
+    if _is_packed_mlx(c):
+        if getattr(c, "spilled", None):
+            return False
+        win = getattr(c, "window", 0)
+        keep = int(getattr(c, "keep", 0) or 0)
+        offset = getattr(c, "offset", None)
+        if type(offset) is not int or offset < 0:
+            return False
+        return win == 0 or (type(win) is int and win > 0 and 0 <= keep < win)
+    if hasattr(c, "cache") and not hasattr(c, "trim"):
+        return False
+    return hasattr(c, "trim") and (not hasattr(c, "is_trimmable") or bool(c.is_trimmable()))
+
+
+def can_rollback_cache(cache) -> bool:
+    """True when `cache` can rewind rejected draft tokens (trimmable, valid `RotatingKVCache`, or unspilled `PackedMLXCache`)."""
+    if not isinstance(cache, (list, tuple)) or not cache:
+        return False
+    return all(_can_rollback_entry(c) for c in cache)
+
+
+def _snapshot_verify_entry(c, copy_slot: bool = False):
+    if c is None:
+        return ("none", None)
+    if hasattr(c, "caches") and isinstance(c.caches, (list, tuple)):
+        return ("list", [_snapshot_verify_entry(sub, copy_slot=copy_slot) for sub in c.caches])
+    if _is_rotating_kv(c):
+        if not _can_rollback_entry(c):
+            raise ValueError("RotatingKVCache is in an unsound state for rollback")
+        state = tuple(c.state)
+        slot_backup = None
+        if copy_slot and c.keys is not None:
+            # S==1 updates mutate a single ring slot in place; back up only that slice when needed.
+            slot = c.keep if c._idx == c.max_size else c._idx
+            if 0 <= slot < c.keys.shape[2]:
+                slot_backup = (
+                    slot,
+                    mx.concatenate([c.keys[..., slot:slot + 1, :]], axis=2),
+                    mx.concatenate([c.values[..., slot:slot + 1, :]], axis=2),
+                )
+        return ("rotating", (state, slot_backup))
+    if _is_packed_mlx(c):
+        if not _can_rollback_entry(c):
+            raise ValueError("PackedMLXCache is in an unsound state for rollback")
+        return ("packed", (tuple(c.state), bool(c.converted)))
+    if not _can_rollback_entry(c):
+        raise ValueError(f"{type(c).__name__} does not support lossless speculative rollback")
+    return ("trim", None)
+
+
+def snapshot_cache_rollback(cache: list[Any], copy_slot: bool = False) -> list[tuple[str, Any]]:
+    """Capture bounded pre-verify rollback handles for rolling/packed layers (`copy_slot=True` guards S==1)."""
+    if not can_rollback_cache(cache):
+        raise ValueError("Cache contains a layer state that does not support speculative rollback")
+    return [_snapshot_verify_entry(c, copy_slot=copy_slot) for c in cache]
+
+
+def _rollback_verify_entry(c, snap: tuple[str, Any], n_fed: int, n_keep: int) -> None:
+    kind, val = snap
+    if n_keep >= n_fed or kind == "none" or c is None:
+        return
+    if kind == "list":
+        for sub, ss in zip(c.caches, val):
+            _rollback_verify_entry(sub, ss, n_fed, n_keep)
+        return
+    if kind == "trim":
+        c.trim(n_fed - n_keep)
+        return
+    if kind == "rotating":
+        pre_state, slot_backup = val
+        k0 = pre_state[0]
+        acc = None
+        if n_keep > 0:
+            if c.keys is None or c.keys.shape[2] < n_fed:
+                raise ValueError("RotatingKVCache post-verify buffer missing fed tokens")
+            acc = (
+                mx.contiguous(c.keys[..., -n_fed : -n_fed + n_keep, :]),
+                mx.contiguous(c.values[..., -n_fed : -n_fed + n_keep, :]),
+            )
+        if k0 is None:
+            c.keys = c.values = None
+            c.offset = 0
+            c._idx = 0
+        else:
+            c.state = pre_state
+            if slot_backup is not None and c.keys is k0:
+                slot, sk, sv = slot_backup
+                c.keys[..., slot:slot + 1, :] = sk
+                c.values[..., slot:slot + 1, :] = sv
+        if acc is not None:
+            c.update_and_fetch(*acc)
+            excess = c.keys.shape[2] - c.max_size
+            if excess > 0:
+                c.keys = c._trim(excess, c.keys)
+                c.values = c._trim(excess, c.values)
+                c._idx = c.keys.shape[2]
+        return
+    if kind == "packed":
+        if getattr(c, "spilled", None):
+            raise ValueError("PackedMLXCache spilled during verify step; rollback refused")
+        pre_state, pre_conv = val
+        if not c.window and bool(c.converted) == pre_conv:
+            c.trim(n_fed - n_keep)
+            return
+        if n_keep == 0:
+            c.state = pre_state
+            return
+        if c.keys is None or c.keys[0].shape[-2] < n_fed:
+            raise ValueError("PackedMLXCache buffer shorter than verified step")
+        acc_pk = c._cut(c.keys, -n_fed, -n_fed + n_keep)
+        acc_pv = c._cut(c.values, -n_fed, -n_fed + n_keep)
+        if bool(c.converted) != pre_conv:
+            acc_k = c._decode(acc_pk, c.kbits, c.widths[0])
+            acc_v = c._decode(acc_pv, c.vbits, c.widths[1], c.codec == "turbo")
+            c.state = pre_state
+            c.update_and_fetch(acc_k, acc_v)
+            return
+        post_widths = tuple(c.widths)
+        c.state = pre_state
+        if not c.widths or not c.widths[0]:
+            c.widths = post_widths
+        c.offset += n_keep
+        if c.keys is None:
+            c.keys, c.values = acc_pk, acc_pv
+        else:
+            joined_k = c._join(c.keys, acc_pk)
+            joined_v = c._join(c.values, acc_pv)
+            if c.window:
+                c.keys = c._tail(joined_k, c.window - c.keep)
+                c.values = c._tail(joined_v, c.window - c.keep)
+            else:
+                c.keys, c.values = joined_k, joined_v
+        return
+    raise ValueError(f"Unknown rollback snapshot kind: {kind!r}")
+
+
+def rollback_cache(cache: list[Any], snaps: list[tuple[str, Any]], n_fed: int, n_keep: int) -> None:
+    if n_keep >= n_fed:
+        return
+    for c, sn in zip(cache, snaps):
+        _rollback_verify_entry(c, sn, n_fed, n_keep)
+
+
 def _lookup(hist: list[int], k: int, max_ngram: int = 3) -> list[int]:
     for n in range(max_ngram, 0, -1):
         if len(hist) <= n:
@@ -797,9 +983,18 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
     """Yield (token, came_from_the_draft) pairs. `drafter(hist, last, k)` proposes tokens (default: prompt lookup).
     Each check feeds [last, d1..dk] in one pass; greedy targets accept the longest agreeing prefix, sampled targets
     accept a draft token d with probability p(d) and otherwise resample from p with d removed (accept-or-resample for
-    a deterministic draft, Leviathan et al. 2023). The cache is trimmed back over rejected positions, so the output
-    distribution equals plain decoding."""
-    from mlx_lm.models.cache import trim_prompt_cache
+    a deterministic draft, Leviathan et al. 2023). Rejects are rolled back cleanly (via trim on unbounded caches or
+    bounded state snapshots on `RotatingKVCache` / unspilled `PackedMLXCache`), so the output equals plain decoding."""
+    if not can_rollback_cache(cache):
+        raise ValueError("Speculative decoding requires a trimmable or rollback-capable KV cache")
+    packed_cap = min(
+        (c.window - int(getattr(c, "keep", 0) or 0)
+         for entry in cache for c in _iter_cache_leaves(entry)
+         if _is_packed_mlx(c) and c.window > 0),
+        default=None,
+    )
+    if packed_cap is not None and packed_cap < 1:
+        raise ValueError("PackedMLXCache window must exceed keep count for speculative decoding")
 
     propose = drafter or (lambda hist, y, n: _lookup(hist, n))
     feedback = getattr(drafter, "feedback", None)
@@ -808,6 +1003,11 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
     produced = 0
     while produced < max_tokens and not stop():
         draft = propose(hist, y, k)
+        if packed_cap is not None and len(draft) >= packed_cap:
+            draft = draft[: packed_cap - 1]
+        n_fed = 1 + len(draft)
+        # n_fed >= 2 uses _update_concat on RotatingKVCache so pre-verify arrays are never mutated in place.
+        snaps = snapshot_cache_rollback(cache, copy_slot=False) if draft else None
         inp = mx.array([y] + draft)[None]
         logits = model(inp, cache=cache)[0]           # [1 + len(draft), V]
         accepted, out = 0, []
@@ -829,9 +1029,9 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             out.append(int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item()))
         if feedback is not None:
             feedback(len(draft), accepted)
-        n_fed = 1 + len(draft)
         n_keep = len(out)          # y plus the accepted drafts are now cached; the bonus token is fed next round
-        trim_prompt_cache(cache, n_fed - n_keep)
+        if snaps is not None and n_keep < n_fed:
+            rollback_cache(cache, snaps, n_fed, n_keep)
         for i, t in enumerate(out):
             hist.append(t)
             produced += 1
