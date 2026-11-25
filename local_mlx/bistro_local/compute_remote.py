@@ -129,12 +129,14 @@ def _command(args, timeout=60, stdin=None):
     return p.stdout
 
 
-# Account, meter and release calls answer quickly. An assignment waits on GPU allocation, which has taken
-# longer than 8 s on an L4. Before it retries, the CLI checks by request id whether the uncertain POST
-# already assigned, so the longer read and one retry cannot assign twice. Worst case: 4 reads + 1 backoff.
+# Account, meter and release calls answer quickly. An assignment holds its POST open while the GPU is
+# allocated: an L4 has answered in 5 s and has run past two 30 s reads. 120 s is google-auth's own
+# default read for this session. Before it retries, the CLI checks by request id whether the uncertain
+# POST already assigned, so the longer read and one retry cannot assign twice. Billing starts only once
+# the VM is assigned, and the session's time cap still bounds the wait. Worst case: 4 reads + 1 backoff.
 _FAST = {'COLAB_CLI_REQUEST_TIMEOUT': '8', 'COLAB_CLI_ASSIGN_RETRIES': '1', 'COLAB_CLI_RETRY_BACKOFF': '2'}
-_ASSIGN = {'COLAB_CLI_REQUEST_TIMEOUT': '30', 'COLAB_CLI_ASSIGN_RETRIES': '1', 'COLAB_CLI_RETRY_BACKOFF': '5'}
-ASSIGN_TIMEOUT = 150
+_ASSIGN = {'COLAB_CLI_REQUEST_TIMEOUT': '120', 'COLAB_CLI_ASSIGN_RETRIES': '1', 'COLAB_CLI_RETRY_BACKOFF': '5'}
+ASSIGN_TIMEOUT = 500
 
 
 def _colab_control(action, *args, timeout=30):

@@ -89,12 +89,14 @@ def prepare_host(transport, args, stop):
     if not compile_cache.is_key(key):
         raise RuntimeError("The L4 did not report a valid app compile key")
     uploads = {}
-    if args.compile_setup == "compare":
+    if args.compile_setup in ("compare", "guards"):
         root = args.artifacts / key
         report = json.loads((root / "seed.json").read_text())
         if report["key"] != key or report["revision"] != args.revision:
             raise ValueError("Compile seed identity differs from the current worker")
         for name, expected in _exports(report):
+            if args.compile_setup == "guards" and name != DISK_ARCHIVE:
+                continue
             path = root / name
             if artifact_facts(path) != {field: expected[field] for field in ("archive_bytes", "sha256")}:
                 raise ValueError(f"Compile seed failed verification: {name}")
@@ -116,7 +118,7 @@ def finish_host(transport, report, key, uploads, args):
             downloads[name] = time.perf_counter() - started
         report["download_verify_seconds"] = downloads
         (root / "seed.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-    elif args.compile_setup == "compare":
+    elif args.compile_setup in ("compare", "guards"):
         report["upload_seconds"] = uploads
         result = report.get("comparison", {})
         if result.get("status") == "compared":

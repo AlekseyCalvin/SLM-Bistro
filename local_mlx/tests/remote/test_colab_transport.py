@@ -83,10 +83,11 @@ class ControlLimitTests(TestCase):
         fast = self._call("assignments")
         assign = self._call("start-guarded", timeout=compute_remote.ASSIGN_TIMEOUT)
         self.assertEqual(fast["env"]["COLAB_CLI_REQUEST_TIMEOUT"], "8")
-        self.assertEqual(assign["env"]["COLAB_CLI_REQUEST_TIMEOUT"], "30")
+        read = float(assign["env"]["COLAB_CLI_REQUEST_TIMEOUT"])
+        self.assertGreaterEqual(read, 120)  # google-auth's own default read for the CLI session
         reads = int(assign["env"]["COLAB_CLI_ASSIGN_RETRIES"]) + 1
         # A GET and a POST per attempt, plus the backoffs, fit inside the helper's own timeout.
-        worst = 2 * reads * 30 + (reads - 1) * float(assign["env"]["COLAB_CLI_RETRY_BACKOFF"])
+        worst = 2 * reads * read + (reads - 1) * float(assign["env"]["COLAB_CLI_RETRY_BACKOFF"])
         self.assertLess(worst, assign["timeout"])
 
     def test_failures_name_the_provider_error(self):
