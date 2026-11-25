@@ -89,13 +89,13 @@ def prepare_host(transport, args, stop):
     if not compile_cache.is_key(key):
         raise RuntimeError("The L4 did not report a valid app compile key")
     uploads = {}
-    if args.compile_setup in ("compare", "guards"):
+    if args.compile_setup in ("compare", "guards", "chat"):
         root = args.artifacts / key
         report = json.loads((root / "seed.json").read_text())
         if report["key"] != key or report["revision"] != args.revision:
             raise ValueError("Compile seed identity differs from the current worker")
         for name, expected in _exports(report):
-            if args.compile_setup == "guards" and name != DISK_ARCHIVE:
+            if args.compile_setup in ("guards", "chat") and name != DISK_ARCHIVE:
                 continue
             path = root / name
             if artifact_facts(path) != {field: expected[field] for field in ("archive_bytes", "sha256")}:
@@ -118,7 +118,7 @@ def finish_host(transport, report, key, uploads, args):
             downloads[name] = time.perf_counter() - started
         report["download_verify_seconds"] = downloads
         (root / "seed.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-    elif args.compile_setup in ("compare", "guards"):
+    elif args.compile_setup in ("compare", "guards", "chat"):
         report["upload_seconds"] = uploads
         result = report.get("comparison", {})
         if result.get("status") == "compared":
@@ -137,13 +137,13 @@ def _frame(row):
             for field in fields if (value := getattr(row, field, None)) is not None}
 
 
-def _capture_replays(cuda, run):
+def capture_compiler(run):
+    """Observe Dynamo on the thread that actually calls the compiled model."""
     from torch._dynamo import utils
 
     logger = utils.get_chromium_event_logger()
     end_event = logger.log_event_end
-    replay = cuda.replay_plain
-    rows, spans, events = [], [], []
+    spans, events = [], []
     owner = threading.get_ident()
 
     def event(name, end_ns, metadata, start_ns, *args, **kwargs):
@@ -153,32 +153,38 @@ def _capture_replays(cuda, run):
             events.append((name, start_ns, end_ns, metadata.get("compile_id")))
         return result
 
-    def observed(model, ids, **kwargs):
-        spans.clear()
-        events.clear()
-        # The metrics buffer may be a bounded deque. Keep object identities alive
-        # across the replay so truncated rows cannot masquerade as new compiles.
-        previous = {id(row): row for row in utils.get_compilation_metrics()}
-        counters = {group: dict(values) for group, values in utils.counters.items()}
+    # Hold identities across the request even if the metrics deque evicts rows.
+    previous = {id(row): row for row in utils.get_compilation_metrics()}
+    counters = {group: dict(values) for group, values in utils.counters.items()}
+    with patch.object(logger, "log_event_end", event):
         started = time.time_ns()
-        result = replay(model, ids, **kwargs)
+        result = run()
         ended = time.time_ns()
-        frames = [_frame(row) for row in utils.get_compilation_metrics() if id(row) not in previous]
-        delta = {}
-        for group, values in utils.counters.items():
-            changed = {key: n - counters.get(group, {}).get(key, 0) for key, n in values.items()
-                       if n != counters.get(group, {}).get(key, 0)}
-            if changed:
-                delta[group] = changed
-        rows.append(dict(seconds=result.seconds, replay_envelope_seconds=(ended - started) / 1e9,
-                         prompt_ids=ids[0].tolist(), token_ids=result.tokens.tolist(), metrics=result.metrics,
-                         wall_seconds=_account(spans, started, ended), frames=frames, counter_delta=delta,
-                         recompiles=dict(Counter(row["recompile_reason"] for row in frames if row.get("recompile_reason"))),
-                         events=[dict(name=name, offset_s=(left-started)/1e9, seconds=(right-left)/1e9, compile_id=cid)
-                                 for name, left, right, cid in events]))
+    frames = [_frame(row) for row in utils.get_compilation_metrics() if id(row) not in previous]
+    delta = {}
+    for group, values in utils.counters.items():
+        changed = {key: n - counters.get(group, {}).get(key, 0) for key, n in values.items()
+                   if n != counters.get(group, {}).get(key, 0)}
+        if changed:
+            delta[group] = changed
+    return result, dict(replay_envelope_seconds=(ended - started) / 1e9,
+                        wall_seconds=_account(spans, started, ended), frames=frames, counter_delta=delta,
+                        recompiles=dict(Counter(row["recompile_reason"] for row in frames if row.get("recompile_reason"))),
+                        events=[dict(name=name, offset_s=(left-started)/1e9, seconds=(right-left)/1e9, compile_id=cid)
+                                for name, left, right, cid in events])
+
+
+def _capture_replays(cuda, run):
+    replay = cuda.replay_plain
+    rows = []
+
+    def observed(model, ids, **kwargs):
+        result, stats = capture_compiler(lambda: replay(model, ids, **kwargs))
+        rows.append(dict(seconds=result.seconds, prompt_ids=ids[0].tolist(), token_ids=result.tokens.tolist(),
+                         metrics=result.metrics, **stats))
         return result
 
-    with patch.object(logger, "log_event_end", event), patch.object(cuda, "replay_plain", observed):
+    with patch.object(cuda, "replay_plain", observed):
         return run(), rows
 
 
