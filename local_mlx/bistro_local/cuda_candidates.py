@@ -1038,11 +1038,13 @@ def replay_plain(
     stop_on_eos: bool = False,
     cancelled: Callable[[], bool] | None = None,
     forced_prefix: Sequence[int] = (),
+    full_logits: bool = False,
 ) -> Replay:
     """Run one synchronized greedy prefill + decode pass returning logits, tokens, and K2 traces."""
     dev = _device_of(model)
     ids = input_ids.to(dev)
-    forced = ids.new_tensor(forced_prefix) if forced_prefix else None
+    with torch.inference_mode():
+        forced = ids.new_tensor(forced_prefix) if forced_prefix else None
     prompt_len = int(ids.shape[1])
     total_len = prompt_len + int(max_new_tokens)
 
@@ -1099,6 +1101,7 @@ def replay_plain(
         t_prefill = time.perf_counter()
         generated.append(next_tok.squeeze(-1))
         last_logits = prefill_logits
+        logit_rows = [prefill_logits[0]] if full_logits else None
 
         decode_submit = time.perf_counter()
         _mark(2)
@@ -1117,10 +1120,13 @@ def replay_plain(
                 kw["cache_position"] = step_pos
             step_out = model(**kw)
             last_logits = step_out.logits[:, -1, :].detach().clone()
+            if logit_rows is not None:
+                logit_rows.append(last_logits[0])
             del step_out
             next_tok = last_logits.argmax(dim=-1, keepdim=True)
             if forced is not None and decode_steps < forced.numel():
-                next_tok = forced[decode_steps:decode_steps + 1].view(1, 1)
+                # A fresh tensor, like argmax's, so a compiled forward sees no storage-offset change.
+                next_tok = forced[decode_steps:decode_steps + 1].view(1, 1).clone()
             generated.append(next_tok.squeeze(-1))
             pos += 1
             decode_steps += 1
@@ -1143,7 +1149,7 @@ def replay_plain(
     actual_decode_tok_s = (decode_tokens / decode_s) if decode_tokens > 0 else 0.0
 
     token_stream = torch.cat(generated, dim=0).detach().to("cpu", dtype=torch.int64)
-    oracle_logits = torch.stack([prefill_logits[0], last_logits[0]], dim=0).detach()
+    oracle_logits = torch.stack(logit_rows if logit_rows is not None else [prefill_logits[0], last_logits[0]]).detach()
 
     windows: list[dict[str, Any]] = [
         _trace_window(
@@ -1195,40 +1201,28 @@ def replay_plain(
         units=n_gen,
         metrics=metrics,
         trace=windows,
+        history=token_stream if forced is not None else None,
     )
 
 
 def measure_loaded_compile(model, ids, *, max_new_tokens, cancelled=None):
     """Time the armed forward and its own eager reference with fresh full caches."""
     from statistics import median
+    from .tuner import alignment_receipt, compare_alignment
 
     saved = _save_forward(model)
     model.forward = model._bistro_eager_forward
     try:
-        eager = replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled)
+        eager = replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled, full_logits=True)
     finally:
         _restore_forward(model, saved)
 
-    first = replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled)
-    steady = [replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled) for _ in range(3)]
-    departure = None
-    for sample, run in enumerate((first, *steady)):
-        mismatch = torch.nonzero(eager.tokens != run.tokens).flatten()
-        if mismatch.numel() and (departure is None or int(mismatch[0]) < departure[0]):
-            departure = (int(mismatch[0]), sample, run)
-    detail = None
-    if departure:
-        index, sample, run = departure
-        eager_id, compiled_id = int(eager.tokens[index]), int(run.tokens[index])
-        model.forward = model._bistro_eager_forward
-        try:
-            observed = replay_plain(model, ids, max_new_tokens=index + 1, cancelled=cancelled,
-                                    forced_prefix=run.tokens[:index].tolist())
-        finally:
-            _restore_forward(model, saved)
-        scores = observed.outputs[-1, [eager_id, compiled_id]].float().tolist()
-        detail = {"index": index, "sample": sample, "eager_token": eager_id, "compiled_token": compiled_id,
-                  "eager_score": scores[0], "compiled_score": scores[1], "reference": "cached eager"}
+    replay_kw = dict(max_new_tokens=max_new_tokens, cancelled=cancelled, forced_prefix=eager.tokens.tolist())
+    first = replay_plain(model, ids, **replay_kw, full_logits=True)
+    if eager.units != first.units or first.history is None or not torch.equal(eager.tokens, first.history):
+        raise ValueError("Compile alignment needs the eager token history and matching work counts")
+    reading = alignment_receipt(compare_alignment(eager.outputs, first.outputs))
+    steady = [replay_plain(model, ids, **replay_kw) for _ in range(3)]
     return {
         "status": "measured",
         "mode": model._bistro_compiled,
@@ -1237,8 +1231,7 @@ def measure_loaded_compile(model, ids, *, max_new_tokens, cancelled=None):
         "first_request_s": first.seconds,
         "eager_decode_tok_s": eager.metrics["decode_tok_s"],
         "steady_decode_tok_s": median(r.metrics["decode_tok_s"] for r in steady),
-        "greedy_exact": detail is None,
-        "first_departure": detail,
+        "alignment": reading,
     }
 
 
@@ -1774,17 +1767,16 @@ def build_plain_case(
     workload: Any = None,
 ) -> Case:
     """Create a `kernel_chooser.Case` wrapping `replay_plain` with fixed deterministic inputs."""
+    def run(model, history=()):
+        return replay_plain(model, input_ids, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id,
+                            stop_on_eos=stop_on_eos, forced_prefix=history, full_logits=True)
+
     return Case(
         name=name,
-        run=lambda model: replay_plain(
-            model,
-            input_ids,
-            max_new_tokens=max_new_tokens,
-            eos_token_id=eos_token_id,
-            stop_on_eos=stop_on_eos,
-        ),
+        run=run,
         mode="inference",
         workload=workload,
+        teacher_force=run,
     )
 
 

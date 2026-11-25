@@ -3,11 +3,11 @@
 Clean-room implementation of four coupled mechanisms that generalize across MLX,
 Torch MPS, Torch CUDA, Torch CPU, and NumPy:
 
-1. Storage-resolution perturbation yardstick (`step_power`, `compare_outputs`):
-   Instead of brittle fixed tolerances (like fixed KL thresholds that apply only
-   to logit tensors), every candidate output is judged against its reference by
-   comparing RMS error power against the analytical quantization cell variance
-   sum(w_T(d_i)^2 / 12) of the governing storage type T (fp32/fp16/bf16/fp64):
+1. Numerical admission (`compare_alignment`, `compare_outputs`):
+   Model inference uses the shared KL bounds on next-token distributions over
+   the reference token history. Other profiles compare RMS error power against
+   the analytical storage cell variance sum(w_T(d_i)^2 / 12) of the governing
+   storage type T (fp32/fp16/bf16/fp64):
 
        r = sqrt(error_power / step_power_T) <= alpha
 
@@ -216,7 +216,7 @@ class NumericalProfile:
     """Admission rule evaluated over stored NumericalObservation facts."""
 
     name: str = "standard"
-    alpha: float = 8.0
+    alpha: float | None = 8.0
     bit_exact: bool = False
     max_kl_mean: float | None = None
     max_kl_row: float | None = None
@@ -234,7 +234,7 @@ class NumericalProfile:
     def from_dict(cls, data: dict[str, Any]) -> "NumericalProfile":
         return cls(
             name=str(data.get("name", "standard")),
-            alpha=float(data.get("alpha", 8.0)),
+            alpha=None if data.get("alpha", 8.0) is None else float(data.get("alpha", 8.0)),
             bit_exact=bool(data.get("bit_exact", False)),
             max_kl_mean=None if data.get("max_kl_mean") is None else float(data["max_kl_mean"]),
             max_kl_row=None if data.get("max_kl_row") is None else float(data["max_kl_row"]),
@@ -245,12 +245,14 @@ STANDARD = NumericalProfile(name="standard", alpha=8.0)
 STRICT = NumericalProfile(name="strict", alpha=4.0)
 TIGHT = NumericalProfile(name="tight", alpha=2.0)
 BIT_EXACT = NumericalProfile(name="bit_exact", alpha=0.0, bit_exact=True)
+ALIGNMENT = NumericalProfile(name="alignment", alpha=None, max_kl_mean=0.08, max_kl_row=0.12)
 
 PROFILES: dict[str, NumericalProfile] = {
     "standard": STANDARD,
     "strict": STRICT,
     "tight": TIGHT,
     "bit_exact": BIT_EXACT,
+    "alignment": ALIGNMENT,
 }
 
 
@@ -297,8 +299,8 @@ class NumericalObservation:
             "nonfinite_exact": self.nonfinite_exact,
             "bit_exact": self.bit_exact,
             "governing_dtype": self.governing_dtype,
-            "error_power": self.error_power,
-            "step_power": self.step_power,
+            "error_power": self.error_power if math.isfinite(self.error_power) else None,
+            "step_power": self.step_power if math.isfinite(self.step_power) else None,
             "ratio": None if not math.isfinite(self.ratio) else self.ratio,
             "ratio_inf": math.isinf(self.ratio),
             "max_abs_diff": None if not math.isfinite(self.max_abs_diff) else self.max_abs_diff,
@@ -319,8 +321,8 @@ class NumericalObservation:
             nonfinite_exact=bool(data.get("nonfinite_exact", False)),
             bit_exact=bool(data.get("bit_exact", False)),
             governing_dtype=str(data.get("governing_dtype", "float32")),
-            error_power=float(data.get("error_power", math.inf)),
-            step_power=float(data.get("step_power", 0.0)),
+            error_power=math.inf if data.get("error_power") is None else float(data["error_power"]),
+            step_power=math.inf if data.get("step_power", 0.0) is None else float(data.get("step_power", 0.0)),
             ratio=ratio,
             max_abs_diff=math.inf if data.get("max_abs_diff") is None else float(data["max_abs_diff"]),
             mean_abs_diff=math.inf if data.get("mean_abs_diff") is None else float(data["mean_abs_diff"]),
@@ -337,6 +339,7 @@ def compare_outputs(
     *,
     governing_dtype: Any = None,
     extra: dict[str, float] | None = None,
+    allow_float_dtype_change: bool = False,
 ) -> NumericalObservation:
     """Compare candidate outputs against reference outputs under the storage-resolution yardstick."""
     ref_items = _flatten_outputs(reference)
@@ -377,7 +380,8 @@ def compare_outputs(
         r_arr, r_dt, r_bytes = _extract_array(ref_val)
         c_arr, c_dt, c_bytes = _extract_array(cand_val)
 
-        if r_arr.shape != c_arr.shape or r_dt != c_dt:
+        different_float = allow_float_dtype_change and _is_float_dtype(r_dt) and _is_float_dtype(c_dt)
+        if r_arr.shape != c_arr.shape or (r_dt != c_dt and not different_float):
             layout_match = False
             discrete_exact = False
             nonfinite_exact = False
@@ -386,7 +390,7 @@ def compare_outputs(
             break
 
         total_elems += int(r_arr.size)
-        if r_bytes != c_bytes:
+        if r_dt != c_dt or r_bytes != c_bytes:
             bit_exact = False
 
         if not _is_float_dtype(r_dt):
@@ -400,25 +404,24 @@ def compare_outputs(
         if not chosen_gov:
             chosen_gov = gov
 
-        r_f64 = np.asarray(r_arr, dtype=np.float64)
-        c_f64 = np.asarray(c_arr, dtype=np.float64)
-
-        r_nan = np.isnan(r_f64)
-        c_nan = np.isnan(c_f64)
-        r_pinf = np.isposinf(r_f64)
-        c_pinf = np.isposinf(c_f64)
-        r_ninf = np.isneginf(r_f64)
-        c_ninf = np.isneginf(c_f64)
-        if not (np.array_equal(r_nan, c_nan) and np.array_equal(r_pinf, c_pinf) and np.array_equal(r_ninf, c_ninf)):
-            nonfinite_exact = False
-            if not mismatch_detail:
-                mismatch_detail = f"{name}: non-finite bit pattern mismatch"
-            continue
-
-        finite = np.isfinite(r_f64)
-        if np.any(finite):
-            rf = r_f64[finite]
-            cf = c_f64[finite]
+        # Compute the diagnostic on bounded chunks so a whole vocabulary
+        # trajectory does not require multiple full-size float64 copies.
+        r_flat, c_flat = r_arr.reshape(-1), c_arr.reshape(-1)
+        for start in range(0, r_flat.size, 262_144):
+            original = r_flat[start:start + 262_144]
+            actual = c_flat[start:start + 262_144]
+            finite = np.isfinite(original)
+            if not (np.array_equal(np.isnan(original), np.isnan(actual))
+                    and np.array_equal(np.isposinf(original), np.isposinf(actual))
+                    and np.array_equal(np.isneginf(original), np.isneginf(actual))):
+                nonfinite_exact = False
+                if not mismatch_detail:
+                    mismatch_detail = f"{name}: non-finite bit pattern mismatch"
+                break
+            if not np.any(finite):
+                continue
+            rf = original[finite].astype(np.float64)
+            cf = actual[finite].astype(np.float64)
             diff = cf - rf
             adiff = np.abs(diff)
             total_err_power += float(np.sum(diff * diff, dtype=np.float64))
@@ -459,6 +462,47 @@ def compare_outputs(
     )
 
 
+def compare_alignment(reference, candidate, *, governing_dtype=None) -> NumericalObservation:
+    """Measure KL(reference || candidate) over aligned next-token logit rows."""
+    obs = compare_outputs(reference, candidate, governing_dtype=governing_dtype, allow_float_dtype_change=True)
+    if not obs.layout_match or not obs.nonfinite_exact or not obs.element_count:
+        return obs
+    count = matched = 0
+    total = worst = 0.
+    for (_, left), (_, right) in zip(_flatten_outputs(reference), _flatten_outputs(candidate), strict=True):
+        p, pdtype, _ = _extract_array(left)
+        q, qdtype, _ = _extract_array(right)
+        if not p.ndim or not p.size or not _is_float_dtype(pdtype) or not _is_float_dtype(qdtype):
+            return obs
+        p = p.reshape(-1, p.shape[-1])
+        q = q.reshape(p.shape)
+        for start in range(0, len(p), 8):
+            lp = p[start:start + 8].astype(np.float32)
+            lq = q[start:start + 8].astype(np.float32)
+            if not np.isfinite(lp).all() or not np.isfinite(lq).all():
+                return obs
+            matched += int((lp.argmax(-1) == lq.argmax(-1)).sum())
+            for values in (lp, lq):
+                values -= values.max(-1, keepdims=True)
+                values -= np.log(np.exp(values).sum(-1, keepdims=True))
+            kl = np.maximum(0., (np.exp(lp) * (lp - lq)).sum(-1))
+            if not np.isfinite(kl).all():
+                return obs
+            count += len(kl)
+            total += float(kl.sum())
+            worst = max(worst, float(kl.max()))
+    if count:
+        obs.extra.update(kl_mean=total / count, kl_row=worst, top1_agree=matched / count, rows=count)
+    return obs
+
+
+def alignment_receipt(obs: NumericalObservation) -> dict[str, Any]:
+    ok, reason = admit(obs, ALIGNMENT)
+    return {"profile": ALIGNMENT.name, "aligned": ok, "reason": reason,
+            "kl_mean": obs.extra.get("kl_mean"), "kl_row": obs.extra.get("kl_row"),
+            "top1_agree": obs.extra.get("top1_agree"), "ratio": obs.ratio if math.isfinite(obs.ratio) else None}
+
+
 def admit(obs: NumericalObservation, profile: NumericalProfile = STANDARD) -> tuple[bool, str]:
     """Judge whether a recorded observation passes a numerical profile."""
     if not obs.layout_match:
@@ -469,15 +513,16 @@ def admit(obs: NumericalObservation, profile: NumericalProfile = STANDARD) -> tu
         return False, obs.mismatch_detail or "non-finite mismatch"
     if profile.bit_exact:
         return (True, "bit-exact") if obs.bit_exact else (False, f"not bit-exact (r={obs.ratio:.3g})")
-    if not math.isfinite(obs.ratio) or obs.ratio > profile.alpha:
+    if profile.alpha is not None and (not math.isfinite(obs.ratio) or obs.ratio > profile.alpha):
         return False, f"r={obs.ratio:.3g} > alpha={profile.alpha:g}"
-    if profile.max_kl_mean is not None and "kl_mean" in obs.extra:
-        if obs.extra["kl_mean"] > profile.max_kl_mean:
-            return False, f"kl_mean={obs.extra['kl_mean']:.4f} > {profile.max_kl_mean:g}"
-    if profile.max_kl_row is not None and "kl_row" in obs.extra:
-        if obs.extra["kl_row"] > profile.max_kl_row:
-            return False, f"kl_row={obs.extra['kl_row']:.4f} > {profile.max_kl_row:g}"
-    return True, f"r={obs.ratio:.3g} <= {profile.alpha:g}"
+    for name, ceiling in (("kl_mean", profile.max_kl_mean), ("kl_row", profile.max_kl_row)):
+        if ceiling is not None:
+            value = obs.extra.get(name)
+            if value is None or not math.isfinite(value):
+                return False, f"Missing finite {name} evidence"
+            if value > ceiling:
+                return False, f"{name}={value:.4f} > {ceiling:g}"
+    return True, "Token probabilities align" if profile.alpha is None else f"r={obs.ratio:.3g} <= {profile.alpha:g}"
 
 
 # ---------------------------------------------------------------------------
@@ -686,12 +731,16 @@ def select_from_evidence(
         return obs is not None and obs.layout_match and obs.discrete_exact and obs.nonfinite_exact
 
     measured = [c for c in evidence.candidates if _structurally_valid(c)]
+    # Distributions outside the alignment bounds mean the candidate computes something else,
+    # so no tier, the closest-candidate fallback included, may keep it.
+    measured = [c for c in measured if c.is_reference or "kl_mean" not in c.observation.extra
+                or admit(c.observation, ALIGNMENT)[0]]
     if not measured:
         if ref is not None:
             return ref, f"fallback to reference ({evidence.reference_id}); no valid measured candidate"
         raise RuntimeError(f"Evidence for {evidence.key!r} has no valid candidate and no reference")
 
-    # 1. Hard memory gate across ALL measured candidates (including reference).
+    # 1. Apply the memory gate to the measured pool, including the reference.
     dropped_for_memory: list[CandidateEvidence] = []
     pool = measured
     if memory_filter is not None:
@@ -743,7 +792,7 @@ def select_from_evidence(
     closest_band = [c for c in pool if _ratio(c) <= best_ratio * 1.01 + 1e-9]
     winner = _pick_fastest(closest_band)
     dropped_ids = ",".join(c.id for c in dropped_for_memory) if dropped_for_memory else "none"
-    tier_desc = "bit_exact" if profile.bit_exact else f"alpha={profile.alpha:g}"
+    tier_desc = "bit_exact" if profile.bit_exact else "KL bounds" if profile.alpha is None else f"alpha={profile.alpha:g}"
     return (
         winner,
         f"no candidate passed both memory gate (excluded {dropped_ids}) and {profile.name} ({tier_desc}); "

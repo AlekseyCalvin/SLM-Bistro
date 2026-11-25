@@ -203,7 +203,7 @@ def _candidates(layers):
     return arms
 
 
-def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=None, full_logits=False):
+def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=None, full_logits=False, history=()):
     import torch
     from ..engine import torch_cache
 
@@ -211,6 +211,8 @@ def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=
         raise InterruptedError("Kernel measurement cancelled")
     use_pages = bool(settings["reuse"] and settings["cold_gb"] and (ids.shape[-1] + _NEW_TOKENS >= 256))
     cache = torch_cache.build(bundle, {**settings, "disk": False}, pages=use_pages)
+    with torch.inference_mode():
+        forced = ids.new_tensor(history).view(1, -1) if history else None
     torch.mps.synchronize()
     markers = ()
     if events and getattr(torch.mps, "Event", None):
@@ -229,6 +231,8 @@ def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=
         out = model(ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
         first = out.logits[:, -1, :]
         token = first.argmax(-1, keepdim=True)
+        if forced is not None:
+            token = forced[:, :1]
         mark(1)
         waiting_prefill = time.perf_counter()
         torch.mps.synchronize()
@@ -239,11 +243,13 @@ def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=
         peak = torch.mps.current_allocated_memory()
         decode_submit = time.perf_counter()
         mark(2)
-        for _ in range(_NEW_TOKENS - 1):
+        for index in range(1, _NEW_TOKENS):
             if cancelled is not None and cancelled.is_set():
                 raise InterruptedError("Kernel measurement cancelled")
             out = model(token, past_key_values=out.past_key_values, use_cache=True, logits_to_keep=1)
             token = out.logits[:, -1, :].argmax(-1, keepdim=True)
+            if forced is not None:
+                token = forced[:, index:index + 1]
             tokens.append(token)
             if full_logits:
                 logits.append(out.logits[:, -1, :])
@@ -274,10 +280,11 @@ def _run(model, bundle, settings, ids, cancelled, *, events=False, trace_marker=
                                 "phase setup before device submission. Event spans may include submission gaps. "
                                 "Sync count covers explicit end-of-phase fences."))
         decode = torch.stack(logits) if full_logits else out.logits[:, -1, :]
-        return Replay({"prefill": first, "decode": decode}, torch.cat(tokens, dim=1), elapsed, len(tokens),
+        tokens = torch.cat(tokens, dim=1)
+        return Replay({"prefill": first, "decode": decode}, tokens, elapsed, tokens.numel(),
                       {"ttft_s": ttft, "decode_s": elapsed - ttft, "completion_wait_s": end - waiting,
                        "sampled_peak_bytes": peak, "driver_allocated_bytes": torch.mps.driver_allocated_memory()},
-                      trace=windows)
+                      trace=windows, history=tokens if forced is not None else None)
 
 
 def _replay_inputs(tokenizer, context, device="mps", *, gdn=False):
@@ -326,9 +333,9 @@ def measure(bundle, request, *, cache, context, cancelled=None):
     except (RuntimeError, TypeError, ValueError, AttributeError):
         model_stats = None
     events = os.environ.get("BISTRO_PERF_MPS_EVENTS") == "1"
-    def replay(candidate, ids):
+    def replay(candidate, ids, history=()):
         calls = fused.calls if fused else 0
-        result = _run(candidate, bundle, cache, ids, cancelled, events=events, full_logits=fused is not None)
+        result = _run(candidate, bundle, cache, ids, cancelled, events=events, full_logits=True, history=history)
         if fused and fused.active:
             used = fused.calls - calls
             if not used:
@@ -346,7 +353,8 @@ def measure(bundle, request, *, cache, context, cancelled=None):
         ] if model_stats else None
         cases.append(Case(name,
                           lambda candidate, ids=ids: replay(candidate, ids),
-                          workload=work))
+                          workload=work,
+                          teacher_force=lambda candidate, history, ids=ids: replay(candidate, ids, history)))
     location = getattr(bundle, "_library_path", "") or getattr(bundle, "path", "")
     if location and Path(location).is_dir():
         revision = _fingerprint(Path(location))

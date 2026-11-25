@@ -240,7 +240,8 @@ class Chooser(unittest.TestCase):
             runs[name] = runs.get(name, 0) + 1
             if name == "failed":
                 raise RuntimeError("test device failed")
-            return Replay(tensor([.2]), tensor([1 if name != "wrong" else 0]), durations[name], 16)
+            logits = [0., 3.] if name != "wrong" else [3., 0.]
+            return Replay(tensor(logits), tensor([1]), durations[name], 16)
 
         key = ModelKey("fixture", "r", "cpu", {}, {})
         arms = [arm(name) for name in durations if name != "builtin"]
@@ -330,7 +331,8 @@ class Chooser(unittest.TestCase):
             key = model["setting"]
             replayed.append(key)
             sec, launches = durations[key]
-            return Replay(tensor([.2]), tensor([1 if key != "wrong" else 5]), sec, 10,
+            logits = [0., 3.] if key != "wrong" else [3., 0.]
+            return Replay(tensor(logits), tensor([1]), sec, 10,
                           trace={"phase": "decode", "tokens": 10, "wall_s": sec,
                                  "terms_s": {"launches": launches}})
 
@@ -347,7 +349,7 @@ class Chooser(unittest.TestCase):
             self.assertEqual(model["setting"], "builtin")
             reasons = {row["id"]: row.get("reason", "") for row in result["rows"]}
             self.assertIn("targeted gap", reasons["unknown"])
-            self.assertIn("Greedy tokens differ", reasons["wrong"])
+            self.assertIn("kl_mean", reasons["wrong"])
             self.assertIn("end-to-end gain", reasons["slow"])
             machine["memory"] = {"available_bytes": 3}
             arms[0] = replace(arms[0], setup_seconds=(("compile", 7.),))
@@ -366,7 +368,7 @@ class Chooser(unittest.TestCase):
         model.set_attn_implementation = lambda setting: setattr(model.config, "_attn_implementation", setting)
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "attention.json"
-            statefiles.update(path, lambda _: {"test||Linear|cpu|float32|long": "sdpa"})
+            statefiles.update(path, lambda _: {"test||Linear|cpu|float32|long-alignment-v1": "sdpa"})
             with patch.object(attention, "_cache_file", return_value=path), patch.object(
                 attention, "_timed", side_effect=AssertionError("Legacy cache hit must not measure")
             ), patch.dict("os.environ", {"BISTRO_TUNER": ""}):

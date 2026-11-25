@@ -22,6 +22,21 @@ from bistro_local import attention, tuner
 
 
 class TestC1PerturbationYardstick(unittest.TestCase):
+    def test_alignment_uses_worst_token_row_and_requires_finite_logits(self):
+        reference = np.zeros((2, 8, 2), dtype=np.float32)
+        candidate = reference.copy()
+        candidate[0, 0, 1] = 3.
+        reading = tuner.alignment_receipt(tuner.compare_alignment(reference, candidate))
+        self.assertLess(reading["kl_mean"], tuner.ALIGNMENT.max_kl_mean)
+        self.assertGreater(reading["kl_row"], tuner.ALIGNMENT.max_kl_row)
+        self.assertIn("kl_row", reading["reason"])
+        self.assertFalse(reading["aligned"])
+        shifted = tuner.alignment_receipt(tuner.compare_alignment(reference, candidate * 0 + 8.))
+        self.assertTrue(shifted["aligned"])
+        self.assertGreater(shifted["ratio"], 8.)
+        reference[0, 0, 0] = np.nan
+        self.assertFalse(tuner.alignment_receipt(tuner.compare_alignment(reference, reference))["aligned"])
+
     def test_ulp_width_exact_boundaries(self):
         # float16: 1.0 -> 2^-10, 0.0 -> 2^-24 (subnormal), min normal 2^-14 -> 2^-24
         vals = np.array([0.0, 2.0**-14, 1.0, 2.0, -4.0], dtype=np.float64)

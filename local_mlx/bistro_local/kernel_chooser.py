@@ -16,7 +16,8 @@ from typing import Any
 
 from .perf.measurement import Measurement
 from .perf.trace import TERMS, account, bound, trace
-from .tuner import BIT_EXACT, STANDARD, _atomic_write_bytes, admit, compare_outputs
+from .tuner import (ALIGNMENT, BIT_EXACT, STANDARD, _atomic_write_bytes, _extract_array,
+                    admit, alignment_receipt, compare_alignment, compare_outputs)
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Replay:
     metrics: Mapping[str, Any] = field(default_factory=dict)
     gradients: Any = None
     trace: Mapping | Sequence[Mapping] | None = None
+    history: Any = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class Case:
     run: Callable[[Any], Replay]
     mode: str = "inference"
     workload: Mapping | Sequence[Mapping] | None = None
+    teacher_force: Callable[[Any, list[int]], Replay] | None = None
 
 
 _BUILTIN = "builtin"
@@ -182,7 +185,7 @@ def _cache_path(root, key, arms, cases, repeats, machine, measurement, probes=No
         "schema": 2,
         "model": asdict(key),
         "arms": [(c.id, c.label, c.version, c.hook_safe, c.bit_exact) for c in arms],
-        "cases": [(case.name, case.mode) for case in cases],
+        "cases": [(case.name, case.mode, case.teacher_force is not None) for case in cases],
         "repeats": repeats,
     }
     if machine is not None or any(c.targets for c in arms) or any(c.workload for c in cases):
@@ -194,6 +197,7 @@ def _cache_path(root, key, arms, cases, repeats, machine, measurement, probes=No
                        candidate_workloads=[c.workloads for c in arms])
     if probes:
         payload["preflights"] = {name: verdict.get("fingerprint") for name, verdict in probes.items()}
+    payload.update(schema=8, alignment=ALIGNMENT.to_dict())
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
     return Path(root) / f"model-chooser-v{payload['schema']}" / (digest + ".json")
 
@@ -247,17 +251,43 @@ def _record(result, case, machine):
 
 
 class _ContractViolation(ValueError):
-    pass
+    def __init__(self, reason, evidence=None):
+        super().__init__(reason)
+        self.evidence = evidence
+
+
+def _token_ids(tokens):
+    if tokens is None:
+        raise ValueError("Inference replay did not capture the reference token stream")
+    ids, _, _ = _extract_array(tokens)
+    if not ids.size or ids.dtype.kind not in "iu":
+        raise ValueError("Inference replay needs a nonempty integer token stream")
+    return ids.reshape(-1).tolist()
 
 
 def _compare(reference, result, case, candidate):
     profile = BIT_EXACT if candidate is None or candidate.bit_exact else STANDARD
-    inference = case.mode == "inference"
     if result.units != reference.units:
         raise _ContractViolation("Work count differs from built-in")
-    if inference and (reference.tokens is None or result.tokens is None):
-        raise ValueError("Inference replay did not capture the oracle token stream")
-    if reference.tokens is not None:
+    if case.mode == "inference" and not profile.bit_exact:
+        expected = _token_ids(reference.tokens)
+        actual = _token_ids(result.history if result.history is not None else result.tokens)
+        # Only tokens consumed by a subsequent forward affect its logits.
+        # Older fixed-input fixtures can supply a matching natural prefix.
+        if len(expected) != len(actual) or expected[:-1] != actual[:-1]:
+            raise _ContractViolation("Logits must be replayed on the same token history")
+        if case.teacher_force is not None and result.history is None:
+            raise ValueError("Candidate replay did not attest to the forced history")
+        measured = compare_alignment(reference.outputs, result.outputs)
+        reading = alignment_receipt(measured)
+        evidence = {"outputs": measured.to_dict(), "alignment": reading}
+        if not reading["aligned"]:
+            raise _ContractViolation(reading["reason"], evidence)
+        if case.teacher_force is not None and not measured.extra["rows"] == len(expected) == reference.units:
+            raise _ContractViolation("Alignment needs one distribution per emitted token", evidence)
+        return evidence
+    if case.mode == "inference" or reference.tokens is not None:
+        _token_ids(reference.tokens)
         tokens = compare_outputs(reference.tokens, result.tokens)
         if tokens.element_count == 0:
             raise ValueError("Greedy tokens were not captured")
@@ -323,9 +353,14 @@ def _run(model, cases, row, *, first, reference=None, candidate=None, machine=No
     results = {}
     with _trial(model, candidate, row):
         for case in cases:
+            baseline = reference[case.name] if reference is not None else None
+            force = (case.teacher_force if case.mode == "inference" and baseline is not None
+                     and candidate is not None and not candidate.bit_exact else None)
+            ids = _token_ids(baseline.tokens) if force else None
+            run = (lambda: force(model, ids)) if force else (lambda: case.run(model))
             if lead:
-                case.run(model)
-            result = case.run(model)
+                run()
+            result = run()
             work = candidate.workloads.get(case.name) if candidate else None
             rec = _record(result, replace(case, workload=work) if work is not None else case, machine)
             entry = row["cases"][case.name]
@@ -333,8 +368,13 @@ def _run(model, cases, row, *, first, reference=None, candidate=None, machine=No
                 entry["first"] = rec
             else:
                 entry["samples"].append(rec)
-            if reference is not None:
-                rec["oracle"] = _compare(reference[case.name], result, case, candidate)
+            if baseline is not None:
+                try:
+                    rec["oracle"] = _compare(baseline, result, case, candidate)
+                except _ContractViolation as exc:
+                    if exc.evidence is not None:
+                        rec["oracle"] = exc.evidence
+                    raise
             results[case.name] = result
     return results
 

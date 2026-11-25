@@ -608,10 +608,13 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       const m = live?.execution?.compile_measurement;
       if (live?.execution?.compile === 'inductor' && m?.status === 'measured') {
         const timing = { cold: 'Cold first request', warm: 'First request with a matching cache' }[m.first_request_kind] || 'First request';
-        const departure = m.first_departure;
+        const alignment = m.alignment;
+        const comparison = alignment?.aligned === true ? 'Token probabilities align with eager decoding.'
+          : alignment?.aligned === false ? 'Token probabilities fall outside the alignment bounds against eager decoding.' : '';
+        const meanKL = Number.isFinite(alignment?.kl_mean) ? ` Mean KL ${alignment.kl_mean.toPrecision(3)}.` : '';
         const text = `**Loaded model** · ${timing} took ${m.first_request_s.toFixed(1)} s in a ${m.new_tokens}-token probe during load. `
           + `Steady decode reached ${m.steady_decode_tok_s.toFixed(1)} tok/s, versus ${m.eager_decode_tok_s.toFixed(1)} tok/s eager.`
-          + (departure ? ` Greedy output departs from eager decoding at token index ${departure.index} (zero-based).` : '')
+          + (comparison ? ` ${comparison}${meanKL}` : '')
           + (Number.isFinite(m.cache_result_allocated_bytes) ? ` The worker cache used ${m.cache_allocated_bytes.toLocaleString('en-US')} allocated bytes before the probe and ${m.cache_result_allocated_bytes.toLocaleString('en-US')} after it.` : '');
         compile.querySelector('.dl-n').dataset.noteLive = text;
         const button = compile.querySelector('button');

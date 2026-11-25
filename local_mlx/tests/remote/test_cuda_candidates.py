@@ -89,23 +89,25 @@ class RemoteEnvCudaTests(unittest.TestCase):
         receipt = {"loaded": True, "context": 1024, "kv": {"scheme": "full"}, "execution": {"compile": "inductor"}}
         calls = []
 
-        def replay(current, ids, *, max_new_tokens, cancelled, forced_prefix=()):
+        eager_tokens = [1] * 128
+
+        def replay(current, ids, *, max_new_tokens, cancelled, forced_prefix=(), full_logits=False):
             self.assertEqual(ids.tolist(), [[1, 2, 3]])
             self.assertFalse(cancelled())
             calls.append(current.forward)
             directory = Path(os.environ["TRITON_CACHE_DIR"])
             self.assertEqual(directory.parent.name, "a" * 64)
-            if len(calls) == 6:
-                self.assertEqual(max_new_tokens, 2)
-                self.assertEqual(forced_prefix, [0])
-                return SimpleNamespace(outputs=torch.tensor([[0, 28.875, 28.625]]))
             self.assertEqual(max_new_tokens, 128)
+            self.assertEqual(full_logits, len(calls) <= 2)
             if current.forward is compiled:
+                self.assertEqual(forced_prefix, eager_tokens)
                 directory.mkdir(parents=True, exist_ok=True)
                 (directory / "cubin").write_bytes(b"fixture kernel")
             seconds, speed = [(2, 19), (31, 4), (3, 31), (4, 53), (5, 47)][len(calls) - 1]
+            logits = torch.tensor([[0., 28.875, 28.90 if current.forward is compiled else 28.875]])
             return SimpleNamespace(seconds=seconds, metrics={"decode_tok_s": speed},
-                                   tokens=torch.tensor([0, 2 if current.forward is compiled else 1]))
+                                   units=128, outputs=logits.repeat(128, 1), tokens=torch.tensor(eager_tokens),
+                                   history=torch.tensor(forced_prefix) if forced_prefix else None)
 
         with (
             tempfile.TemporaryDirectory() as settings,
@@ -125,7 +127,7 @@ class RemoteEnvCudaTests(unittest.TestCase):
             payload = {"repo": "test/qwen", "backend": "torch-cuda", "compile": True}
             remote_worker._request({"name": "load", "payload": payload}, out, Event())
             remote_worker._request({"name": "load", "payload": dict(payload)}, out, Event())
-        self.assertEqual(calls, [model._bistro_eager_forward] + [compiled] * 4 + [model._bistro_eager_forward])
+        self.assertEqual(calls, [model._bistro_eager_forward] + [compiled] * 4)
         endings = [row["value"] for line in out.getvalue().splitlines()
                    if (row := json.loads(line))["event"] == "end"]
         self.assertEqual(endings[0]["execution"]["compile_measurement"], endings[1]["execution"]["compile_measurement"])
@@ -133,10 +135,10 @@ class RemoteEnvCudaTests(unittest.TestCase):
         self.assertEqual(timing["first_request_kind"], "cold")
         self.assertEqual(timing["cache_allocated_bytes"], 0)
         self.assertGreater(timing["cache_result_allocated_bytes"], 0)
-        self.assertFalse(timing["greedy_exact"])
-        self.assertEqual(timing["first_departure"], dict(index=1, sample=0, eager_token=1, compiled_token=2,
-                                                        eager_score=28.875, compiled_score=28.625,
-                                                        reference="cached eager"))
+        self.assertTrue(timing["alignment"]["aligned"])
+        self.assertEqual(timing["alignment"]["top1_agree"], 0.)
+        self.assertGreater(timing["alignment"]["kl_mean"], 0.)
+        self.assertNotIn("first_departure", timing)
         self.assertEqual((timing["first_request_s"], timing["eager_decode_tok_s"], timing["steady_decode_tok_s"]), (31, 19, 47))
         self.assertIs(model.forward, compiled)
 
@@ -320,10 +322,14 @@ class CudaCandidateOracleTests(unittest.TestCase):
         case = cuda_candidates.build_plain_case(ids, max_new_tokens=6)
         rep = case.run(model)
         self.assertEqual(rep.units, 6)
-        self.assertEqual(tuple(rep.outputs.shape), (2, 256))
+        self.assertEqual(tuple(rep.outputs.shape), (6, 256))
         self.assertEqual(tuple(rep.tokens.shape), (6,))
         self.assertIn("ttft_s", rep.metrics)
         self.assertIn("decode_tok_s", rep.metrics)
+        history = [0, 1, 2, 3, 4, 5]
+        forced = case.teacher_force(model, history)
+        self.assertEqual(forced.history.tolist(), history)
+        self.assertEqual(tuple(forced.outputs.shape), (6, 256))
 
         def eager_rms(x, weight, eps, *, weight_offset=0.0, cast_before_weight=True):
             xf = x.float()
@@ -750,10 +756,10 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             calls += 1
             return choose(m, key, arms, cases, cache_dir=cache_dir, repeats=repeats, machine=machine, measurement=measurement)
 
-        fixed_out = torch.ones((2, 256), dtype=torch.float32)
+        fixed_out = torch.ones((20, 256), dtype=torch.float32)
         fixed_tok = torch.arange(20, dtype=torch.long)
 
-        def fake_replay(m, input_ids, *, max_new_tokens=20, **_kw):
+        def fake_replay(m, input_ids, *, max_new_tokens=20, forced_prefix=(), **_kw):
             patched = any("rms" in type(sub).__name__.lower() and "forward" in vars(sub) for sub in m.modules())
             dt = 0.005 if patched else 0.012
             return Replay(
@@ -762,6 +768,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                 seconds=dt,
                 units=max_new_tokens,
                 metrics={"decode_tok_s": max_new_tokens / dt},
+                history=torch.tensor(forced_prefix) if forced_prefix else None,
                 trace=[
                     cuda_candidates._trace_window("prefill", int(input_ids.shape[-1]), 1, dt * 0.2, dt * 0.1, 0.0, None),
                     cuda_candidates._trace_window("decode", max(1, max_new_tokens - 1), max(1, max_new_tokens - 1),

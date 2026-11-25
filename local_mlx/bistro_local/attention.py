@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import sys
 import threading
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -149,9 +150,6 @@ def register() -> bool:
 PROBE_TEXT = ("A refrigerator does not make cold; it moves heat. A compressor squeezes a refrigerant gas until it is "
               "hot, and the hot gas sheds that heat through the coils at the back of the cabinet. The cooled liquid "
               "then passes through a narrow valve into the evaporator, where the pressure drops and the liquid boils.")
-# Qwen2.5-0.5B bf16 on MPS, against eager: correct SDPA KL 0.014 (rows ≤ 0.019); padding ignored 0.45 (row 0.90);
-# causal mask dropped 6.1. Accept below these:
-KL_MEAN, KL_ROW = 0.08, 0.12
 
 
 def _cache_file():
@@ -384,17 +382,16 @@ def tune_v2(
     tok=None,
     key: str = "",
     *,
-    profile="standard",
+    profile="alignment",
     budget_s: float = 20.0,
     cache=None,
     reselect_only: bool = False,
     include_mfa_probe: bool = False,
 ) -> dict:
-    """Perturbation-gated, evidence-cached fork of `tune()` powered by `bistro_local.tuner`.
+    """Evidence-cached attention tuning against eager on common inputs.
 
-    - Evaluates every attention candidate against eager (or the model's current impl) using the
-      storage-resolution perturbation yardstick `r = sqrt(error_power / step_power_T) <= alpha`
-      (plus KL and top-1 diagnostics recorded alongside in raw evidence).
+    - Defaults to the shared alignment profile and records KL, top-1 agreement,
+      and elementwise error alongside the timing evidence.
     - Persists atomic evidence in `KernelCache` so switching `profile` (`standard`, `strict`,
       `tight`, `bit_exact`) calls `reselect()` with zero re-timing, while also keeping
       `attention.json` updated for legacy readers.
@@ -416,7 +413,8 @@ def tune_v2(
         return rep
 
     dev, dt = p.device, p.dtype
-    prof = tuner.resolve_profile(profile)
+    prof = replace(tuner.resolve_profile(profile), max_kl_mean=tuner.ALIGNMENT.max_kl_mean,
+                   max_kl_row=tuner.ALIGNMENT.max_kl_row)
     kc = cache if cache is not None else tuner.KernelCache()
     base_key = "|".join([
         key or str(getattr(cfg, "_name_or_path", "")),
@@ -424,7 +422,7 @@ def tune_v2(
         type(model).__name__,
         dev.type,
         str(dt).replace("torch.", ""),
-        "long",
+        "long-alignment-v1",
     ])
     ev_key = f"attn_v2|{base_key}"
 
@@ -468,8 +466,6 @@ def tune_v2(
             rep["why"] = (f"the reference ({ref_name}) gives non-finite logits in {str(dt).replace('torch.', '')}; "
                           "attention left unchanged (try bfloat16)")
             return rep
-        ref_lp = ref_lg.float().log_softmax(-1)
-        ref_top1 = ref_lg.argmax(-1)
 
         candidates = [ref_name, NAME, "sdpa"]
         if dev.type == "mps":
@@ -490,7 +486,7 @@ def tune_v2(
         prefill_times: dict[str, float] = {}
         ok_impls: list[str] = [ref_name]
         observations: dict[str, tuner.NumericalObservation] = {
-            ref_name: tuner.compare_outputs(ref_lg, ref_lg, governing_dtype=dt, extra={"kl_mean": 0.0, "kl_row": 0.0, "top1_agree": 1.0})
+            ref_name: tuner.compare_alignment(ref_lg, ref_lg, governing_dtype=dt)
         }
 
         for impl in dict.fromkeys(candidates):
@@ -506,20 +502,10 @@ def tune_v2(
                 rep["checked"][impl] = "not accepted"
                 ev_list.append(tuner.CandidateEvidence(id=impl, failed=True, error="not accepted by model"))
                 continue
-            cand_lp = cand_lg.float().log_softmax(-1)
-            kl = (ref_lp.exp() * (ref_lp - cand_lp)).sum(-1).nan_to_num(1e9)
-            kl_mean = float(kl.mean())
-            kl_row = float(kl.mean(-1).max())
-            top1_agree = float((cand_lg.argmax(-1) == ref_top1).float().mean())
-            obs = tuner.compare_outputs(
-                ref_lg,
-                cand_lg,
-                governing_dtype=dt,
-                extra={"kl_mean": kl_mean, "kl_row": kl_row, "top1_agree": top1_agree},
-            )
+            obs = tuner.compare_alignment(ref_lg, cand_lg, governing_dtype=dt)
             observations[impl] = obs
             good, why_obs = tuner.admit(obs, prof)
-            rep["checked"][impl] = f"r={obs.ratio:.2g}, KL={kl_mean:.3f}" + ("" if good else f" ✗ ({why_obs})")
+            rep["checked"][impl] = f"r={obs.ratio:.2g}, KL={obs.extra.get('kl_mean', float('inf')):.3f}" + ("" if good else f" ✗ ({why_obs})")
             if good:
                 ok_impls.append(impl)
             else:
@@ -605,14 +591,16 @@ def tune_v2(
 def tune(model, tok=None, key: str = "") -> dict:
     """Measure, don't guess: the model's own eager attention (or its current one, if it takes no other) is the
     reference; every implementation the model accepts is checked against it on a probe with a left-padded row, and
-    the fastest whose token distributions match (mean KL ≤ KL_MEAN, every row ≤ KL_ROW) is kept. The choice is cached
+    the fastest whose token distributions pass the shared alignment profile is kept. The choice is cached
     per model, revision, device and dtype. Returns a report.
 
-    Set `BISTRO_TUNER=v2` to opt into the perturbation-gated, evidence-cached `tune_v2()` fork.
+    Set `BISTRO_TUNER=v2` to opt into the evidence-cached `tune_v2()` fork.
     """
     import os
+    from . import tuner
+
     if os.environ.get("BISTRO_TUNER", "").strip().lower() == "v2":
-        prof = os.environ.get("BISTRO_TUNER_PROFILE", "standard")
+        prof = os.environ.get("BISTRO_TUNER_PROFILE", "alignment")
         return tune_v2(model, tok=tok, key=key, profile=prof)
     cfg = getattr(model, "config", None)
     cur = str(getattr(cfg, "_attn_implementation", "") or "")
@@ -627,7 +615,7 @@ def tune(model, tok=None, key: str = "") -> dict:
         return rep
     dev, dt = p.device, p.dtype
     key = "|".join([key or str(getattr(cfg, "_name_or_path", "")), str(getattr(cfg, "_commit_hash", "") or ""),
-                    type(model).__name__, dev.type, str(dt).replace("torch.", ""), "long"])   # "long": chosen with the long probe
+                    type(model).__name__, dev.type, str(dt).replace("torch.", ""), "long-alignment-v1"])
     hit = _cache().get(key)
     if hit and (hit == cur or _set(model, hit)):
         rep.update(chose=hit, why="cached measurement")
@@ -639,16 +627,16 @@ def tune(model, tok=None, key: str = "") -> dict:
         ids, am, cut = _probe(model, tok, dev)
         pad_id = int(ids[1, 0])
 
-        def lp(impl):
+        def logits(impl):
             if impl != str(model.config._attn_implementation) and not _set(model, impl):
                 return None
             with torch.inference_mode():
-                return _logits(model(ids, attention_mask=am))[:, cut:].float().log_softmax(-1)
+                return _logits(model(ids, attention_mask=am))[:, cut:]
 
         ref_name = "eager" if (cur == "eager" or _set(model, "eager")) else cur
         if ref_name != "eager":
             _set(model, cur)
-        ref = lp(ref_name)
+        ref = logits(ref_name)
         if ref is None or not torch.isfinite(ref).all():
             _set(model, cur)
             rep["why"] = (f"the reference ({ref_name}) gives non-finite logits in {str(dt).replace('torch.', '')}; "
@@ -668,16 +656,17 @@ def tune(model, tok=None, key: str = "") -> dict:
             if impl == ref_name:
                 continue
             try:
-                x = lp(impl)
+                x = logits(impl)
             except Exception as exc:
                 rep["checked"][impl] = f"failed ({type(exc).__name__})"
                 continue
             if x is None:
                 rep["checked"][impl] = "not accepted"
                 continue
-            kl = (ref.exp() * (ref - x)).sum(-1).nan_to_num(1e9)
-            good = float(kl.mean()) <= KL_MEAN and float(kl.mean(-1).max()) <= KL_ROW
-            rep["checked"][impl] = f"KL {float(kl.mean()):.3f}" + ("" if good else " ✗")
+            alignment = tuner.alignment_receipt(tuner.compare_alignment(ref, x, governing_dtype=dt))
+            good = alignment["aligned"]
+            mean = alignment["kl_mean"]
+            rep["checked"][impl] = (f"KL {mean:.3f}" if mean is not None else "KL unavailable") + ("" if good else " ✗")
             if good:
                 ok[impl] = 0.0
         short, long = None, {}
