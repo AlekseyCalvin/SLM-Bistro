@@ -304,6 +304,7 @@ export function resolveDockNote(target) {
   // Fallback to data-tipmd / data-tip / data-tip2 when notes.json lacks this key (or for sub-buttons).
   const rawTipMd = target.dataset.tipmd || '';
   const rawPlain = target.dataset.tip || target.dataset.tip2 || '';
+  const live = target.dataset.noteLive || '';
   const range = (!isSubTipOnly && (target.dataset.tiprange || target.closest('.f')?.querySelector('[data-tiprange]')?.dataset.tiprange)) || '';
   const keys = shortcutKeys(target);
 
@@ -328,12 +329,12 @@ export function resolveDockNote(target) {
     : (labelOf(target, cid) || (option ? `${key} · ${option}` : ''));
 
   const note = {
-    id: [resolved.key || key || title, option || '', rawPlain || '', rawTipMd || '', keys.join('+')].join('::'),   // live tip text is part of the id, so a changed tip redraws
+    id: [resolved.key || key || title, option || '', rawPlain || '', rawTipMd || '', live, keys.join('+')].join('::'),
     key: resolved.key || key || '',
     title: title || (option ? String(option) : '') || (resolved.key || ''),
     option: option || (target.getAttribute('role') === 'option' ? target.textContent.trim() : null),
-    core: resolved.core,
-    body: resolved.body,
+    core: live || resolved.core,
+    body: [live && resolved.core, resolved.body].filter(Boolean).join('\n\n'),
     typical: resolved.typical,
     source: resolved.source,
     range,

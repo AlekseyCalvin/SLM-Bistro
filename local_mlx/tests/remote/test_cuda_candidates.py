@@ -68,6 +68,163 @@ class RemoteEnvCudaTests(unittest.TestCase):
         self.assertNotIn("kernels", cpu_req)
         self.assertNotIn("helion", cpu_req)
 
+    def test_compile_load_measures_active_forward_and_publishes_cost(self):
+        import io
+        import json
+        from threading import Event
+        from types import SimpleNamespace
+        from bistro_local import dual, paths
+        from bistro_local.engine import compile_cache, prompt, remote_worker, rpc, state
+
+        model = _tiny_qwen3()
+        model._bistro_eager_forward = model.forward
+
+        def compiled(*args, **kwargs):
+            return model._bistro_eager_forward(*args, **kwargs)
+
+        model.forward = compiled
+        model._bistro_compiled = "inductor"
+        tok = lambda *args, **kw: SimpleNamespace(input_ids=torch.tensor([[1, 2, 3]]))
+        bundle = SimpleNamespace(model=model, tokenizer=tok, config=model.config)
+        receipt = {"loaded": True, "context": 1024, "kv": {"scheme": "full"}, "execution": {"compile": "inductor"}}
+        calls = []
+
+        def replay(current, ids, *, max_new_tokens, cancelled, forced_prefix=()):
+            self.assertEqual(ids.tolist(), [[1, 2, 3]])
+            self.assertFalse(cancelled())
+            calls.append(current.forward)
+            directory = Path(os.environ["TRITON_CACHE_DIR"])
+            self.assertEqual(directory.parent.name, "a" * 64)
+            if len(calls) == 6:
+                self.assertEqual(max_new_tokens, 2)
+                self.assertEqual(forced_prefix, [0])
+                return SimpleNamespace(outputs=torch.tensor([[0, 28.875, 28.625]]))
+            self.assertEqual(max_new_tokens, 128)
+            if current.forward is compiled:
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / "cubin").write_bytes(b"fixture kernel")
+            seconds, speed = [(2, 19), (31, 4), (3, 31), (4, 53), (5, 47)][len(calls) - 1]
+            return SimpleNamespace(seconds=seconds, metrics={"decode_tok_s": speed},
+                                   tokens=torch.tensor([0, 2 if current.forward is compiled else 1]))
+
+        with (
+            tempfile.TemporaryDirectory() as settings,
+            patch.object(dual, "DUAL", SimpleNamespace(current=bundle)),
+            patch.object(paths, "SETTINGS_DIR", Path(settings)),
+            patch.object(remote_env, "install"),
+            patch.object(rpc, "_load_model", return_value=receipt),
+            patch.object(state, "write"),
+            patch.object(compile_cache, "worker_key", return_value="a" * 64),
+            patch.object(remote_worker, "_CACHE_ENV", None),
+            patch.dict(os.environ),
+            patch.object(prompt, "render", return_value=("fixture prompt", None, None)),
+            patch.object(cuda_candidates, "replay_plain", side_effect=replay),
+            patch.object(torch.compiler, "reset"),
+        ):
+            out = io.StringIO()
+            payload = {"repo": "test/qwen", "backend": "torch-cuda", "compile": True}
+            remote_worker._request({"name": "load", "payload": payload}, out, Event())
+            remote_worker._request({"name": "load", "payload": dict(payload)}, out, Event())
+        self.assertEqual(calls, [model._bistro_eager_forward] + [compiled] * 4 + [model._bistro_eager_forward])
+        endings = [row["value"] for line in out.getvalue().splitlines()
+                   if (row := json.loads(line))["event"] == "end"]
+        self.assertEqual(endings[0]["execution"]["compile_measurement"], endings[1]["execution"]["compile_measurement"])
+        timing = endings[0]["execution"]["compile_measurement"]
+        self.assertEqual(timing["first_request_kind"], "cold")
+        self.assertEqual(timing["cache_allocated_bytes"], 0)
+        self.assertGreater(timing["cache_result_allocated_bytes"], 0)
+        self.assertFalse(timing["greedy_exact"])
+        self.assertEqual(timing["first_departure"], dict(index=1, sample=0, eager_token=1, compiled_token=2,
+                                                        eager_score=28.875, compiled_score=28.625,
+                                                        reference="cached eager"))
+        self.assertEqual((timing["first_request_s"], timing["eager_decode_tok_s"], timing["steady_decode_tok_s"]), (31, 19, 47))
+        self.assertIs(model.forward, compiled)
+
+    def test_compile_cache_transport_matches_the_worker_key_and_measures_allocations(self):
+        from shutil import copyfile
+        from time import time
+        from types import SimpleNamespace
+        from bistro_local import compute_remote, paths
+        from bistro_local.engine import compile_cache as cache, remote_worker
+
+        parts = dict(cc="8.9", torch_version="2.14.1", triton="3.8.0", cuda="13.0", abi="cpython-313", machine="x86_64")
+        repo, rev = "Qwen/Qwen3-1.7B", "1" * 40
+        key = cache.cache_key(repo, rev, "inductor", **parts)
+        for field in parts:
+            self.assertNotEqual(cache.cache_key(repo, rev, "inductor", **(parts | {field: "changed"})), key)
+        self.assertIsNone(cache.cache_key(repo, "main", "inductor", **parts))
+        self.assertNotEqual(cache.cache_key(repo, "2" * 40, "inductor", **parts), key)
+        self.assertNotEqual(cache.cache_key(repo, rev, "inductor-static", **parts), key)
+        self.assertNotEqual(cache.cache_key("Qwen/other", rev, "inductor", **parts), key)
+
+        session = dict(id="fixture", provider="colab", resource="fixture-vm", deadline=time() + 120)
+        request = {"repo": repo, "revision": rev}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "cold-vm" / key
+            (source / "inductor").mkdir(parents=True)
+            (source / "triton").mkdir()
+            graph = source / "inductor" / "graph.py"
+            graph.write_bytes(b"fixture graph")
+            (source / "triton" / "kernel.cubin").write_bytes(b"fixture kernel")
+            packed = root / "source.tgz"
+            meta = cache.pack(source, packed, key)
+            self.assertEqual(meta["allocated_bytes"], cache.allocated_bytes(source))
+            self.assertFalse(cache.restore(packed, root / "mismatch", "a" * 64))
+            with patch.object(paths, "SETTINGS_DIR", root / "host"):
+                cold = remote_runtime.Transport(session)
+                cold.compile_caches[repo] = key
+                sequence = []
+
+                def download(name, dest):
+                    self.assertEqual(name, f"compile-out-{key}.tgz")
+                    copyfile(packed, dest)
+                    sequence.append("download")
+
+                with (
+                    patch.object(cold, "request", return_value=[("end", meta)]),
+                    patch.object(cold, "_download_cache", side_effect=download),
+                    patch.object(compute_remote, "stop", side_effect=lambda sid: sequence.append("stop")),
+                ):
+                    cold.disconnect()
+                self.assertEqual(sequence, ["download", "stop"])
+                self.assertEqual(cold.compile_cache_exports[repo]["allocated_bytes"], meta["allocated_bytes"])
+                warm = remote_runtime.Transport(session)
+                warm_spec = dict(request)
+                with patch.object(warm, "request", return_value=[("end", key)]), patch.object(warm, "upload") as upload:
+                    warm.prepare_compile_cache(warm_spec, None)
+                    local, name = upload.call_args.args
+                    self.assertEqual(warm_spec["_compile_cache_import"], key)
+                self.assertEqual(name, f"compile-in-{key}.tgz")
+                self.assertEqual(cold.compile_cache_exports[repo]["archive_allocated_bytes"], local.stat().st_blocks * 512)
+                stage = root / "warm-vm"
+                stage.mkdir()
+                copyfile(local, stage / name)
+                with (
+                    patch.object(paths, "SETTINGS_DIR", stage / "settings"),
+                    patch.object(cache, "worker_key", return_value=key),
+                    patch.object(remote_worker, "_CACHE_ENV", None),
+                    patch.dict(os.environ, {"BISTRO_CUDA_COMPILE_ROOT": str(stage / "compiled")}),
+                ):
+                    active = remote_worker._configure_compile_cache(
+                        SimpleNamespace(**request, backend="torch-cuda", compile=True), key)
+                    self.assertEqual(active, {"key": key, "carried": True})
+                    restored_graph = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]) / graph.name
+                    self.assertEqual(restored_graph.read_bytes(), graph.read_bytes())
+                    self.assertEqual(cache.allocated_bytes(restored_graph.parent.parent), meta["allocated_bytes"])
+                with patch.object(warm, "request", return_value=[("end", "a" * 64)]), patch.object(warm, "upload") as upload:
+                    warm.prepare_compile_cache(dict(request), None)
+                    upload.assert_not_called()
+                self.assertFalse(local.exists())
+                warm.compile_caches[repo] = key
+                with (
+                    patch.object(warm, "request", side_effect=remote_runtime.RpcError("Worker disconnected")),
+                    patch.object(compute_remote, "stop") as stop,
+                ):
+                    warm.disconnect()
+                stop.assert_called_once_with(session["id"])
+                self.assertFalse(local.exists())
+
     def test_remote_env_install_constrains_kernels_to_transformers_bounds(self):
         import subprocess
         from transformers.utils.import_utils import KERNELS_MAX_VERSION, KERNELS_MIN_VERSION
@@ -567,7 +724,8 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
 
     def test_remote_worker_chooser_caching_and_receipt_roundtrip(self):
         import types
-        from bistro_local import compute_remote, paths
+        import bistro_local
+        from bistro_local import compute_remote, engine, paths
         from bistro_local.engine import remote_worker
 
         model = _tiny_qwen3()
@@ -669,6 +827,9 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                 "bistro_local.engine.rpc": fake_rpc_mod,
                 "bistro_local.engine.host": fake_host_mod,
             }),
+            patch.object(bistro_local, "dual", fake_dual_mod, create=True),
+            patch.object(engine, "rpc", fake_rpc_mod, create=True),
+            patch.object(engine, "host", fake_host_mod, create=True),
             patch.object(paths, "SETTINGS_DIR", Path(td)),
             patch.object(remote_env, "install", return_value=None),
             patch.object(cuda_candidates, "cuda_environment", return_value=fake_env),
@@ -706,7 +867,8 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
     def test_remote_worker_restore_failure_unloads_and_fails_load(self):
         import types
         from dataclasses import dataclass
-        from bistro_local import compute_remote, paths
+        import bistro_local
+        from bistro_local import compute_remote, engine, paths
         from bistro_local.engine import remote_worker, state
 
         model = _tiny_qwen3()
@@ -827,6 +989,9 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                 "bistro_local.engine.rpc": fake_rpc_mod,
                 "bistro_local.engine.host": fake_host_mod,
             }),
+            patch.object(bistro_local, "dual", fake_dual_mod, create=True),
+            patch.object(engine, "rpc", fake_rpc_mod, create=True),
+            patch.object(engine, "host", fake_host_mod, create=True),
             patch.object(paths, "SETTINGS_DIR", Path(td)),
             patch.object(remote_env, "install", return_value=None),
             patch.object(cuda_candidates, "cuda_environment", return_value=fake_env),

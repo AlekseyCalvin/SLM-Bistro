@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import base64
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -15,9 +16,24 @@ import uuid
 from .. import compute_remote, progress
 from ..colab_transport import ConnectionLost, KernelLink
 from ..rpc import RpcError
+from . import compile_cache
 
 _PREFIX = "BISTRO_INFERENCE "
-_KEYS = frozenset(("load", "generate", "tokens"))
+_KEYS = frozenset(("load", "generate", "tokens", "compile_key", "compile_pack"))
+
+
+def _cache_archive(repo):
+    from .. import paths
+
+    return paths.SETTINGS_DIR / "cuda-compile" / (hashlib.sha256(repo.encode()).hexdigest() + ".tgz")
+
+
+def _terminal(events):
+    result = None
+    for event, value in events:
+        if event == "end":
+            result = value
+    return result
 
 
 def _bundle(path):
@@ -44,6 +60,8 @@ class Transport:
         self.deadline = session["deadline"]
         self.job = "inference-" + self.sid
         self.closed = False
+        self.compile_caches = {}
+        self.compile_cache_exports = {}
         self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
             from ..train.remote import _ssh_target
@@ -80,15 +98,89 @@ class Transport:
             return self.link.execute(snippet, timeout=min(timeout, 15))
         return compute_remote._command([*self.ssh, "python -"], timeout=timeout, stdin=snippet)
 
-    def upload(self, file):
+    def upload(self, file, name="code.tgz"):
+        remote_path = str(self.root / name)
+        timeout = min(120, self.remaining())
+        if timeout <= 0:
+            raise TimeoutError("The Compute session reached its inference deadline")
         if self.colab:
             compute_remote._command(["colab", "upload", "-s", self.resource, str(file),
-                                     str(self.root / "code.tgz")], timeout=120)
+                                     remote_path], timeout=timeout)
         else:
-            remote = shlex.quote(str(self.root / "code.tgz"))
+            remote = shlex.quote(remote_path)
             with file.open("rb") as inp:
-                subprocess.run([*self.ssh, "cat > " + remote], stdin=inp, check=True, timeout=120,
+                subprocess.run([*self.ssh, "cat > " + remote], stdin=inp, check=True, timeout=timeout,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _download_cache(self, name, dest):
+        remote = str(self.root / name)
+        timeout = self.remaining()
+        if timeout <= 0:
+            raise TimeoutError("The Compute session reached its inference deadline")
+        if self.colab:
+            compute_remote._colab_control("download", self.resource, remote, str(dest), timeout=timeout)
+        else:
+            with dest.open("wb") as stream:
+                subprocess.run([*self.ssh, "cat " + shlex.quote(remote)], stdout=stream,
+                               stderr=subprocess.DEVNULL, check=True, timeout=timeout)
+
+    def prepare_compile_cache(self, spec, stop):
+        revision = spec.get("revision")
+        if not compile_cache.checkpoint_commit(revision):
+            from huggingface_hub import model_info
+            from httpx import HTTPError
+
+            try:
+                revision = model_info(spec["repo"], revision=revision or None, timeout=8).sha
+            except HTTPError:
+                return
+        if not compile_cache.checkpoint_commit(revision) or (stop is not None and stop.is_set()):
+            return
+        # Pin the load and the cache lookup to the same resolved checkpoint.
+        spec["revision"] = revision
+        key = _terminal(self.request("compile_key", {"repo": spec["repo"], "revision": revision}, stop))
+        if not compile_cache.is_key(key):
+            return
+        archive = _cache_archive(spec["repo"])
+        if not archive.is_file():
+            return
+        try:
+            matches = compile_cache.manifest(archive)["key"] == key
+        except (ValueError, OSError, tarfile.TarError):
+            matches = False
+        if not matches:
+            archive.unlink(missing_ok=True)
+            return
+        self.upload(archive, f"compile-in-{key}.tgz")
+        spec["_compile_cache_import"] = key
+
+    def _save_compile_caches(self):
+        # Cache export is optional. Stop normally and keep the hard cap in
+        # force even if the worker or network has already gone away.
+        deadline = self.deadline
+        self.deadline = min(deadline, time.time() + 30)
+        try:
+            for repo, key in self.compile_caches.items():
+                row = _terminal(self.request("compile_pack", {"key": key}))
+                if not row or row["key"] != key:
+                    continue
+                dest = _cache_archive(repo)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix=".download-", dir=dest.parent) as stage:
+                    downloaded = Path(stage) / "cache.tgz"
+                    self._download_cache(f"compile-out-{key}.tgz", downloaded)
+                    with downloaded.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if (downloaded.stat().st_size != row["archive_bytes"] or digest != row["sha256"]
+                            or compile_cache.manifest(downloaded)["key"] != key):
+                        raise ValueError("Compile cache transfer failed verification")
+                    downloaded.chmod(0o600)
+                    downloaded.replace(dest)
+                saved = {**row, "archive_allocated_bytes": dest.stat().st_blocks * 512}
+                self.compile_cache_exports[repo] = saved
+                progress.activity("remote", f"Saved CUDA compile cache · {saved['archive_allocated_bytes']:,} allocated bytes")
+        finally:
+            self.deadline = deadline
 
     def _events(self, prefix, cursor, watch):
         # Short windows stream flushed batches via IOPub and leave a regular
@@ -146,6 +238,7 @@ echo "Unpacking the code"
 tar -xzf code.tgz
 export PYTHONPATH="$PWD" BISTRO_NO_MLX=1 BISTRO_SETTINGS_DIR="$PWD/settings" BISTRO_LOCAL_ROOT="$PWD/data"
 export BISTRO_FAST_DIR="$PWD/fast" BISTRO_WORK_DIR="$PWD/work" BISTRO_LLAMACPP_PORT=7888
+export BISTRO_CUDA_COMPILE_ROOT="$(dirname "$PWD")/bistro-cuda-compile"
 echo "Starting the worker"
 exec python -B -m bistro_local.engine.remote_worker "$PWD" "$1"
 """
@@ -271,10 +364,18 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
     def disconnect(self):
         if self.closed:
             return
-        if self.link is not None:
-            self.link.close()
-        compute_remote.stop(self.sid)
-        self.closed = True
+        try:
+            if self.compile_caches:
+                self._save_compile_caches()
+        except (RpcError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+            progress.activity("remote", "The CUDA compile cache could not be saved before release")
+        finally:
+            try:
+                if self.link is not None:
+                    self.link.close()
+            finally:
+                compute_remote.stop(self.sid)
+                self.closed = True
 
 
 @dataclass
@@ -307,6 +408,11 @@ def load(settings, stop, transport=None):
             from .host import facts
             model = facts(settings.repo, settings.revision or None)
             spec["_checkpoint_scheme"] = str((model.get("quantized") or {}).get("scheme") or "").lower()
+        if spec["backend"] == "torch-cuda" and spec.get("compile") and spec.get("kernel_policy") != "auto":
+            try:
+                transport.prepare_compile_cache(spec, stop)
+            except (RpcError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+                progress.activity("remote", "The saved CUDA compile cache could not be loaded")
         result = None
         for event, value in transport.request("load", spec, stop):
             if event == "end":
@@ -315,6 +421,9 @@ def load(settings, stop, transport=None):
                 progress.activity("remote", value["text"])
         if not result or not result.get("loaded"):
             raise InterruptedError("Remote load ended before the model was ready")
+        key = result.get("execution", {}).get("compile_cache", {}).get("key")
+        if compile_cache.is_key(key):
+            transport.compile_caches[settings.repo] = key
         gpu = session.get("hardware", {}).get("gpu") or session["name"]
         device = str(gpu if isinstance(gpu, str) else session["name"])
         result["remote"] = dict(session_id=sid, backend=result["backend"], device=device,

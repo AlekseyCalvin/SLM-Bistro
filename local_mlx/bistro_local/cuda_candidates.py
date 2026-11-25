@@ -1036,10 +1036,13 @@ def replay_plain(
     max_new_tokens: int = 64,
     eos_token_id: int | None = None,
     stop_on_eos: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    forced_prefix: Sequence[int] = (),
 ) -> Replay:
     """Run one synchronized greedy prefill + decode pass returning logits, tokens, and K2 traces."""
     dev = _device_of(model)
     ids = input_ids.to(dev)
+    forced = ids.new_tensor(forced_prefix) if forced_prefix else None
     prompt_len = int(ids.shape[1])
     total_len = prompt_len + int(max_new_tokens)
 
@@ -1070,6 +1073,8 @@ def replay_plain(
         except Exception:
             return None
 
+    if cancelled is not None and cancelled():
+        raise InterruptedError("Compile timing cancelled")
     _sync_if_cuda(dev)
     t0 = time.perf_counter()
     with torch.inference_mode():
@@ -1086,6 +1091,8 @@ def replay_plain(
         prefill_logits = prefill_out.logits[:, -1, :].detach().clone()
         del prefill_out
         next_tok = prefill_logits.argmax(dim=-1, keepdim=True)
+        if forced is not None:
+            next_tok = forced[:1].view(1, 1)
         _mark(1)
         wait_prefill_t = time.perf_counter()
         _sync_if_cuda(dev)
@@ -1098,6 +1105,8 @@ def replay_plain(
         pos = prompt_len
         decode_steps = 1
         while decode_steps < max_new_tokens:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("Compile timing cancelled")
             if stop_on_eos and eos_token_id is not None and int(next_tok.item()) == int(eos_token_id):
                 break
             if mark_step is not None and dev.type == "cuda":
@@ -1110,6 +1119,8 @@ def replay_plain(
             last_logits = step_out.logits[:, -1, :].detach().clone()
             del step_out
             next_tok = last_logits.argmax(dim=-1, keepdim=True)
+            if forced is not None and decode_steps < forced.numel():
+                next_tok = forced[decode_steps:decode_steps + 1].view(1, 1)
             generated.append(next_tok.squeeze(-1))
             pos += 1
             decode_steps += 1
@@ -1185,6 +1196,50 @@ def replay_plain(
         metrics=metrics,
         trace=windows,
     )
+
+
+def measure_loaded_compile(model, ids, *, max_new_tokens, cancelled=None):
+    """Time the armed forward and its own eager reference with fresh full caches."""
+    from statistics import median
+
+    saved = _save_forward(model)
+    model.forward = model._bistro_eager_forward
+    try:
+        eager = replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled)
+    finally:
+        _restore_forward(model, saved)
+
+    first = replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled)
+    steady = [replay_plain(model, ids, max_new_tokens=max_new_tokens, cancelled=cancelled) for _ in range(3)]
+    departure = None
+    for sample, run in enumerate((first, *steady)):
+        mismatch = torch.nonzero(eager.tokens != run.tokens).flatten()
+        if mismatch.numel() and (departure is None or int(mismatch[0]) < departure[0]):
+            departure = (int(mismatch[0]), sample, run)
+    detail = None
+    if departure:
+        index, sample, run = departure
+        eager_id, compiled_id = int(eager.tokens[index]), int(run.tokens[index])
+        model.forward = model._bistro_eager_forward
+        try:
+            observed = replay_plain(model, ids, max_new_tokens=index + 1, cancelled=cancelled,
+                                    forced_prefix=run.tokens[:index].tolist())
+        finally:
+            _restore_forward(model, saved)
+        scores = observed.outputs[-1, [eager_id, compiled_id]].float().tolist()
+        detail = {"index": index, "sample": sample, "eager_token": eager_id, "compiled_token": compiled_id,
+                  "eager_score": scores[0], "compiled_score": scores[1], "reference": "cached eager"}
+    return {
+        "status": "measured",
+        "mode": model._bistro_compiled,
+        "prompt_tokens": int(ids.shape[-1]),
+        "new_tokens": max_new_tokens,
+        "first_request_s": first.seconds,
+        "eager_decode_tok_s": eager.metrics["decode_tok_s"],
+        "steady_decode_tok_s": median(r.metrics["decode_tok_s"] for r in steady),
+        "greedy_exact": detail is None,
+        "first_departure": detail,
+    }
 
 
 def _summarize_profiler_phase(

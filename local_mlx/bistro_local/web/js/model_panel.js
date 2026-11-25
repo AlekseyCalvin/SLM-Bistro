@@ -601,9 +601,26 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const state = topic('engine').value;
     const live = state?.repo === D.repo && (state?.backend === val('backend') || val('backend') === 'auto') ? state : null;
     const result = kernelReceipt(live);
-    if (c) st.append(onoff({ label: 'Compile', note: note('compile'), value: measuring ? false : val('compile'),
-      disabled: !c.available || measuring, why: measuring ? 'Kernel measurement chooses the forward path.' : c.why_not,
-      onChange: v => setv('compile', v) }).el);
+    if (c) {
+      const compile = onoff({ label: 'Compile', note: note('compile'), value: measuring ? false : val('compile'),
+        disabled: !c.available || measuring, why: measuring ? 'Kernel measurement chooses the forward path.' : c.why_not,
+        onChange: v => setv('compile', v) }).el;
+      const m = live?.execution?.compile_measurement;
+      if (live?.execution?.compile === 'inductor' && m?.status === 'measured') {
+        const timing = { cold: 'Cold first request', warm: 'First request with a matching cache' }[m.first_request_kind] || 'First request';
+        const departure = m.first_departure;
+        const text = `**Loaded model** · ${timing} took ${m.first_request_s.toFixed(1)} s in a ${m.new_tokens}-token probe during load. `
+          + `Steady decode reached ${m.steady_decode_tok_s.toFixed(1)} tok/s, versus ${m.eager_decode_tok_s.toFixed(1)} tok/s eager.`
+          + (departure ? ` Greedy output departs from eager decoding at token index ${departure.index} (zero-based).` : '')
+          + (Number.isFinite(m.cache_result_allocated_bytes) ? ` The worker cache used ${m.cache_allocated_bytes.toLocaleString('en-US')} allocated bytes before the probe and ${m.cache_result_allocated_bytes.toLocaleString('en-US')} after it.` : '');
+        compile.querySelector('.dl-n').dataset.noteLive = text;
+        const button = compile.querySelector('button');
+        button.dataset.tiph = 'Compile';
+        button.dataset.note = note('compile');
+        button.dataset.noteLive = text;
+      }
+      st.append(compile);
+    }
     if (k?.available) {
       const selector = seg({ cls: 'dk-mini dk-names dk-wrap', label: k.label, value: val('kernel_policy') || 'builtin',
         options: k.choices.map(c => ({ ...c, note: note('kernel_policy'), option: c.value })),

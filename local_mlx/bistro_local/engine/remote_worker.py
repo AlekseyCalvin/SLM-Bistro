@@ -8,13 +8,16 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 import json
+import os
 import sys
+import tarfile
 import threading
 import time
 import traceback
 
 
 _CHOOSER_UNDO = None
+_CACHE_ENV = None
 
 
 def _write(file, event, value):
@@ -120,6 +123,81 @@ def _run_cuda_chooser(spec, receipt, install_seconds, emit, *, repeats=3, max_ne
     return {**choice, "install_seconds": round(install_seconds, 4), "env": env}
 
 
+def _configure_compile_cache(spec, transfer_key):
+    from .. import paths
+    from . import compile_cache as cache
+
+    global _CACHE_ENV
+    if _CACHE_ENV is None:
+        _CACHE_ENV = {name: os.environ.get(name) for name in cache.ENV.values()}
+    for name, value in _CACHE_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    if not getattr(spec, "compile", False) or spec.backend != "torch-cuda":
+        return None
+    key = cache.worker_key(spec.repo, spec.revision, "inductor")
+    if key is None:
+        return None
+    root = cache.worker_root(paths.SETTINGS_DIR) / key
+    source = paths.SETTINGS_DIR.parent / f"compile-in-{key}.tgz"
+    carried = False
+    if transfer_key == key and source.is_file():
+        try:
+            if not cache.allocated_bytes(root):
+                carried = cache.restore(source, root, key)
+        except (OSError, ValueError, tarfile.TarError):
+            # A failed optional import leaves the worker free to compile normally.
+            pass
+        finally:
+            source.unlink(missing_ok=True)
+    for part, name in cache.ENV.items():
+        os.environ[name] = str(root / part)
+    return {"key": key, "carried": carried}
+
+
+def _measure_cuda_compile(receipt, cache_info, emit, cancel):
+    from .. import dual, paths
+    from ..cuda_candidates import measure_loaded_compile
+    from . import compile_cache as cache
+    from .prompt import render
+
+    bundle = dual.DUAL.current
+    model, tok = bundle.model, bundle.tokenizer
+    kv = receipt.get("kv") or {}
+    speculative = receipt["execution"].get("speculative") or {}
+    unavailable = {"status": "unavailable", "reason": "Compile timing uses ordinary decode with a full resident cache."}
+    if (tok is None or getattr(bundle, "offload", None) is not None or kv.get("scheme") != "full"
+            or kv.get("window") or kv.get("host_offload") or kv.get("resident_tokens") is not None
+            or speculative.get("mode", "off") != "off" or getattr(bundle.config, "is_encoder_decoder", False)):
+        return unavailable
+    prompt, _, _ = render(tok, [{"role": "user", "content": "Explain why the sky is blue in three sentences."}],
+                          template_kwargs={"enable_thinking": False})
+    ids = tok(prompt, return_tensors="pt").input_ids
+    context = receipt.get("context")
+    tokens = min(128, context - ids.shape[-1]) if context else 128
+    if tokens < 2:
+        return {"status": "unavailable", "reason": "The context is too short for a prefill and a decode measurement."}
+    last = getattr(bundle, "_engine_compile_measurement", None)
+    if last is not None and last[0] is model.forward and last[1]["new_tokens"] == tokens:
+        return last[1]
+
+    emit("Measuring the first compiled request and steady decode")
+    # The profile and subsequent generation share the same real file caches
+    # and lazy compiler state. No reset is needed.
+    root = cache.worker_root(paths.SETTINGS_DIR) / cache_info["key"] if cache_info else None
+    initial = cache.allocated_bytes(root) if root is not None else None
+    measured = measure_loaded_compile(model, ids, max_new_tokens=tokens, cancelled=cancel.is_set)
+    measured.update(first_request_kind=("unknown" if initial is None else "warm" if initial else "cold"),
+                    cache_allocated_bytes=initial)
+    if root is not None:
+        measured.update(cache_key=cache_info["key"], cache_carried=cache_info["carried"],
+                        cache_result_allocated_bytes=cache.allocated_bytes(root))
+    bundle._engine_compile_measurement = (model.forward, measured)
+    return measured
+
+
 def _request(row, out, cancel):
     name, payload = row["name"], row["payload"]
     if name == "load":
@@ -132,6 +210,7 @@ def _request(row, out, cancel):
         run_chooser = (policy == "auto") if override is None else bool(override)
         chooser_repeats = int(payload.pop("_cuda_chooser_repeats", 3))
         chooser_tokens = int(payload.pop("_cuda_chooser_tokens", 20))
+        compile_import = payload.pop("_compile_cache_import", None)
         req_payload = {**payload, **({"_cuda_chooser": True} if override else {})}
         t_setup = time.perf_counter()
         install(inference_requirements(req_payload, scheme), report=lambda text: _write(
@@ -143,6 +222,7 @@ def _request(row, out, cancel):
 
         _write(out, "stage", {"stage": "load"})
         spec = LoadSpec(**payload)
+        cache_info = _configure_compile_cache(spec, compile_import)
         receipt = _load_model(spec)
         if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
             if run_chooser:
@@ -180,7 +260,38 @@ def _request(row, out, cancel):
                     "version": chooser.get("version"),
                     "cached": chooser.get("cached"),
                 }
+            execution = receipt.setdefault("execution", {})
+            if cache_info and execution.get("compile") == "inductor":
+                execution["compile_cache"] = cache_info
+            if getattr(spec, "compile", False) and not run_chooser and execution.get("compile") == "inductor":
+                from . import state
+
+                try:
+                    execution["compile_measurement"] = _measure_cuda_compile(
+                        receipt, cache_info, lambda text: _write(out, "activity", {"text": text, "stage": "compile"}), cancel,
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    execution["compile_measurement"] = {
+                        "status": "unavailable", "reason": f"Compile timing failed ({type(exc).__name__}).",
+                    }
+                state.write(receipt)
         _write(out, "end", receipt)
+    elif name == "compile_key":
+        from .compile_cache import worker_key
+
+        _write(out, "end", worker_key(payload["repo"], payload["revision"], "inductor"))
+    elif name == "compile_pack":
+        from .. import paths
+        from . import compile_cache as cache
+
+        key = payload["key"]
+        if not cache.is_key(key):
+            raise ValueError("Invalid compile cache key")
+        root = cache.worker_root(paths.SETTINGS_DIR) / key
+        archive = paths.SETTINGS_DIR.parent / f"compile-out-{key}.tgz"
+        _write(out, "end", cache.pack(root, archive, key))
     elif name == "tokens":
         from .generate import count_tokens
 
