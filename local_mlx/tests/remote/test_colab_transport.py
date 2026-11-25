@@ -190,12 +190,15 @@ class BillingTests(TestCase):
         self.assertEqual(account['free_quota']['remaining_tokens'], '4187')
         self.assertEqual(account['rate'], .08)
         self.assertEqual([o['id'] for o in offers], ['colab:cpu', 'colab:T4', 'colab:V5E1'])
-        self.assertTrue(all(o['notebook_only'] and not o['requires_paid_budget'] for o in offers))
+        self.assertTrue(all(not o['requires_paid_budget'] for o in offers))
+        self.assertEqual([o['notebook_only'] for o in offers], [True, False, True])
         compute_remote.OFFERS[:] = offers
         compute_remote.caps({'colab_max_units': 3, 'colab_usd_per_unit': .1})
         quote = compute_remote.quote({'target': 'colab:cpu', 'idle_minutes': 1})
         self.assertEqual((quote['unit_cap'], quote['idle_minutes'], quote['reserved_usd']), (0, 1, 0))
         self.assertEqual(quote['command'], ['colab', 'new', '-s', '<Bistro session>'])
+        t4 = compute_remote.quote({'target': 'colab:T4', 'minutes': 30})
+        self.assertEqual((t4['unit_cap'], t4['reserved_usd'], t4['free_only']), (0, 0, True))
         self.assertEqual(compute_remote._colab_command(offers[-1], 'name')[-2:], ['--tpu', 'V5E1'])
 
     def test_paid_catalog_uses_eligible_shapes_and_filters_unknown_models(self):

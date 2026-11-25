@@ -55,13 +55,13 @@ class RemoteEnvCudaTests(unittest.TestCase):
         auto_policy = remote_env.inference_requirements(
             {"backend": "torch-cuda", "kernel_policy": "auto", "kv": {"format": "full"}}
         )
-        self.assertEqual(auto_policy.get("kernels"), "0.17.2")
+        self.assertEqual(auto_policy.get("kernels"), remote_env.CUDA_KERNELS)
         self.assertIn("helion", auto_policy)
 
         override = remote_env.inference_requirements(
             {"backend": "torch-cuda", "kernel_policy": "builtin", "_cuda_chooser": True, "kv": {"format": "full"}}
         )
-        self.assertEqual(override.get("kernels"), "0.17.2")
+        self.assertEqual(override.get("kernels"), remote_env.CUDA_KERNELS)
         self.assertIn("helion", override)
 
         cpu_req = remote_env.inference_requirements({"backend": "torch-cpu", "kv": {"format": "full"}})
@@ -830,6 +830,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             patch.object(engine, "host", fake_host_mod, create=True),
             patch.object(paths, "SETTINGS_DIR", Path(td)),
             patch.object(remote_env, "install", return_value=None),
+            patch.object(remote_worker, "_load_vllm", return_value=(None, None)),
             patch.object(cuda_candidates, "cuda_environment", return_value=fake_env),
             patch.object(torch, "compile", side_effect=fake_compile),
             patch.object(cuda_candidates, "replay_plain", side_effect=fake_replay),

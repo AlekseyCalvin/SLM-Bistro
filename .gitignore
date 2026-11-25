@@ -20,6 +20,7 @@
 !/local_mlx/packaging/
 !/local_mlx/tests/
 !/local_mlx/bench/
+!/local_mlx/kernels/
 !/local_mlx/swift_client/
 !/local_mlx/run.sh
 !/local_mlx/requirements-local.txt

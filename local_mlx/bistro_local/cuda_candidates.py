@@ -11,14 +11,13 @@ import importlib.metadata
 import inspect
 import time
 from collections.abc import Callable, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 from .kernel_chooser import Candidate, Case, ModelKey, Replay, activate, choose
-
-_MISSING = object()
 
 # Nominal datasheet memory bandwidth (GB/s) used solely to compute theoretical roofline bounds.
 _NOMINAL_BANDWIDTH_GB_S: tuple[tuple[str, float], ...] = (
@@ -187,43 +186,6 @@ def _restore_forward(mod: Any, saved: tuple[bool, Any]) -> None:
         mod.forward = fn
     else:
         vars(mod).pop("forward", None)
-
-
-def _snapshot_modules(model: torch.nn.Module) -> list[tuple[torch.nn.Module, type, bool, Any, Any, Any]]:
-    snap = []
-    for mod in model.modules():
-        had_fwd, fwd = _save_forward(mod)
-        snap.append((
-            mod,
-            type(mod),
-            had_fwd,
-            fwd,
-            vars(mod).get("kernel_layer_name", _MISSING),
-            vars(mod).get("config", _MISSING),
-        ))
-    return snap
-
-
-def _restore_snapshot(model: torch.nn.Module, snap: list[tuple[torch.nn.Module, type, bool, Any, Any, Any]],
-                      prev_use_kernels: Any, prev_kernel_cfg: Any) -> None:
-    for mod, orig_cls, had_fwd, fwd, layer_name, mod_cfg in reversed(snap):
-        if type(mod) is not orig_cls:
-            mod.__class__ = orig_cls
-        _restore_forward(mod, (had_fwd, fwd))
-        if layer_name is _MISSING:
-            vars(mod).pop("kernel_layer_name", None)
-        else:
-            vars(mod)["kernel_layer_name"] = layer_name
-        if mod_cfg is not _MISSING:
-            vars(mod)["config"] = mod_cfg
-    if prev_use_kernels is _MISSING:
-        vars(model).pop("_use_kernels", None)
-    else:
-        vars(model)["_use_kernels"] = prev_use_kernels
-    if prev_kernel_cfg is _MISSING:
-        vars(model).pop("kernel_config", None)
-    else:
-        vars(model)["kernel_config"] = prev_kernel_cfg
 
 
 def _lazy_triton_kernels() -> tuple[Any, Any]:
@@ -448,15 +410,13 @@ def _aten_rms_exact(
 
 
 def _load_hub_activation() -> Any:
+    return _hub("activation", 1)
+
+
+def _hub(repo: str, version: int):
     import kernels as hub_kernels
 
-    last_exc: Exception | None = None
-    for kw in ({"version": 1}, {"revision": "main"}, {}):
-        try:
-            return hub_kernels.get_kernel("kernels-community/activation", **kw)
-        except Exception as exc:
-            last_exc = exc
-    raise last_exc if last_exc is not None else RuntimeError("Unable to load `kernels-community/activation`")
+    return hub_kernels.get_kernel(f"kernels-community/{repo}", version=version)
 
 
 def _make_leaf_patcher(
@@ -553,43 +513,151 @@ def _make_attn_installer(impl: str) -> Callable[[torch.nn.Module], Callable[[], 
     return install
 
 
-def _make_hub_kernels_installer(allow_fusion: bool = False) -> Callable[[torch.nn.Module], Callable[[], None]]:
-    def install(model: torch.nn.Module) -> Callable[[], None]:
-        from transformers import KernelConfig
-        from transformers.integrations import hub_kernels
-        from transformers.utils.import_utils import is_kernels_available
+def _make_hub_symbols_installer(repo, version, modules, mapping):
+    """Bind published operators to the upstream call sites used by this model."""
+    def install(model):
+        bundle = _hub(repo, version)
+        bindings = {name: getattr(bundle, exported) for name, exported in mapping.items()}
+        old = [(mod, name, getattr(mod, name)) for mod in modules for name in bindings if hasattr(mod, name)]
+        for mod, name, original in old:
+            symbol = bindings[name]
+            setattr(mod, name, _partial_rotary(symbol, original) if name == "apply_rotary_pos_emb" else symbol)
 
-        if not is_kernels_available():
-            raise RuntimeError("Compatible `kernels` package is not installed")
-        dev = _device_of(model)
-        if dev.type != "cuda":
-            raise RuntimeError("Hub CUDA kernels require a CUDA model")
-
-        mapping = dict(hub_kernels.get_kernel_mapping_transformers())
-        if not allow_fusion:
-            # Skip tuple fusion keys so child module IDs and hook boundaries stay intact.
-            mapping = {k: v for k, v in mapping.items() if isinstance(k, str)}
-
-        snap = _snapshot_modules(model)
-        prev_use = vars(model).get("_use_kernels", _MISSING)
-        prev_cfg = vars(model).get("kernel_config", _MISSING)
-        before_ids = tuple(id(m) for m in model.modules())
-        try:
-            model.kernel_config = KernelConfig(kernel_mapping=mapping, inherit_mapping=False)
-            hub_kernels.kernelize(model)
-            after_ids = tuple(id(m) for m in model.modules())
-            if after_ids != before_ids:
-                raise ValueError("Hub `kernelize` replaced module instances")
-        except Exception:
-            _restore_snapshot(model, snap, prev_use, prev_cfg)
-            raise
-
-        def undo() -> None:
-            _restore_snapshot(model, snap, prev_use, prev_cfg)
+        def undo():
+            for mod, name, value in reversed(old):
+                setattr(mod, name, value)
 
         return undo
-
     return install
+
+
+def _partial_rotary(kernel, eager):
+    def apply(q, k, cos, sin, unsqueeze_dim=1):
+        dims = cos.shape[-1]
+        if dims == 0 or dims % 2 or dims > min(q.shape[-1], k.shape[-1]):
+            return eager(q, k, cos, sin, unsqueeze_dim)
+        q_rot, k_rot = kernel(q[..., :dims], k[..., :dims], cos, sin, unsqueeze_dim)
+        if q.shape[-1] == k.shape[-1] == dims:
+            return q_rot, k_rot
+        return torch.cat((q_rot, q[..., dims:]), dim=-1), torch.cat((k_rot, k[..., dims:]), dim=-1)
+
+    return apply
+
+
+def _finegrained_fp8_installer(model):
+    from transformers.integrations import finegrained_fp8 as integration
+
+    hub = _hub("finegrained-fp8", 4)
+    candidate = integration.FineGrainedFP8(matmul=hub.matmul_2d, batched_matmul=hub.matmul_batched,
+                                            grouped_matmul=hub.matmul_grouped)
+    prior = integration.load_finegrained_fp8_kernel
+    integration.load_finegrained_fp8_kernel = lambda: candidate
+
+    def undo():
+        integration.load_finegrained_fp8_kernel = prior
+
+    return undo
+
+
+def _hub_rms_builder(repo):
+    if repo == "tinygrad-rms":
+        norm = _hub(repo, 1).tinygrad_rms_norm_simple
+
+        def apply(x, weight, eps, *, weight_offset=0., cast_before_weight=False):
+            return norm(x.contiguous(), eps) * (weight + weight_offset).to(x.dtype)
+    else:
+        norm = _hub(repo, 1).layers.LlamaRMSNorm.forward
+
+        def apply(x, weight, eps, *, weight_offset=0., cast_before_weight=False):
+            owner = SimpleNamespace(weight=(weight + weight_offset).to(x.dtype), variance_epsilon=eps)
+            dims = x.shape
+            return norm(owner, x.contiguous().reshape(1, -1, dims[-1])).reshape(dims)
+
+    return apply
+
+
+def _make_published_flash2_installer():
+    def install(model):
+        from transformers import AttentionInterface
+        from transformers.integrations.flash_attention import flash_attention_forward
+        from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+        from transformers import modeling_flash_attention_utils as fa
+
+        hub = _hub("flash-attn2", 4)
+        name = "bistro_flash_attn2"
+        AttentionInterface.register(name, flash_attention_forward)
+        ALL_MASK_ATTENTION_FUNCTIONS.register(name, ALL_MASK_ATTENTION_FUNCTIONS["flash_attention_2"])
+        fields = ("_loaded_implementation", "_flash_fn", "_flash_varlen_fn", "_flash_with_kvcache_fn",
+                  "_pad_fn", "_unpad_fn", "_process_flash_kwargs_fn", "_process_with_kvcache_kwargs_fn")
+        previous = {k: getattr(fa, k) for k in fields}
+        rewind = _make_attn_installer(name)
+        original = fa._lazy_imports
+
+        def load(implementation, *args, **kwargs):
+            if implementation != name:
+                return original(implementation, *args, **kwargs)
+            return (hub.flash_attn_func, hub.flash_attn_varlen_func, hub.flash_attn_with_kvcache,
+                    fa._pad_input, fa._unpad_input)
+
+        fa._lazy_imports = load
+        try:
+            undo_attn = rewind(model)
+        except Exception:
+            fa._lazy_imports = original
+            for field, value in previous.items():
+                setattr(fa, field, value)
+            raise
+
+        def undo():
+            try:
+                undo_attn()
+            finally:
+                fa._lazy_imports = original
+                for field, value in previous.items():
+                    setattr(fa, field, value)
+
+        return undo
+    return install
+
+
+def _published_op_arms(model, capability, versions, timings):
+    names = {type(mod).__module__ for mod in model.modules()}
+    modules = [importlib.import_module(name) for name in sorted(names) if name.startswith("transformers.models.")]
+    arms = []
+
+    def add(repo, version, label, installer, hook_safe=False):
+        ident = "hub_" + repo.replace("-", "_")
+        arms.append(Candidate(id=ident, label=label, version=f"kernels:{versions['kernels']}|{repo}:v{version}",
+                              install=installer, setup_seconds=timings.get(ident, ()),
+                              hook_safe=hook_safe, targets=("host", "bytes")))
+
+    if capability >= 80:
+        if _discover_rmsnorms(model):
+            for repo in ("layer-norm", "tinygrad-rms"):
+                add(repo, 1, f"Hub {repo} RMSNorm", _make_leaf_patcher(functools.partial(_hub_rms_builder, repo), None),
+                    hook_safe=True)
+        add("flash-attn2", 4, "Hub FlashAttention-2", _make_published_flash2_installer())
+    if capability >= 89 and "transformers.integrations.finegrained_fp8" in names:
+        add("finegrained-fp8", 4, "Hub fine-grained FP8 GEMM", _finegrained_fp8_installer, hook_safe=True)
+    if capability == 89 and not getattr(model, "is_quantized", False):
+        add("fp8-fbgemm", 1, "Hub rowwise FP8 quantizer + CUTLASS GEMM",
+            make_fp8_candidate(model, mode="hub_fbgemm").install)
+
+    symbols = (
+        ("rotary", 2, {"apply_rotary_pos_emb": "apply_rotary_transformers"}),
+        ("causal-conv1d", 3, {"causal_conv1d_fn": "causal_conv1d_fn", "causal_conv1d_update": "causal_conv1d_update"}),
+        ("fla", 2, {"chunk_gated_delta_rule": "chunk_gated_delta_rule",
+                    "fused_recurrent_gated_delta_rule": "fused_recurrent_gated_delta_rule"}),
+        ("mamba-ssm", 5, {"mamba_inner_fn": "mamba_inner_fn", "mamba_selective_scan": "selective_scan_fn",
+                          "mamba_selective_state_update": "selective_state_update",
+                          "mamba_split_conv1d_scan_combined": "mamba_split_conv1d_scan_combined",
+                          "mamba_chunk_scan_combined": "mamba_chunk_scan_combined"}),
+    )
+    for repo, version, mapping in symbols:
+        present = {name: export for name, export in mapping.items() if any(hasattr(mod, name) for mod in modules)}
+        if capability >= 80 and present:
+            add(repo, version, f"Hub {repo}", _make_hub_symbols_installer(repo, version, modules, present))
+    return arms
 
 
 def _clone_model_output(out: Any) -> Any:
@@ -842,7 +910,7 @@ def build_cuda_candidates(
                 label="Hub kernels-community/activation (silu_and_mul)",
                 version=f"kernels:{v['kernels']}|activation:v1",
                 install=_make_leaf_patcher(
-                    (lambda: _aten_rms_exact) if hasattr(F, "rms_norm") and _discover_rmsnorms(model) else None,
+                    None,
                     lambda: (
                         lambda g, u, _k=_load_hub_activation(): _k.silu_and_mul(
                             torch.empty_like(g), torch.cat([g, u], dim=-1)
@@ -854,27 +922,7 @@ def build_cuda_candidates(
                 targets=("host",),
                 expected_reduction=0.25,
             ))
-        if v["flash_attn"] or cur_attn != "kernels-community/flash-attn2":
-            arms.append(Candidate(
-                id="hub_flash_attn2",
-                label="Hub FlashAttention-2",
-                version=f"kernels:{v['kernels']}|flash-attn2:v4",
-                install=_make_attn_installer("kernels-community/flash-attn2"),
-                setup_seconds=timings.get("hub_flash_attn2", ()),
-                hook_safe=False,
-                targets=("bytes", "host"),
-                expected_reduction=0.10,
-            ))
-        arms.append(Candidate(
-            id="hub_kernels",
-            label="Hub Kernels (non-fusing)",
-            version=f"kernels:{v['kernels']}|transformers:{v['transformers']}|nofuse",
-            install=_make_hub_kernels_installer(allow_fusion=False),
-            setup_seconds=timings.get("hub_kernels", ()),
-            hook_safe=False,
-            targets=("host",),
-            expected_reduction=0.15,
-        ))
+        arms.extend(_published_op_arms(model, int((env.get("cc") or "sm_0").removeprefix("sm_")), v, timings))
 
     if include_compile:
         arms.append(Candidate(
@@ -1444,19 +1492,22 @@ def make_fp8_candidate(
     use_static_cache: bool = False,
     cache_len: int = 1024,
 ) -> Candidate:
-    """Create a reversible FP8 linear candidate (`weight_only` or `_scaled_mm` W8A8) for Ada `sm_89`."""
+    """Create a reversible FP8 Linear candidate for Ada."""
     env = cuda_environment(model)
     v = env["versions"]
     compiled_cache: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
     def install(m: torch.nn.Module) -> Callable[[], None]:
         dev = _device_of(m)
+        quantize_row = _hub("fp8-fbgemm", 1).quantize_fp8_per_row if mode == "hub_fbgemm" else None
         targets: list[tuple[torch.nn.Linear, tuple[bool, Any]]] = []
         for full_name, mod in m.named_modules():
             if not isinstance(mod, torch.nn.Linear):
                 continue
             leaf = full_name.rsplit(".", 1)[-1]
-            if leaf in ("lm_head", "embed_tokens"):
+            if leaf in ("lm_head", "embed_tokens") or any(
+                part in ("visual", "vision_tower", "vision_model", "multi_modal_projector") for part in full_name.split(".")
+            ):
                 continue
             if mod.weight.ndim != 2 or not mod.weight.is_floating_point():
                 continue
@@ -1495,15 +1546,16 @@ def make_fp8_candidate(
 
                 w_fp32 = orig_w.detach().float()
                 del orig_w
-                if mode == "scaled_mm":
-                    scale_scalar = (w_fp32.abs().amax() / 448.0).clamp(min=1e-12).to(device=orig_dev, dtype=torch.float32)
-                    w_fp8 = (w_fp32 / scale_scalar).clamp(-448.0, 448.0).to(fp8_dtype)
+                if mode in ("scaled_mm", "hub_fbgemm"):
+                    scale = (w_fp32.abs().amax(-1, keepdim=True) if quantize_row else w_fp32.abs().amax()) / 448.
+                    scale = scale.clamp(min=1e-12)
+                    w_fp8 = (w_fp32 / scale).clamp(-448., 448.).to(fp8_dtype)
                     del w_fp32
                     w_fp8_col = w_fp8.contiguous().t()
                     del w_fp8
                     bias_ref = mod.bias
                     mod.register_buffer("_fp8_weight", w_fp8_col, persistent=False)
-                    mod.register_buffer("_fp8_scale", scale_scalar, persistent=False)
+                    mod.register_buffer("_fp8_scale", scale.t().contiguous() if quantize_row else scale, persistent=False)
 
                     def _scaled_mm_fwd(
                         x: torch.Tensor,
@@ -1513,8 +1565,12 @@ def make_fp8_candidate(
                         x_shape = x.shape
                         x_2d = x.reshape(-1, x_shape[-1])
                         m_rows = int(x_2d.shape[0])
-                        s_a = (x_2d.detach().float().abs().amax() / 448.0).clamp(min=1e-12).to(torch.float32)
-                        x_fp8 = (x_2d.float() / s_a).clamp(-448.0, 448.0).to(fp8_dtype)
+                        if quantize_row:
+                            x_fp8, s_a = quantize_row(x_2d.contiguous())
+                            s_a = s_a.float().reshape(-1, 1).contiguous()
+                        else:
+                            s_a = (x_2d.detach().float().abs().amax() / 448.0).clamp(min=1e-12).to(torch.float32)
+                            x_fp8 = (x_2d.float() / s_a).clamp(-448.0, 448.0).to(fp8_dtype)
                         if _pad16 and m_rows < 16:
                             pad = torch.zeros((16, x_fp8.shape[1]), device=x.device, dtype=fp8_dtype)
                             pad[:m_rows].copy_(x_fp8)

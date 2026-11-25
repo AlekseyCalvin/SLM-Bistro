@@ -193,7 +193,7 @@ def _colab_catalog(raw):
         offers.append({'id': 'colab:' + model + suffix, 'provider': 'colab', 'name': label,
                        'device': device, 'accelerator': model, 'shape': shape, 'memory_gb': COLAB_VRAM_GIB.get(model),
                        'price_hr': 0, 'quote_at': time.time(), 'requires_paid_budget': balance > 0,
-                       'notebook_only': device == 'tpu' or balance == 0})
+                       'notebook_only': device == 'tpu' or (balance == 0 and model != 'T4')})
 
     if isinstance(eligible, list):
         add('cpu', 'cpu', 'standard', 'Colab CPU · Standard')

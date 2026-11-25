@@ -1,0 +1,364 @@
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 7ea79a5..73d4a3c 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -2,6 +2,26 @@
+ #include "flash.h"
+ #include "static_switch.h"
+ 
++// D32 compatibility path: materialize a contiguous D64 tensor with the upper
++// 32 channels zero-filled. The original logical softmax scale is kept by the
++// caller; only the storage/kernel head dimension is widened.
++static inline at::Tensor pad_head_dim_32_to_64(const at::Tensor& input) {
++    TORCH_CHECK(input.dim() >= 1 && input.size(-1) == 32,
++                "D32 padding helper expects last dimension == 32");
++    std::vector<int64_t> padded_sizes(input.sizes().begin(), input.sizes().end());
++    padded_sizes.back() = 64;
++    at::Tensor padded = torch::zeros(padded_sizes, input.options());
++    padded.narrow(input.dim() - 1, 0, 32).copy_(input);
++    return padded;
++}
++
++static inline void copy_head_dim_64_to_32(at::Tensor& output,
++                                           const at::Tensor& padded) {
++    TORCH_CHECK(output.size(-1) == 32 && padded.size(-1) == 64,
++                "D32 copy-back expects output D32 and kernel tensor D64");
++    output.copy_(padded.narrow(padded.dim() - 1, 0, 32));
++}
++
+ void set_params_fprop(Flash_fwd_params &params,
+                       // sizes
+                       const size_t b,
+@@ -187,7 +207,16 @@ mha_fwd(at::Tensor q,
+     TORCH_CHECK(k.size(3) == head_size && v.size(3) == head_size, "q/k/v head_dim must match");
+     TORCH_CHECK(num_heads % num_heads_k == 0, "num_heads_q must be divisible by num_heads_k for GQA/MQA");
+ 
++    const bool use_d32_padding = (head_size == 32);
++    const int kernel_head_size = use_d32_padding ? 64 : head_size;
++    at::Tensor q_kernel = use_d32_padding ? pad_head_dim_32_to_64(q) : q;
++    at::Tensor k_kernel = use_d32_padding ? pad_head_dim_32_to_64(k) : k;
++    at::Tensor v_kernel = use_d32_padding ? pad_head_dim_32_to_64(v) : v;
++
+     at::Tensor o = torch::zeros(q.sizes(), q.options().dtype(torch::kFloat16));
++    at::Tensor o_kernel = use_d32_padding
++        ? torch::zeros(q_kernel.sizes(), q.options().dtype(torch::kFloat16))
++        : o;
+ 
+     std::vector<int64_t> size = {batch_size, num_heads, seqlen_q};
+     at::Tensor l = torch::zeros(size, q.options().dtype(torch::kFloat32).device(device));
+@@ -208,8 +237,8 @@ mha_fwd(at::Tensor q,
+                      seqlen_k,
+                      num_heads,
+                      num_heads_k,
+-                     head_size,
+-                     q, k, v, o, l,
++                     kernel_head_size,
++                     q_kernel, k_kernel, v_kernel, o_kernel, l,
+                      nullptr,
+                      nullptr,
+                      softmax_scale,
+@@ -223,6 +252,9 @@ mha_fwd(at::Tensor q,
+ 
+     run_mha_fwd(params);
+ 
++    if (use_d32_padding) {
++        copy_head_dim_64_to_32(o, o_kernel);
++    }
+ 
+     return {o, l};
+ 
+@@ -265,17 +297,35 @@ mha_bwd(at::Tensor q,
+     TORCH_CHECK(out.sizes() == q.sizes() && dout.sizes() == q.sizes(), "out and dout must match q shape");
+     TORCH_CHECK(num_heads % num_heads_k == 0, "num_heads_q must be divisible by num_heads_k for GQA/MQA");
+ 
++    const bool use_d32_padding = (head_size == 32);
++    const int kernel_head_size = use_d32_padding ? 64 : head_size;
++    at::Tensor q_kernel = use_d32_padding ? pad_head_dim_32_to_64(q) : q;
++    at::Tensor k_kernel = use_d32_padding ? pad_head_dim_32_to_64(k) : k;
++    at::Tensor v_kernel = use_d32_padding ? pad_head_dim_32_to_64(v) : v;
++    at::Tensor out_kernel = use_d32_padding ? pad_head_dim_32_to_64(out) : out;
++    at::Tensor dout_kernel = use_d32_padding ? pad_head_dim_32_to_64(dout) : dout;
++
+     at::Tensor dq = torch::zeros(q.sizes(), q.options().dtype(torch::kFloat16));
+     at::Tensor dk = torch::zeros(k.sizes(), k.options().dtype(torch::kFloat16));
+     at::Tensor dv = torch::zeros(v.sizes(), v.options().dtype(torch::kFloat16));
+ 
++    at::Tensor dq_kernel = use_d32_padding
++        ? torch::zeros(q_kernel.sizes(), q.options().dtype(torch::kFloat16))
++        : dq;
++    at::Tensor dk_kernel = use_d32_padding
++        ? torch::zeros(k_kernel.sizes(), k.options().dtype(torch::kFloat16))
++        : dk;
++    at::Tensor dv_kernel = use_d32_padding
++        ? torch::zeros(v_kernel.sizes(), v.options().dtype(torch::kFloat16))
++        : dv;
++
+     at::Tensor dk_expanded, dv_expanded;
+     if (num_heads != num_heads_k) {
+-        dk_expanded = torch::zeros({batch_size, seqlen_k, num_heads, head_size}, k.options().dtype(torch::kFloat16));
+-        dv_expanded = torch::zeros({batch_size, seqlen_k, num_heads, head_size}, v.options().dtype(torch::kFloat16));
++        dk_expanded = torch::zeros({batch_size, seqlen_k, num_heads, kernel_head_size}, k.options().dtype(torch::kFloat16));
++        dv_expanded = torch::zeros({batch_size, seqlen_k, num_heads, kernel_head_size}, v.options().dtype(torch::kFloat16));
+     } else {
+-        dk_expanded = dk;
+-        dv_expanded = dv;
++        dk_expanded = dk_kernel;
++        dv_expanded = dv_kernel;
+     }
+ 
+     at::Tensor do_o = torch::zeros(l.sizes(), l.options());
+@@ -288,14 +338,14 @@ mha_bwd(at::Tensor q,
+                     seqlen_k,
+                     num_heads,
+                     num_heads_k,
+-                    head_size,
+-                    q,
+-                    k,
+-                    v,
+-                    out,
++                    kernel_head_size,
++                    q_kernel,
++                    k_kernel,
++                    v_kernel,
++                    out_kernel,
+                     l,
+-                    dout,
+-                    dq,
++                    dout_kernel,
++                    dq_kernel,
+                     dk_expanded,
+                     dv_expanded,
+                     do_o,
+@@ -308,18 +358,24 @@ mha_bwd(at::Tensor q,
+ 
+     if (num_heads != num_heads_k) {
+         torch::sum_out(
+-            dk,
+-            torch::reshape(dk_expanded, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, head_size}),
++            dk_kernel,
++            torch::reshape(dk_expanded, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, kernel_head_size}),
+             {3}
+         );
+         torch::sum_out(
+-            dv,
+-            torch::reshape(dv_expanded, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, head_size}),
++            dv_kernel,
++            torch::reshape(dv_expanded, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, kernel_head_size}),
+             {3}
+         );
+     }
+ 
+ 
++    if (use_d32_padding) {
++        copy_head_dim_64_to_32(dq, dq_kernel);
++        copy_head_dim_64_to_32(dk, dk_kernel);
++        copy_head_dim_64_to_32(dv, dv_kernel);
++    }
++
+     return {dq, dk, dv};
+ 
+ }
+@@ -357,7 +413,16 @@ mha_varlen_fwd(at::Tensor q,
+     const int num_heads_k = k.size(1);
+     const int head_size = q.size(2);
+ 
++    const bool use_d32_padding = (head_size == 32);
++    const int kernel_head_size = use_d32_padding ? 64 : head_size;
++    at::Tensor q_kernel = use_d32_padding ? pad_head_dim_32_to_64(q) : q;
++    at::Tensor k_kernel = use_d32_padding ? pad_head_dim_32_to_64(k) : k;
++    at::Tensor v_kernel = use_d32_padding ? pad_head_dim_32_to_64(v) : v;
++
+     at::Tensor out = torch::zeros_like(q);
++    at::Tensor out_kernel = use_d32_padding
++        ? torch::zeros(q_kernel.sizes(), q.options().dtype(torch::kFloat16))
++        : out;
+     at::Tensor l = torch::zeros({batch_size, num_heads, max_seqlen_q}, q.options().dtype(torch::kFloat32));
+ 
+ 
+@@ -377,8 +442,8 @@ mha_varlen_fwd(at::Tensor q,
+         max_seqlen_k,
+         num_heads,
+         num_heads_k,
+-        head_size,
+-        q, k, v, out, l,
++        kernel_head_size,
++        q_kernel, k_kernel, v_kernel, out_kernel, l,
+         cu_seqlens_q.data_ptr(),
+         cu_seqlens_k.data_ptr(),
+         softmax_scale,
+@@ -387,6 +452,10 @@ mha_varlen_fwd(at::Tensor q,
+ 
+     run_mha_fwd(params);
+ 
++    if (use_d32_padding) {
++        copy_head_dim_64_to_32(out, out_kernel);
++    }
++
+     return {out, l};
+ }
+ 
+@@ -433,14 +502,32 @@ mha_varlen_bwd(at::Tensor q,
+     TORCH_CHECK(l.size(0) == batch_size && l.size(1) == num_heads && l.size(2) == max_seqlen_q,
+                 "l must have shape [batch_size, nheads_q, max_seqlen_q]");
+ 
++    const bool use_d32_padding = (head_size == 32);
++    const int64_t kernel_head_size = use_d32_padding ? 64 : head_size;
++    at::Tensor q_kernel = use_d32_padding ? pad_head_dim_32_to_64(q) : q;
++    at::Tensor k_kernel = use_d32_padding ? pad_head_dim_32_to_64(k) : k;
++    at::Tensor v_kernel = use_d32_padding ? pad_head_dim_32_to_64(v) : v;
++    at::Tensor out_kernel = use_d32_padding ? pad_head_dim_32_to_64(out) : out;
++    at::Tensor dout_kernel = use_d32_padding ? pad_head_dim_32_to_64(dout) : dout;
++
+     at::Tensor dq = torch::zeros_like(q);
+     at::Tensor dk = torch::zeros_like(k);
+     at::Tensor dv = torch::zeros_like(v);
+-    at::Tensor dk_expanded = dk;
+-    at::Tensor dv_expanded = dv;
++    at::Tensor dq_kernel = use_d32_padding
++        ? torch::zeros(q_kernel.sizes(), q.options().dtype(torch::kFloat16))
++        : dq;
++    at::Tensor dk_kernel = use_d32_padding
++        ? torch::zeros(k_kernel.sizes(), k.options().dtype(torch::kFloat16))
++        : dk;
++    at::Tensor dv_kernel = use_d32_padding
++        ? torch::zeros(v_kernel.sizes(), v.options().dtype(torch::kFloat16))
++        : dv;
++
++    at::Tensor dk_expanded = dk_kernel;
++    at::Tensor dv_expanded = dv_kernel;
+     if (num_heads != num_heads_k) {
+-        dk_expanded = torch::zeros({total_k, num_heads, head_size}, k.options().dtype(torch::kFloat16));
+-        dv_expanded = torch::zeros({total_k, num_heads, head_size}, v.options().dtype(torch::kFloat16));
++        dk_expanded = torch::zeros({total_k, num_heads, kernel_head_size}, k.options().dtype(torch::kFloat16));
++        dv_expanded = torch::zeros({total_k, num_heads, kernel_head_size}, v.options().dtype(torch::kFloat16));
+     }
+     at::Tensor do_o = torch::zeros(l.sizes(), l.options());
+ 
+@@ -452,9 +539,9 @@ mha_varlen_bwd(at::Tensor q,
+         max_seqlen_k,
+         num_heads,
+         num_heads_k,
+-        head_size,
+-        q, k, v, out, l, dout,
+-        dq, dk_expanded, dv_expanded, do_o,
++        kernel_head_size,
++        q_kernel, k_kernel, v_kernel, out_kernel, l, dout_kernel,
++        dq_kernel, dk_expanded, dv_expanded, do_o,
+         cu_seqlens_q.data_ptr(),
+         cu_seqlens_k.data_ptr(),
+         softmax_scale,
+@@ -465,17 +552,23 @@ mha_varlen_bwd(at::Tensor q,
+ 
+     if (num_heads != num_heads_k) {
+         torch::sum_out(
+-            dk,
+-            torch::reshape(dk_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size}),
++            dk_kernel,
++            torch::reshape(dk_expanded, {total_k, num_heads_k, num_heads / num_heads_k, kernel_head_size}),
+             {2}
+         );
+         torch::sum_out(
+-            dv,
+-            torch::reshape(dv_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size}),
++            dv_kernel,
++            torch::reshape(dv_expanded, {total_k, num_heads_k, num_heads / num_heads_k, kernel_head_size}),
+             {2}
+         );
+     }
+ 
++    if (use_d32_padding) {
++        copy_head_dim_64_to_32(dq, dq_kernel);
++        copy_head_dim_64_to_32(dk, dk_kernel);
++        copy_head_dim_64_to_32(dv, dv_kernel);
++    }
++
+     return {dq, dk, dv};
+ }
+ 
+diff --git a/csrc/flash_attn/src/flash_bwd_launch_template.h b/csrc/flash_attn/src/flash_bwd_launch_template.h
+index 6a692ab..01d4d5b 100644
+--- a/csrc/flash_attn/src/flash_bwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_bwd_launch_template.h
+@@ -1,5 +1,6 @@
+ 
+ #pragma once
++#include <c10/cuda/CUDAStream.h>
+ #include "flash.h"
+ #include "flash_bwd_kernel.h"
+ #include "flash_bwd_preprocess_kernel.h"
+@@ -68,6 +69,7 @@ void flash_bwd_dk_dv_kernel(
+ 
+ template<typename Kernel_traits, bool Is_causal>
+ void run_flash_bwd(Flash_bwd_params &params) {
++    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+ 
+ 
+     //auto kernel = flash_bwd_kernel<Kernel_traits, Is_causal>;
+@@ -83,7 +85,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+     // so each thread block process 32 rows
+     dim3 dimGrid_dot_do_o(params.b, params.h, (params.seqlen_q + 32 - 1) / 32);
+     dim3 dimBlock_dot_do_o(1024);
+-    flash_bwd_dot_do_o_kernel<Kernel_traits, Is_causal><<<dimGrid_dot_do_o, dimBlock_dot_do_o>>>(params.o_ptr,
++    flash_bwd_dot_do_o_kernel<Kernel_traits, Is_causal><<<dimGrid_dot_do_o, dimBlock_dot_do_o, 0, stream>>>(params.o_ptr,
+                     params.do_ptr,
+                     params.do_o_ptr,
+                     params.cu_seqlens_q,
+@@ -102,7 +104,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+     //auto dq_kernel = flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal>;
+     BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+     cudaFuncSetAttribute(flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-    flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dq, dimBlock_dq, maxbytes>>>(params.q_ptr,
++    flash_bwd_dq_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dq, dimBlock_dq, maxbytes, stream>>>(params.q_ptr,
+                                             params.k_ptr,
+                                             params.v_ptr,
+                                             params.l_ptr,
+@@ -124,7 +126,7 @@ void run_flash_bwd(Flash_bwd_params &params) {
+      BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+          //auto dk_dv_kernel = flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal>;
+          cudaFuncSetAttribute(flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-         flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dk_dv, dimBlock_dk_dv, maxbytes>>>(params.q_ptr,
++         flash_bwd_dk_dv_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid_dk_dv, dimBlock_dk_dv, maxbytes, stream>>>(params.q_ptr,
+                                                  params.k_ptr,
+                                                  params.v_ptr,
+                                                  params.l_ptr,
+diff --git a/csrc/flash_attn/src/flash_fwd_launch_template.h b/csrc/flash_attn/src/flash_fwd_launch_template.h
+index 21f6180..7f4ea35 100644
+--- a/csrc/flash_attn/src/flash_fwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_fwd_launch_template.h
+@@ -1,5 +1,6 @@
+ 
+ #pragma once
++#include <c10/cuda/CUDAStream.h>
+ #include "flash.h"
+ #include "flash_fwd_kernel.h"
+ #include <cutlass/numeric_types.h>
+@@ -46,6 +47,7 @@ void flash_fwd_kernel(half_t* __restrict__ q,
+ 
+ template<typename Kernel_traits, bool Is_causal>
+ void run_flash_fwd(Flash_fwd_params &params) {
++    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+ 
+ 
+     //auto kernel = flash_fwd_kernel<Kernel_traits, Is_causal>;
+@@ -67,7 +69,7 @@ void run_flash_fwd(Flash_fwd_params &params) {
+ 
+     BOOL_SWITCH(is_even_MN, Is_even_MN, [&] {
+         cudaFuncSetAttribute(flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxbytes);
+-        flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid, dimBlock, maxbytes>>>(params.q_ptr,
++        flash_fwd_kernel<Kernel_traits, Is_causal, Is_even_MN><<<dimGrid, dimBlock, maxbytes, stream>>>(params.q_ptr,
+                                                                                     params.k_ptr,
+                                                                                     params.v_ptr,
+                                                                                     params.o_ptr,
+diff --git a/setup.py b/setup.py
+index 34e0bce..47a003b 100644
+--- a/setup.py
++++ b/setup.py
+@@ -23,7 +23,7 @@ if sys.platform == "win32":
+     from distutils import ccompiler
+     compiler = ccompiler.new_compiler()
+     if compiler.compiler_type == "msvc":
+-        nvcc_flags[0] = "-std=c++20"
++        nvcc_flags[0] = "-std=c++17"
+         nvcc_flags.extend(["-Xcompiler", "/Zc:preprocessor"])
+ setup(
+     name="flash_attn_turing",

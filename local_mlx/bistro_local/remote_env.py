@@ -19,6 +19,7 @@ BASE = {
 }
 TRAINING = {"datasets": "3.0", "trl": "1.0", "pyyaml": None}
 CORE = ("torch", "torchvision", "torchaudio", "numpy")
+CUDA_KERNELS = "0.18.2"
 BUILTIN_OPTIMIZERS = {"adamw_torch", "adamw_8bit_cpu", "adamw_4bit_cpu", "microadam", "sophiag", "cosmos", "also"}
 
 
@@ -51,7 +52,7 @@ def inference_requirements(spec, checkpoint_scheme=""):
         policy = str(spec.get("kernel_policy") or "builtin").strip().lower()
         want = explicit if explicit is not None else (bool(spec.get("_cuda_chooser")) or policy != "builtin")
         if want:
-            requirements["kernels"] = "0.17.2"
+            requirements["kernels"] = CUDA_KERNELS
             requirements["helion"] = None
     return requirements
 
@@ -68,6 +69,10 @@ def missing(requirements, installed=package_version):
     need = []
     for name, floor in requirements.items():
         version = installed(name)
+        if name == "kernels" and floor == CUDA_KERNELS:
+            if version is None or not Version(CUDA_KERNELS) <= Version(version) < Version("0.19"):
+                need.append(f"kernels>={CUDA_KERNELS},<0.19")
+            continue
         if version is None or (floor and Version(version).release < Version(floor).release):
             need.append(name + (f">={floor}" if floor else ""))
     return need
@@ -82,7 +87,9 @@ def install(requirements, report=print):
         with TemporaryDirectory(prefix="bistro-wheels-") as tmp:
             held = Path(tmp) / "constraints.txt"
             pins = [f"{name}=={v}" for name in CORE if (v := package_version(name))]
-            if any(req == "kernels" or req.startswith("kernels>") for req in need):
+            if requirements.get("kernels") != CUDA_KERNELS and any(
+                req == "kernels" or req.startswith("kernels>") for req in need
+            ):
                 try:
                     from transformers.utils.import_utils import KERNELS_MAX_VERSION, KERNELS_MIN_VERSION
                     pins.append(f"kernels>={KERNELS_MIN_VERSION},<{KERNELS_MAX_VERSION}")

@@ -1,0 +1,5 @@
+[general]
+name = "bistro_mtp_input"
+
+[torch]
+universal = true

@@ -18,6 +18,41 @@ import traceback
 
 _CHOOSER_UNDO = None
 _CACHE_ENV = None
+_VLLM = None
+
+
+def _close_vllm():
+    global _VLLM
+    if _VLLM is not None:
+        process, _VLLM = _VLLM, None
+        process.close()
+
+
+def _load_vllm(spec, study, out, cancel):
+    global _VLLM
+    from .. import dual, paths
+    from . import vllm_remote
+
+    if not vllm_remote.eligible(spec):
+        return None, None
+    dual.DUAL.unload_all()
+    process = vllm_remote.Process(paths.SETTINGS_DIR.parent)
+    try:
+        for event, value in process.request("load", {"spec": asdict(spec), "study": study}, cancel):
+            if event == "end":
+                process.cache_key = value["execution"]["vllm"]["triton_cache"]["key"]
+                _VLLM = process
+                return value, None
+            _write(out, event, value)
+    except vllm_remote.Unsupported as exc:
+        if study:
+            raise
+        _write(out, "activity", {"text": str(exc) + ". Using Transformers.", "stage": "setup"})
+        return None, str(exc)
+    finally:
+        if _VLLM is not process:
+            process.close()
+    raise RuntimeError("The vLLM frontend closed without a load receipt")
 
 
 def _write(file, event, value):
@@ -229,8 +264,11 @@ def _request(row, out, cancel):
     name, payload = row["name"], row["payload"]
     if name == "load":
         from ..remote_env import inference_requirements, install
+        from .rpc import LoadSpec, _load_model
+        from .. import dual
 
         _release_chooser()
+        _close_vllm()
         scheme = payload.pop("_checkpoint_scheme", "")
         override = payload.pop("_cuda_chooser", None)
         policy = str(payload.get("kernel_policy") or "builtin").strip().lower()
@@ -238,24 +276,30 @@ def _request(row, out, cancel):
         chooser_repeats = int(payload.pop("_cuda_chooser_repeats", 3))
         chooser_tokens = int(payload.pop("_cuda_chooser_tokens", 20))
         compile_import = payload.pop("_compile_cache_import", None)
+        study = payload.pop("_vllm_study", None)
         req_payload = {**payload, **({"_cuda_chooser": True} if override else {})}
+        spec = LoadSpec(**payload)
+        vllm_fallback = None
+        if not run_chooser and not (study or {}).get("transformers"):
+            receipt, vllm_fallback = _load_vllm(spec, study, out, cancel)
+            if receipt is not None:
+                _write(out, "end", receipt)
+                return
         t_setup = time.perf_counter()
         install(inference_requirements(req_payload, scheme), report=lambda text: _write(
             out, "activity", {"text": text, "stage": "setup"}))
         install_seconds = time.perf_counter() - t_setup
         if payload["backend"].startswith("llama.cpp"):
             _ensure_llama(payload["backend"] == "llama.cpp-cuda")
-        from .rpc import LoadSpec, _load_model
-        from .. import dual
-
         _write(out, "stage", {"stage": "load"})
-        spec = LoadSpec(**payload)
         previous = dual.DUAL.current
         if (old := getattr(previous, "_chat_compile", None)) is not None and getattr(previous, "_engine_spec", None) != asdict(spec):
             old.close()
             del previous._chat_compile
         cache_info = _configure_compile_cache(spec, compile_import)
         receipt = _load_model(spec)
+        if vllm_fallback and receipt and receipt.get("loaded"):
+            receipt["execution"]["vllm_fallback"] = vllm_fallback
         if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
             if run_chooser:
                 from ..kernel_chooser import _RestoreFailure
@@ -326,6 +370,21 @@ def _request(row, out, cancel):
         root = cache.worker_root(paths.SETTINGS_DIR) / key
         archive = paths.SETTINGS_DIR.parent / f"compile-out-{key}.tgz"
         _write(out, "end", cache.pack(root, archive, key))
+    elif name == "vllm_cache_export":
+        from .. import paths
+        from . import compile_cache as cache
+
+        key = payload["key"]
+        if not cache.is_key(key) or _VLLM is None or _VLLM.cache_key != key:
+            _write(out, "end", None)
+            return
+        _close_vllm()
+        parent = paths.SETTINGS_DIR.parent
+        root = parent / "s1-triton" / key
+        _write(out, "end", cache.pack(root, parent / "vllm-triton-out.tgz", key))
+    elif _VLLM is not None and name in ("tokens", "generate", "vllm_measure", "vllm_parity"):
+        for event, value in _VLLM.request(name, payload, cancel):
+            _write(out, event, value)
     elif name == "tokens":
         from .generate import count_tokens
 
@@ -438,6 +497,7 @@ def main(root, deadline):
                     watcher.join()
                     (directory / "finished").touch()
     from ..dual import DUAL
+    _close_vllm()
     if (job := getattr(DUAL.current, "_chat_compile", None)) is not None:
         job.close()
     DUAL.unload_all()

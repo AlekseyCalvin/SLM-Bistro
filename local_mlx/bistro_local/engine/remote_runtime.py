@@ -19,13 +19,21 @@ from ..rpc import RpcError
 from . import compile_cache
 
 _PREFIX = "BISTRO_INFERENCE "
-_KEYS = frozenset(("load", "generate", "tokens", "compile_key", "compile_pack"))
+_KEYS = frozenset(("load", "generate", "tokens", "vllm_measure", "vllm_parity", "vllm_cache_export",
+                   "compile_key", "compile_pack"))
 
 
 def _cache_archive(repo):
     from .. import paths
 
     return paths.SETTINGS_DIR / "cuda-compile" / (hashlib.sha256(repo.encode()).hexdigest() + ".tgz")
+
+
+def _triton_archive(repo, revision, gpu):
+    from .. import paths
+
+    key = hashlib.sha256(json.dumps([repo, revision, gpu]).encode()).hexdigest()
+    return paths.SETTINGS_DIR / "vllm-triton" / (key + ".tgz")
 
 
 def _terminal(events):
@@ -48,6 +56,11 @@ def _bundle(path):
         # Some settings and fallback model recipes are static package data.
         for file in (SRC / "bistro_local" / "train").glob("*.json"):
             archive.add(file, str(Path("bistro_local/train") / file.name), recursive=False)
+        for name in ("faturing", "fp8-w8a16-turing", "mtp-input"):
+            source = SRC / "kernels" / name / "torch-ext"
+            for file in source.rglob("*.py"):
+                if not file.is_symlink() and "__pycache__" not in file.relative_to(source).parts:
+                    archive.add(file, str(file.relative_to(source)), recursive=False)
 
 
 class Transport:
@@ -62,6 +75,7 @@ class Transport:
         self.closed = False
         self.compile_caches = {}
         self.compile_cache_exports = {}
+        self.vllm_cache = None
         self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
             from ..train.remote import _ssh_target
@@ -367,6 +381,8 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
         if self.closed:
             return
         try:
+            if self.vllm_cache:
+                self._save_vllm_cache()
             if self.compile_caches:
                 self._save_compile_caches()
         except (RpcError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
@@ -378,6 +394,23 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
             finally:
                 compute_remote.stop(self.sid)
                 self.closed = True
+
+    def _save_vllm_cache(self):
+        dest, key = self.vllm_cache
+        row = _terminal(self.request("vllm_cache_export", {"key": key}))
+        if not row:
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".vllm-cache-", dir=dest.parent) as folder:
+            stage = Path(folder) / dest.name
+            self._download_cache("vllm-triton-out.tgz", stage)
+            with stage.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if (row["sha256"] != digest or row["archive_bytes"] != stage.stat().st_size
+                    or compile_cache.manifest(stage)["key"] != key):
+                raise ValueError("The vLLM Triton cache transfer failed validation")
+            stage.chmod(0o600)
+            stage.replace(dest)
 
 
 @dataclass
@@ -410,11 +443,15 @@ def load(settings, stop, transport=None):
             from .host import facts
             model = facts(settings.repo, settings.revision or None)
             spec["_checkpoint_scheme"] = str((model.get("quantized") or {}).get("scheme") or "").lower()
-        if spec["backend"] == "torch-cuda" and spec.get("compile") and spec.get("kernel_policy") != "auto":
+        if spec.get("compile"):
+            spec["compile"] = False
+        gpu = session.get("hardware", {}).get("gpu") or session["name"]
+        archive = _triton_archive(settings.repo, settings.revision, gpu)
+        if spec["backend"] == "torch-cuda" and archive.is_file():
             try:
-                transport.prepare_compile_cache(spec, stop)
-            except (RpcError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
-                progress.activity("remote", "The saved CUDA compile cache could not be loaded")
+                transport.upload(archive, name="vllm-triton-in.tgz")
+            except (RpcError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                progress.activity("remote", "The saved vLLM Triton cache could not be transferred")
         result = None
         for event, value in transport.request("load", spec, stop):
             if event == "end":
@@ -423,10 +460,15 @@ def load(settings, stop, transport=None):
                 progress.activity("remote", value["text"])
         if not result or not result.get("loaded"):
             raise InterruptedError("Remote load ended before the model was ready")
+        if getattr(settings, "compile", False):
+            result.setdefault("execution", {}).setdefault("unavailable", {})["compile"] = (
+                "Compute chat uses prebuilt kernels and CUDA graphs where available.")
         key = result.get("execution", {}).get("compile_cache", {}).get("key")
         if compile_cache.is_key(key):
             transport.compile_caches[settings.repo] = key
-        gpu = session.get("hardware", {}).get("gpu") or session["name"]
+        triton = result.get("execution", {}).get("vllm", {}).get("triton_cache")
+        if triton and compile_cache.is_key(triton.get("key")):
+            transport.vllm_cache = archive, triton["key"]
         device = str(gpu if isinstance(gpu, str) else session["name"])
         result["remote"] = dict(session_id=sid, backend=result["backend"], device=device,
                                 label=session['name'].removesuffix(' · Standard'),
