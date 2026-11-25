@@ -63,6 +63,41 @@ class KernelLinkTests(TestCase):
         self.assertEqual(link.execute("go"), "firstsecond")
 
 
+class ControlLimitTests(TestCase):
+    def _call(self, action, stdout="{}", returncode=0, **kw):
+        seen = {}
+
+        def run(args, **kwargs):
+            seen.update(env=kwargs["env"], timeout=kwargs["timeout"])
+            return SimpleNamespace(returncode=returncode, stdout=stdout)
+
+        with patch("bistro_local.colab_transport.helper_command", side_effect=lambda *a: list(a)), \
+                patch.object(compute_remote.subprocess, "run", side_effect=run):
+            try:
+                compute_remote._colab_control(action, **kw)
+            except RuntimeError as exc:
+                seen["error"] = str(exc)
+        return seen
+
+    def test_assignment_waits_longer_than_other_calls(self):
+        fast = self._call("assignments")
+        assign = self._call("start-guarded", timeout=compute_remote.ASSIGN_TIMEOUT)
+        self.assertEqual(fast["env"]["COLAB_CLI_REQUEST_TIMEOUT"], "8")
+        self.assertEqual(assign["env"]["COLAB_CLI_REQUEST_TIMEOUT"], "30")
+        reads = int(assign["env"]["COLAB_CLI_ASSIGN_RETRIES"]) + 1
+        # A GET and a POST per attempt, plus the backoffs, fit inside the helper's own timeout.
+        worst = 2 * reads * 30 + (reads - 1) * float(assign["env"]["COLAB_CLI_RETRY_BACKOFF"])
+        self.assertLess(worst, assign["timeout"])
+
+    def test_failures_name_the_provider_error(self):
+        timed_out = self._call("start-guarded", json.dumps({"status": None, "reason": None, "kind": "ReadTimeout"}), 1)
+        self.assertEqual(timed_out["error"], "Colab did not answer in time. Try again in a minute.")
+        other = self._call("assignments", json.dumps({"status": None, "reason": None, "kind": "ConnectionError"}), 1)
+        self.assertIn("(ConnectionError)", other["error"])
+        unnamed = self._call("assignments", "not json", 1)
+        self.assertEqual(unnamed["error"], "Colab request failed. Check the Google connection and try again.")
+
+
 class ResourceTests(TestCase):
     def test_counters_and_empty_gpu_sample(self):
         hw = compute_remote._colab_hardware({

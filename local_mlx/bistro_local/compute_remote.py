@@ -129,12 +129,20 @@ def _command(args, timeout=60, stdin=None):
     return p.stdout
 
 
+# Account, meter and release calls answer quickly. An assignment waits on GPU allocation, which has taken
+# longer than 8 s on an L4. Before it retries, the CLI checks by request id whether the uncertain POST
+# already assigned, so the longer read and one retry cannot assign twice. Worst case: 4 reads + 1 backoff.
+_FAST = {'COLAB_CLI_REQUEST_TIMEOUT': '8', 'COLAB_CLI_ASSIGN_RETRIES': '1', 'COLAB_CLI_RETRY_BACKOFF': '2'}
+_ASSIGN = {'COLAB_CLI_REQUEST_TIMEOUT': '30', 'COLAB_CLI_ASSIGN_RETRIES': '1', 'COLAB_CLI_RETRY_BACKOFF': '5'}
+ASSIGN_TIMEOUT = 150
+
+
 def _colab_control(action, *args, timeout=30):
     from .colab_transport import helper_command
+    limits = _ASSIGN if action in ('start-guarded', 'start-managed') else _FAST
     result = subprocess.run(helper_command('control', action, *args), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            env={**os.environ, 'COLAB_CLI_REQUEST_TIMEOUT': '8', 'COLAB_CLI_ASSIGN_RETRIES': '1',
-                                 'COLAB_CLI_RETRY_BACKOFF': '2'}, timeout=timeout)
+                            env={**os.environ, **limits}, timeout=timeout)
     if result.returncode:
         try:
             failed = json.loads(result.stdout)
@@ -145,7 +153,10 @@ def _colab_control(action, *args, timeout=30):
         status = failed.get('status')
         if isinstance(status, int) and 400 <= status < 600:
             raise RuntimeError(f'Colab returned HTTP {status}. Refresh the account and try again.')
-        raise RuntimeError('Colab could not verify this request. Check the Google connection and try again.')
+        kind = failed.get('kind') if isinstance(failed.get('kind'), str) and failed['kind'].isidentifier() else ''
+        if kind in ('ReadTimeout', 'ConnectTimeout', 'Timeout'):
+            raise RuntimeError('Colab did not answer in time. Try again in a minute.')
+        raise RuntimeError(f'Colab request failed{f" ({kind})" if kind else ""}. Check the Google connection and try again.')
     return json.loads(result.stdout)
 
 
@@ -729,11 +740,12 @@ def _spawn_reaper(s):
 
 
 def _managed_colab(action, session):
+    timeout = ASSIGN_TIMEOUT if action == 'start-managed' else 85
     if directory := session.get('watchdog_dir'):
         guarded = 'start-guarded' if action == 'start-managed' else 'stop-guarded'
-        return _colab_control(guarded, directory, timeout=85)
+        return _colab_control(guarded, directory, timeout=timeout)
     return _colab_control(action, str(FILE), session['id'], session['resource'], session['assignment_request'],
-                          session['device'], session['accelerator'], session['shape'], timeout=85)
+                          session['device'], session['accelerator'], session['shape'], timeout=timeout)
 
 
 def start(body):

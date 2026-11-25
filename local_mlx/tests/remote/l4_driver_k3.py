@@ -6,6 +6,7 @@ compile arm runs in a fresh child with isolated Inductor and Triton caches.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -135,6 +136,23 @@ def _vm(args):
     return int(any("error" in row for row in report["arms"].values()))
 
 
+def artifact_facts(path):
+    with path.open("rb") as artifact:
+        return {"archive_bytes": path.stat().st_size, "sha256": hashlib.file_digest(artifact, "sha256").hexdigest()}
+
+
+def download_artifact(transport, name, dest, expected):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".k3-download-", dir=dest.parent) as work:
+        stage = Path(work) / name
+        transport._download_cache(name, stage)
+        actual = artifact_facts(stage)
+        if actual != {field: expected[field] for field in actual}:
+            raise ValueError(f"Transfer verification failed for {name}")
+        stage.chmod(0o600)
+        stage.replace(dest)
+
+
 def _host(args):
     import base64
     import threading
@@ -158,8 +176,22 @@ def _host(args):
         with compute_remote.colab_activity(transport.session):
             transport.boot(stop)
             driver = Path(__file__)
-            scripts = {p.name: base64.b64encode(p.read_bytes()).decode()
-                       for p in (driver, driver.with_name("l4_driver_h2.py"))}
+            files = [driver, driver.with_name("l4_driver_h2.py")]
+            options = ["--vm", "--out", "k3.json", "--revision", args.revision]
+            experiment = None
+            if args.gdn:
+                import l4_driver_k3_gdn as experiment
+
+                key = experiment.prepare_host(transport, args.revision)
+                options.extend(["--gdn", "--artifact-key", key])
+            elif args.compile_setup:
+                import l4_driver_k3_setup as experiment
+
+                key, uploads = experiment.prepare_host(transport, args, stop)
+                options.extend(["--compile-setup", args.compile_setup, "--artifact-key", key])
+            if experiment is not None:
+                files.append(Path(experiment.__file__))
+            scripts = {p.name: base64.b64encode(p.read_bytes()).decode() for p in files}
             transport.poll(f"""
 import base64, os, subprocess, sys
 from pathlib import Path
@@ -169,11 +201,10 @@ for name, source in {scripts!r}.items():
 if not (p / 'k3-started').exists():
     env = dict(os.environ, PYTHONPATH=str(p), BISTRO_NO_MLX='1',
                BISTRO_SETTINGS_DIR=str(p / 'settings'), BISTRO_LOCAL_ROOT=str(p / 'data'),
-               BISTRO_FAST_DIR=str(p / 'fast'))
+               BISTRO_FAST_DIR=str(p / 'fast'), BISTRO_CUDA_COMPILE_ROOT=str(p.parent / 'bistro-cuda-compile'))
     with (p / 'k3.log').open('w') as log:
         subprocess.Popen(['sh', '-c', '"$@"; code=$?; echo "$code" > k3-exit', 'k3',
-                          sys.executable, '-B', {driver.name!r}, '--vm', '--out', 'k3.json',
-                          '--revision', {args.revision!r}], cwd=p, env=env,
+                          sys.executable, '-B', {driver.name!r}, *{options!r}], cwd=p, env=env,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     (p / 'k3-started').touch()
 """)
@@ -185,8 +216,12 @@ from pathlib import Path
 p = Path({str(transport.root)!r})
 exit_file, log, report = (p / name for name in ('k3-exit', 'k3.log', 'k3.json'))
 done = exit_file.read_text().strip() if exit_file.is_file() else ''
-print('K3_POLL ' + json.dumps(dict(done=done, log=log.read_text(errors='replace')[-700:],
-                                  report=report.read_text() if done and report.is_file() else '')))
+tail = ''
+if log.is_file():
+    with log.open('rb') as stream:
+        stream.seek(max(0, log.stat().st_size - 1600))
+        tail = stream.read().decode(errors='replace')
+print('K3_POLL ' + json.dumps(dict(done=done, log=tail, report=report.is_file())))
 """)
                 row = json.loads(next(line[8:] for line in raw.splitlines() if line.startswith("K3_POLL ")))
                 if row["log"] != shown:
@@ -194,7 +229,16 @@ print('K3_POLL ' + json.dumps(dict(done=done, log=log.read_text(errors='replace'
                     print(shown.rstrip(), flush=True)
                 if row["done"]:
                     if row["report"]:
-                        args.out.write_text(row["report"])
+                        transport._download_cache("k3.json", args.out)
+                        report = json.loads(args.out.read_text())
+                        if args.gdn:
+                            experiment.finish_host(transport, report, key)
+                        elif args.compile_setup:
+                            experiment.finish_host(transport, report, key, uploads, args)
+                            report["session_id"] = args.session_id
+                        args.out.write_text(json.dumps(report, indent=2, allow_nan=False))
+                    elif row["done"] == "0":
+                        raise RuntimeError("The L4 driver exited without a receipt")
                     return int(row["done"])
                 time.sleep(4)
     finally:
@@ -296,15 +340,30 @@ def main():
     mode.add_argument("--session-id")
     mode.add_argument("--vm", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--arm", choices=MODES, help=argparse.SUPPRESS)
+    mode.add_argument("--gdn-worker", choices=("builtin", "fast"), help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--revision", default="")
-    parser.add_argument("--compile-receipt", action="store_true", help="Validate the app's CUDA Compile load receipt")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--compile-receipt", action="store_true", help="Validate the app's CUDA Compile load receipt")
     parser.add_argument("--cache-phase", choices=("cold", "warm"), default="cold")
+    experiment.add_argument("--gdn", action="store_true", help="Build and compare the CUDA Gated DeltaNet package pair")
+    experiment.add_argument("--compile-setup", choices=("seed", "compare"), help="Compile setup and Mega-Cache study")
+    parser.add_argument("--artifacts", type=Path, help="Host directory for keyed compiler artifacts")
+    parser.add_argument("--artifact-key", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.dry_run or args.session_id:
         _bootstrap_paths(True)
     if args.dry_run:
-        report = _dry_run()
+        if args.gdn:
+            from l4_driver_k3_gdn import dry_run
+
+            report = dry_run()
+        elif args.compile_setup:
+            from l4_driver_k3_setup import dry_run
+
+            report = dry_run()
+        else:
+            report = _dry_run()
         if args.out:
             args.out.write_text(json.dumps(report, indent=2))
         print(json.dumps(report))
@@ -312,6 +371,16 @@ def main():
     if args.arm:
         print("K3_ARM " + json.dumps(_arm(args.arm, args.revision), allow_nan=False), flush=True)
         return 0
+    if args.gdn_worker or args.vm and args.gdn:
+        import l4_driver_k3_gdn as gdn
+
+        return gdn.worker(args) if args.gdn_worker else gdn.vm(args)
+    if args.vm and args.compile_setup:
+        from l4_driver_k3_setup import vm
+
+        return vm(args)
+    if args.session_id and args.compile_setup and args.artifacts is None:
+        parser.error("--compile-setup requires --artifacts")
     if args.out is None:
         parser.error("--out is required")
     args.out.parent.mkdir(parents=True, exist_ok=True)
