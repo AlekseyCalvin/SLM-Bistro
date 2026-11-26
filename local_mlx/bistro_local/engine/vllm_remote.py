@@ -196,7 +196,7 @@ def _prepare(root, loop, mtp_fused=False):
     return LOOP if loop else BASE
 
 
-_PLUGIN_FLAGS = ("BISTRO_VLLM_TURING_QUANT", "BISTRO_VLLM_FATURING", "BISTRO_VLLM_C_NORM")
+_PLUGIN_FLAGS = ("BISTRO_VLLM_TURING_QUANT", "BISTRO_VLLM_FATURING", "BISTRO_VLLM_C_NORM", "BISTRO_VLLM_MTP_SHARED_VOCAB")
 # FlashInfer publishes prebuilt JIT modules for these GPUs only (flashinfer-jit-cache 0.7.2.post1's
 # _provider_requirements.txt: sm80, sm89, sm90a, sm100a, sm103a, sm120f).
 _FLASHINFER_ARCH = {(8, 0): "sm80", (8, 9): "sm89", (9, 0): "sm90a"}
@@ -226,6 +226,32 @@ def _vllm_c_norm():
         return x, residual
 
     Qwen3_5RMSNorm.forward = forward
+
+
+def _mtp_shared_vocab():
+    """Build Qwen3.5 MTP's embedding and LM head on the meta device.
+
+    The pinned loader constructs the draft with its own 248K-row embedding and head (2 GB each in fp16) and only
+    then replaces them with the trunk's (`load_eagle_model`: `maybe_share_target_embed`, `get_target_lm_head`;
+    `Qwen3_5MTP` declares no `has_own_*`). On a 15 GB T4 that transient 4 GB doesn't fit. Meta parameters hold
+    no memory; if sharing ever failed they would raise at the first use instead of computing anything.
+    """
+    import torch
+    from vllm.models.qwen3_5.nvidia import mtp
+
+    def on_meta(cls):
+        class Shared(cls):
+            def __init__(self, *args, **kwargs):
+                with torch.device("meta"):
+                    super().__init__(*args, **kwargs)
+
+        Shared.__name__, Shared.__qualname__ = cls.__name__, cls.__qualname__
+        return Shared
+
+    if not getattr(mtp, "_bistro_shared_vocab", False):
+        mtp.VocabParallelEmbedding = on_meta(mtp.VocabParallelEmbedding)
+        mtp.ParallelLMHead = on_meta(mtp.ParallelLMHead)
+        mtp._bistro_shared_vocab = True
 
 
 def _flashinfer_cache(capability, torch):
@@ -267,6 +293,8 @@ def _load_plugins():
     """Entry point for the frontend, registry subprocess and GPU worker."""
     if os.environ.get("BISTRO_VLLM_C_NORM"):
         _vllm_c_norm()
+    if os.environ.get("BISTRO_VLLM_MTP_SHARED_VOCAB"):
+        _mtp_shared_vocab()
     if os.environ.get("BISTRO_VLLM_TURING_QUANT"):
         from bistro_fp8_w8a16_turing.vllm_adapter import register
 
@@ -322,7 +350,7 @@ def _ornith_mtp(root):
 
 # Prebuilt Triton caches for the loads we publish, so a person's first session skips the JIT.
 # One archive per cache key, built by a plain app-equivalent load (`tests/remote/s1_vllm.py --save-triton`).
-PUBLISHED_TRITON = ("AlekseyCalvin/bistro-vllm-triton", None)
+PUBLISHED_TRITON = ("AlekseyCalvin/bistro-vllm-triton", "fea7b13dab107ac36bb883b900d06b019895718b")
 
 
 def _triton_cache(root, runtime, capability, torch, options, repo, revision):
@@ -523,6 +551,8 @@ async def _load(row, study, root, out):
         _enable_turing_plugins(root, study, options)
     if not _flashinfer_cache(capability, torch):
         os.environ["BISTRO_VLLM_C_NORM"] = "1"
+    if study.get("mtp"):
+        os.environ["BISTRO_VLLM_MTP_SHARED_VOCAB"] = "1"
     if any(os.environ.get(flag) for flag in _PLUGIN_FLAGS):
         _plugin_entry(root)
     options["worker_extension_cls"] = "bistro_local.engine.vllm_remote.WorkerFacts"

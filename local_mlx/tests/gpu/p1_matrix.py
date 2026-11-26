@@ -13,16 +13,32 @@ import time
 REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(REPO/'local_mlx'), str(REPO)]
 
+class _Lease:
+    """The shared GPU lock: a plain file every model load (`engine.rpc._load_lock`) and job (`train/process.py`)
+    flocks. `rmdir()` releases it, the name kept from the directory lease it replaces."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def rmdir(self):
+        self.fd.close()
+
+
 def lock():
+    import fcntl
     p = Path('/tmp/bistro-gpu.lock')
-    while True:
-        try:
-            p.mkdir(); return p
-        except FileExistsError:
-            if time.time()-p.stat().st_mtime > 2400:
-                p.rmdir()
-            else:
-                print('Waiting for shared GPU lock', flush=True); time.sleep(20)
+    while p.is_dir():   # an older script's directory lease
+        if time.time() - p.stat().st_mtime > 2400:
+            p.rmdir()
+        else:
+            print('Waiting for shared GPU lock', flush=True); time.sleep(20)
+    fd = open(p, 'a', encoding='utf-8')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('Waiting for shared GPU lock', flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return _Lease(fd)
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('--fw', choices=['mlx','torch','both'],default='both'); parser.add_argument('--method',default='all'); parser.add_argument('--keep',action='store_true')
