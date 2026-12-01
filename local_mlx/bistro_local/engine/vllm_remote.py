@@ -224,15 +224,38 @@ def _decode_graph_sizes(options, batches):
     options["compilation_config"]["cudagraph_capture_sizes"] = [n * width for n in batches]
 
 
+def _uv():
+    from shutil import which
+    return which("uv")
+
+
 def _pip(*args):
+    env = {**os.environ, "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore"}
+    uv = _uv()
+    if uv and args and args[0] == "install" and "--report" not in args:
+        uv_args = [uv, "pip", "install", "--python", sys.executable, "--break-system-packages"]
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--only-binary=:all:":
+                uv_args.extend(["--only-binary", ":all:"])
+            elif tok == "-q":
+                uv_args.append("--quiet")
+            else:
+                uv_args.append(tok)
+            i += 1
+        try:
+            subprocess.run(uv_args, stdin=subprocess.DEVNULL, check=True, env=env)
+            return
+        except subprocess.CalledProcessError:
+            pass
     subprocess.run([sys.executable, "-m", "pip", "--disable-pip-version-check", *args],
-                   stdin=subprocess.DEVNULL, check=True,
-                   env={**os.environ, "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore"})
+                   stdin=subprocess.DEVNULL, check=True, env=env)
 
 
 def _wheel_dependencies(package_dir):
     """Resolve missing wheels around the image's held numerical libraries."""
-    from importlib import metadata
+    from importlib import invalidate_caches, metadata
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
     from ..remote_env import CORE, package_version
@@ -253,12 +276,21 @@ def _wheel_dependencies(package_dir):
             missing.append(str(req))
     installed = []
     if missing:
+        before = {canonicalize_name(d.metadata["Name"]): d.metadata["Name"]
+                  for d in metadata.distributions() if d.metadata and d.metadata.get("Name")}
         with tempfile.TemporaryDirectory(prefix="bistro-vllm-deps-") as directory:
             constraints = Path(directory) / "hold.txt"
-            report = Path(directory) / "installed.json"
             constraints.write_text("".join(f"{k}=={v}\n" for k, v in hold.items()))
-            _pip("install", "-q", "--only-binary=:all:", "-c", str(constraints), "--report", str(report), *missing)
-            installed = [row["metadata"]["name"] for row in json.loads(report.read_text())["install"]]
+            if _uv():
+                _pip("install", "-q", "--only-binary=:all:", "-c", str(constraints), *missing)
+                invalidate_caches()
+                after = {canonicalize_name(d.metadata["Name"]): d.metadata["Name"]
+                         for d in metadata.distributions() if d.metadata and d.metadata.get("Name")}
+                installed = sorted(after[k] for k in after if k not in before)
+            else:
+                report = Path(directory) / "installed.json"
+                _pip("install", "-q", "--only-binary=:all:", "-c", str(constraints), "--report", str(report), *missing)
+                installed = [row["metadata"]["name"] for row in json.loads(report.read_text())["install"]]
     # Packages such as nvidia-cutlass-dsl become importable through .pth files, which Python reads only at
     # start-up. Process them now so this worker and the engine processes it forks can import them.
     import site
@@ -1279,14 +1311,16 @@ def _structured_outputs(constraint):
         from vllm.sampling_params import StructuredOutputsParams
         from ..structured import Spec
         parsed = Spec.parse(constraint)
-        if parsed.kind == "json_schema" and parsed.schema:
-            return StructuredOutputsParams(json=parsed.schema)
-        if parsed.kind == "json":
+        if parsed is None:
+            return None
+        if parsed.kind == "json_schema" and parsed.value is not None:
+            return StructuredOutputsParams(json=parsed.value)
+        if parsed.kind in ("json_object", "json"):
             return StructuredOutputsParams(json={"type": "object"})
-        if parsed.kind == "regex" and parsed.pattern:
-            return StructuredOutputsParams(regex=parsed.pattern)
-        if parsed.kind == "choices" and parsed.choices:
-            return StructuredOutputsParams(choice=list(parsed.choices))
+        if parsed.kind == "regex" and parsed.value:
+            return StructuredOutputsParams(regex=str(parsed.value))
+        if parsed.kind == "grammar" and parsed.value:
+            return StructuredOutputsParams(grammar=str(parsed.value))
     except Exception:
         return None
     return None

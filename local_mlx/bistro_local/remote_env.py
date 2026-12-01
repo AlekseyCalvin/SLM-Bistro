@@ -98,9 +98,31 @@ def missing(requirements, installed=package_version):
 
 
 def install(requirements, report=print):
+    from shutil import which
+
     need = missing(requirements)
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check"]
+    uv = which("uv")
     env = {**os.environ, "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore"}
+
+    def run_install(args):
+        if uv:
+            uv_args = [uv, "pip", "install", "--python", sys.executable, "--break-system-packages",
+                       *[("--only-binary" if x == "--only-binary=:all:" else x) for x in args]]
+            # Split "--only-binary" -> "--only-binary", ":all:" cleanly
+            flat = []
+            for tok in uv_args:
+                if tok == "--only-binary":
+                    flat.extend(["--only-binary", ":all:"])
+                else:
+                    flat.append(tok)
+            try:
+                subprocess.run(flat, check=True, stdin=subprocess.DEVNULL, env=env)
+                return
+            except subprocess.CalledProcessError:
+                pass
+        subprocess.run([*pip, "install", *args], check=True, stdin=subprocess.DEVNULL, env=env)
+
     if need:
         normal = [r for r in need if r.split(">")[0].split("=")[0].split("<")[0].strip().lower() not in NO_DEPS_PACKAGES]
         no_deps = [r for r in need if r.split(">")[0].split("=")[0].split("<")[0].strip().lower() in NO_DEPS_PACKAGES]
@@ -118,13 +140,11 @@ def install(requirements, report=print):
                     pass
             held.write_text("\n".join(pins) + "\n")
             if normal:
-                subprocess.run([*pip, "install", "-q", "--only-binary=:all:", "-c", str(held), *normal],
-                               check=True, stdin=subprocess.DEVNULL, env=env)
+                run_install(["-q", "--only-binary=:all:", "-c", str(held), *normal])
             if no_deps:
                 # Optional training accelerators (e.g. Unsloth) pin older transformers/torch; install
                 # with --no-deps so the image's CUDA torch and Bistro's transformers stay untouched.
-                subprocess.run([*pip, "install", "-q", "--no-deps", *no_deps],
-                               check=True, stdin=subprocess.DEVNULL, env=env)
+                run_install(["-q", "--no-deps", *no_deps])
         invalidate_caches()
     else:
         report("Using the image's installed libraries")
