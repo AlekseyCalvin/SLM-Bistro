@@ -198,9 +198,9 @@ Typical: Automatic on a machine with one usable accelerator; CPU when the merge 
 Source: Kit `merge/mk.py` device rules.
 ### athanor.seed
 
-Fixes MergeKit's random choices (DARE's coordinate masks, near-swap decisions and any method that samples). Blank
-lets MergeKit seed itself; two runs then differ. Keep the seed in the job manifest when a comparison must be
-repeatable.
+Fixes MergeKit's random choices (DARE's coordinate masks, near-swap decisions and any method that samples) and the
+pruning calibration's corpus windows. Blank lets MergeKit seed itself; two runs then differ. Keep the seed in the job
+manifest when a comparison must be repeatable.
 
 
 Methods that sample need a fixed seed for a fair comparison; methods that do not sample ignore it. The job manifest records the value, and two runs with different seeds are different experiments even when every other field matches.
@@ -602,3 +602,142 @@ KL on keep prompts is expected, not a failure of the program.
 
 The preset mixes every block and the embedding halfway toward a donor. It is the weight-program form of a linear
 merge; choose a donor with the same architecture and a related fine-tune.
+### athanor.prune-method
+
+What the prune removes: whole blocks, individual weights, or mixture-of-experts experts. Pruning removes the parts
+of a model that contribute least, measured on calibration text, and then a short healing run restores most of the
+quality. Every method writes a new safetensors checkpoint into the library, which loads in BISTRO chat like any
+other model. Pick by what your model is and what you need: depth for almost any model, Wanda for the finest-grained
+sparsity, experts for MoE checkpoints.
+
+#### Depth · drop blocks
+
+Removes the blocks that change the hidden state least. Score each block on calibration text, remove the quietest,
+then heal with a short LoRA run. This is the classic layer-pruning recipe.
+
+Typical: MMLU accuracy stays flat until 40–50% of layers removed for Llama-2, 35% for Mistral-7B, 25% for Phi-2 and
+20% for Qwen, then falls to random; perplexity heals back near the original.
+Source: Gromov et al. 2024, arXiv:2403.17887 (angular distance + QLoRA healing); Men et al. 2024, arXiv:2403.03853 (block influence).
+
+#### Wanda · sparse weights
+
+Zeros the smallest |W|·‖X‖₂ weights per output row, to a chosen sparsity or a 2:4 pattern, with no weight update.
+The saved file keeps its size (the zeros are stored); the win comes from sparse runtimes and the headroom for
+compressed formats.
+
+Typical: on LLaMA-2-7B, 50% unstructured costs about 1.3 perplexity on WikiText-2 (5.12 → 6.42); 2:4 costs more
+(11.02) but runs on hardware 2:4 kernels; 4:8 lands between (7.97).
+Source: Sun et al. 2023, arXiv:2306.11695 (ICLR 2024); numbers from the paper's LLaMA-2 table.
+
+#### Experts · MoE
+
+Measures each expert's router-weighted use on calibration text, drops the least-used set in every layer, reindexes
+the survivors and rewrites the router. REAP's published Qwen3-Coder checkpoint prunes 128 experts to 103 (20%
+lighter) near-losslessly.
+
+Typical: near-lossless at 20% expert pruning on Qwen3-Coder; the paper reports near-lossless code generation even
+at 50% on Qwen3-Coder-480B and Kimi-K2.
+Source: Lasby et al. 2025, arXiv:2510.13999 (REAP); cerebras/Qwen3-Coder-REAP-25B-A3B model card.
+### athanor.prune-framework
+
+Which runtime measures the scores. PyTorch and MLX models are the same files; this only chooses the loader.
+Automatic uses the app's own choice for the checkpoint — MLX on Apple silicon when the weights are float and MLX
+knows the architecture, PyTorch otherwise. The saved checkpoint is plain safetensors either way, and BISTRO loads
+it with its own runtime choice.
+
+#### Automatic
+#### PyTorch
+#### MLX
+
+The PyTorch scorer runs on the chosen Device; the MLX scorer always uses the Apple GPU. Wanda and expert pruning
+score with PyTorch, so pick PyTorch there. The scores are the same recipe in both runtimes (block influence and
+angular distance), measured with the runtime's own numerics.
+### athanor.prune-criterion
+
+How the blocks to remove are chosen, and what the Blocks number means. All criteria never remove the final block
+before the output head: the papers find it is almost never redundant.
+
+#### Block influence
+
+ShortGPT's metric: for each block, one minus the mean cosine between its input and output over the calibration
+tokens. A block that barely changes the state scores near zero and is the safest to remove. Removes the n blocks
+with the lowest influence, anywhere in the stack.
+
+Typical: ShortGPT removes 10–25% of layers with small benchmark drops; its paper finds higher layers more redundant.
+Source: Men et al. 2024, arXiv:2403.03853.
+
+#### Angular distance · run
+
+Gromov et al.'s metric: the angular distance between the state before block ℓ and after block ℓ+n, on the final
+token, averaged over the calibration windows. The contiguous run of n blocks with the smallest distance is removed
+— the paper's principal algorithm.
+
+Typical: the paper's Figure 1: distances fall toward the deeper layers, so the chosen run usually sits there; the
+final layer always shows near-maximal distance.
+Source: Gromov et al. 2024, arXiv:2403.17887, eq. 7.
+
+#### Deepest · simple
+
+Removes the deepest n blocks above the final one, no scoring at all: the paper's simple heuristic, which needs a
+load of nothing but the weights. It performs near the similarity-informed run once healed.
+
+Source: Gromov et al. 2024, arXiv:2403.17887 §4.4.
+### athanor.prune-blocks
+
+How many blocks to remove. For Block influence, the n quietest; for Angular distance, the best run of n; for
+Deepest, the deepest n above the final block. Keep at least one block, and keep in mind the paper's numbers:
+small models tolerate less removal than large ones.
+
+Typical: 10–25% of layers for a first experiment; Gromov et al. hold MMLU flat to 40–50% removed on Llama-2 and to
+20–25% on Phi-2 and Qwen.
+Source: arXiv:2403.17887; arXiv:2403.03853.
+### athanor.prune-choose
+
+Exact block indexes to remove, overriding the criterion — for when you have seen the scores and want to pick the
+blocks yourself. Write them as indices and ranges: `4,7` or `10-14`. Run Score only first to see the per-block
+influence, then remove exactly what you choose.
+### athanor.prune-sparsity
+
+The share of each weight matrix that Wanda zeroes: 50% keeps the top half of every output row's
+|weight| × input-activation scores. The paper's headline setting is 50% unstructured; higher sparsity costs more
+perplexity, and 2:4 patterns need exactly half.
+
+Typical: LLaMA-2-7B at 50% unstructured: 5.12 → 6.42 WikiText-2 perplexity; magnitude pruning reaches 14.89 at the
+same sparsity.
+Source: Sun et al. 2023, arXiv:2306.11695 (Table, LLaMA-2).
+### athanor.prune-pattern
+
+The shape of the sparsity Wanda leaves behind. Unstructured keeps the best weights anywhere in each row; 2:4 keeps
+the two largest scores in each group of four consecutive input features, the pattern NVIDIA GPUs since Ampere
+accelerate in hardware (and the reason 2:4 matters for Colab). 2:4 is always exactly 50%.
+
+#### Unstructured
+#### 2:4
+
+The paper's 2:4 results cost more perplexity than unstructured at the same 50% (11.02 vs 6.42 on LLaMA-2-7B
+WikiText-2), but only 2:4 turns sparsity into faster, smaller computation on supported hardware.
+Source: Sun et al. 2023; PyTorch semi-structured sparsity.
+### athanor.prune-keep
+
+How many experts survive per layer after dropping the least-used ones. Usage is the router's softmax weight for the
+expert times the norm of the input it receives, summed over the calibration tokens and all layers (REAP). The same
+expert indexes are dropped in every layer, so the checkpoint stays loadable by every runtime. At least the model's
+experts-per-token must stay — the app refuses less.
+
+Typical: REAP's Qwen3-Coder keeps 103 of 128 experts (20% lighter) with benchmark scores equal or better on
+HumanEval and MBPP; at most half can usually go before quality falls.
+Source: Lasby et al. 2025, arXiv:2510.13999; cerebras/Qwen3-Coder-REAP-25B-A3B model card.
+### athanor.prune-calibration
+
+The text the scores are measured on: windows of general prose from the app's built-in corpus. More samples smooth
+the scores; the papers used large C4 slices (Wanda: 128 sequences of 2048 tokens; Gromov et al.: 10k samples for
+the distance plots). A few hundred tokens is enough for a first read on a small model.
+
+Typical: 4 samples of 128 tokens for a quick score; raise both for large models or when two blocks score nearly
+equally.
+Source: arXiv:2306.11695; arXiv:2403.17887.
+### athanor.prune-score-only
+
+Measure and show the scores without writing a checkpoint: the per-block influence, the angular distances, the
+expert usage or the sparsity report. Read the scores, then either run the prune as set or type your own blocks in
+Choose blocks. No model is written and nothing is registered in the library.

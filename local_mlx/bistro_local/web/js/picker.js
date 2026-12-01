@@ -3,7 +3,7 @@
 // Hugging Face Hub (searched with the Hub's own organisation: task, format, size, sort, and the model tree of
 // quantized versions, fine-tunes, adapters and merges), OpenRouter, and remote GPUs.
 // Load always runs the model the person picked; a model that may not fit gets a note naming the ways to lighten it.
-import { S, h, get, set, prop, api } from './core.js';
+import { S, h, get, set, prop, api, store } from './core.js';
 import { rpc } from './rpc.js';
 import { request } from './modules/common.js';
 import { bytes } from './dials.js';
@@ -448,10 +448,13 @@ export async function openPicker(at, { focus = true } = {}) {
       'quantize as it loads (MLX 4, 6 or 8-bit, NF4, HQQ and more, in Set up)',
       'keep some blocks resident and stream the rest from the SSD (Resident blocks)',
       'for mixture-of-experts models, keep only the busiest experts in memory (Expert slots)',
+      'prune the blocks, weights or experts that matter least, and heal (ATHANOR · Prune)',
     ];
     if ((t?.mlx || []).length || (t?.gguf || []).length) ways.push('or pick a ready-made build under Ready to run here');
     return h('div', { class: 'mxp-fitnote', 'data-note': 'frame.picker-fit', 'data-tiph': 'Fit' },
-      h('p', null, `${fitText}: ${item.fits?.basis || 'it may not fit in memory as stored.'} Load runs it as chosen. Ways to make it lighter: ${ways.join('; ')}.`));
+      h('p', null, `${fitText}: ${item.fits?.basis || 'it may not fit in memory as stored.'} Load runs it as chosen. Ways to make it lighter: ${ways.slice(0, -1).join('; ')}; ${ways.at(-1)}.`),
+      h('button', { type: 'button', class: 'mxp-btn', 'data-note': 'frame.picker-fit', 'data-tiph': 'Prune',
+        onclick: () => { store('athanor.prune-model', item.id); UI.openSection('athanor', 'prune'); } }, 'Prune it in ATHANOR'));
   }
 
   function renderDetail(item) {

@@ -612,6 +612,10 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
          GH + "pytorch/helion"),
         ("PyTorch 2 · torch.compile / Inductor & StaticCache", "compiled decode graphs (`mode='default'`, `StaticCache`) vs CUDAGraph tree mutation constraints",
          "https://pytorch.org/docs/stable/torch.compiler.html"),
+        ("DFlash MLX · bstnxbt", "MLX draft registry, block diffuser, target feature capture and GDN tape replay",
+         GH + "bstnxbt/dflash-mlx"),
+        ("Chen et al. · DFlash", "block diffusion for speculative decoding with parallel proposals",
+         "https://arxiv.org/abs/2602.06036"),
         ("DFlash / DFlash2 · Block Diffusion Speculative Drafting", "block-parallel target-hidden speculative drafting (`Qwen3-1.7B-DFlash2` and `Qwen3.5-0.8B-DSpark`) across CUDA arms",
          HF + "rasyosef/Qwen3-1.7B-DFlash2"),
         ("NeuroBrix: triton-ext (nbx/apple)", "AppleGPU Triton backend (`nbx_triton_apple` wheel and `metal_torch.mm` MPS stream bridge)",
@@ -623,3 +627,36 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
         ("Flash Linear Attention (fla-org/flash-linear-attention)", "Triton Gated DeltaNet recurrence and fused gated RMSNorm kernels (`kernels-community/fla`)",
          GH + "fla-org/flash-linear-attention"),
     ])]
+
+LOCAL_SOURCES.append(("◉ LOCAL · ATHANOR · PRUNING WITH HEALING", [
+    ("Gromov et al. 2024, The Unreasonable Ineffectiveness of the Deeper Layers",
+     "layer pruning by the angular distance d(x(ℓ), x(ℓ+n)) on the final token, the run of n layers minimizing it, the "
+     "simple remove-the-deepest heuristic, and QLoRA healing (rank 64, α = rank, dropout 0.05, FFN-only, C4, batch 16, "
+     "5000 steps, cosine, warm-up 100, peak LR 3e-4); MMLU flat until 40–50% removed (Llama-2), 35% (Mistral-7B), 25% "
+     "(Phi-2), 20% (Qwen)",
+     AX + "2403.17887"),
+    ("Men et al. 2024, ShortGPT", "Block Influence — 1 − mean cosine between a block's input and output — scores each "
+     "block's redundancy on calibration text; the lowest-influence blocks are removed",
+     AX + "2403.03853"),
+    ("Sun et al. 2023, Wanda", "pruning by |W|·‖X‖₂ per output row with no weight update; 128 calibration sequences of "
+     "2048 C4 tokens; 50% unstructured and 2:4 patterns; LLaMA-2-7B WikiText-2: 5.12 → 6.42 at 50% unstructured, 11.02 at 2:4",
+     AX + "2306.11695"),
+    ("locuslab/wanda", "the reference implementation whose masks, calibration protocol and 2:4 grouping the app follows",
+     GH + "locuslab/wanda"),
+    ("Lasby et al. 2025, REAP the Experts", "router-weighted expert activation pruning: each expert scored by its router "
+     "gate value times the input activation norm, dropped uniformly across layers; near-lossless at 20% on Qwen3-Coder, "
+     "at 50% on Qwen3-Coder-480B and Kimi-K2",
+     AX + "2510.13999"),
+    ("cerebras/Qwen3-Coder-REAP-25B-A3B", "the published REAP checkpoint (128 → 103 experts) whose reindexing, router "
+     "rewrite and config conventions the surgery follows",
+     HF + "cerebras/Qwen3-Coder-REAP-25B-A3B"),
+    ("Frantar & Alistarh 2023, SparseGPT", "one-shot second-order reconstruction pruning (open: listed as a stretch "
+     "target in the round brief)",
+     AX + "2301.00774"),
+    ("Ma et al. 2023, LLM-Pruner; Ashkboos et al. 2024, SliceGPT; An et al. 2024, FLAP",
+     "width / structured pruning with LoRA recovery, PCA rotation and fluctuation-based scoring (open: stretch targets)",
+     AX + "2305.11627"),
+    ("Muralidharan et al. 2024, Minitron", "width- and depth-pruning healed by distilling from the unpruned original "
+     "(open: offered where the original fits beside the student, or on Colab)",
+     AX + "2407.14679"),
+]))

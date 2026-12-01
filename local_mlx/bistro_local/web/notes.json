@@ -1623,6 +1623,91 @@
     "source": "Kit `merge/jobs.py` and `merge/probe.py`.",
     "options": {}
   },
+  "athanor.prune-blocks": {
+    "core": "How many blocks to remove. For Block influence, the n quietest; for Angular distance, the best run of n; for\nDeepest, the deepest n above the final block. Keep at least one block, and keep in mind the paper's numbers:\nsmall models tolerate less removal than large ones.",
+    "md": "20–25% on Phi-2 and Qwen.",
+    "typical": "10–25% of layers for a first experiment; Gromov et al. hold MMLU flat to 40–50% removed on Llama-2 and to",
+    "source": "arXiv:2403.17887; arXiv:2403.03853.",
+    "options": {}
+  },
+  "athanor.prune-calibration": {
+    "core": "The text the scores are measured on: windows of general prose from the app's built-in corpus. More samples smooth\nthe scores; the papers used large C4 slices (Wanda: 128 sequences of 2048 tokens; Gromov et al.: 10k samples for\nthe distance plots). A few hundred tokens is enough for a first read on a small model.",
+    "md": "equally.",
+    "typical": "4 samples of 128 tokens for a quick score; raise both for large models or when two blocks score nearly",
+    "source": "arXiv:2306.11695; arXiv:2403.17887.",
+    "options": {}
+  },
+  "athanor.prune-choose": {
+    "core": "Exact block indexes to remove, overriding the criterion — for when you have seen the scores and want to pick the\nblocks yourself. Write them as indices and ranges: `4,7` or `10-14`. Run Score only first to see the per-block\ninfluence, then remove exactly what you choose.",
+    "md": "Exact block indexes to remove, overriding the criterion — for when you have seen the scores and want to pick the\nblocks yourself. Write them as indices and ranges: `4,7` or `10-14`. Run Score only first to see the per-block\ninfluence, then remove exactly what you choose.",
+    "typical": "",
+    "source": "",
+    "options": {}
+  },
+  "athanor.prune-criterion": {
+    "core": "How the blocks to remove are chosen, and what the Blocks number means. All criteria never remove the final block\nbefore the output head: the papers find it is almost never redundant.",
+    "md": "How the blocks to remove are chosen, and what the Blocks number means. All criteria never remove the final block\nbefore the output head: the papers find it is almost never redundant.",
+    "typical": "",
+    "source": "",
+    "options": {
+      "Block influence": "ShortGPT's metric: for each block, one minus the mean cosine between its input and output over the calibration\ntokens. A block that barely changes the state scores near zero and is the safest to remove. Removes the n blocks\nwith the lowest influence, anywhere in the stack.\n\nTypical: ShortGPT removes 10–25% of layers with small benchmark drops; its paper finds higher layers more redundant.\nSource: Men et al. 2024, arXiv:2403.03853.",
+      "Angular distance · run": "Gromov et al.'s metric: the angular distance between the state before block ℓ and after block ℓ+n, on the final\ntoken, averaged over the calibration windows. The contiguous run of n blocks with the smallest distance is removed\n— the paper's principal algorithm.\n\nTypical: the paper's Figure 1: distances fall toward the deeper layers, so the chosen run usually sits there; the\nfinal layer always shows near-maximal distance.\nSource: Gromov et al. 2024, arXiv:2403.17887, eq. 7.",
+      "Deepest · simple": "Removes the deepest n blocks above the final one, no scoring at all: the paper's simple heuristic, which needs a\nload of nothing but the weights. It performs near the similarity-informed run once healed.\n\nSource: Gromov et al. 2024, arXiv:2403.17887 §4.4."
+    }
+  },
+  "athanor.prune-framework": {
+    "core": "Which runtime measures the scores. PyTorch and MLX models are the same files; this only chooses the loader.\nAutomatic uses the app's own choice for the checkpoint — MLX on Apple silicon when the weights are float and MLX\nknows the architecture, PyTorch otherwise. The saved checkpoint is plain safetensors either way, and BISTRO loads\nit with its own runtime choice.",
+    "md": "Which runtime measures the scores. PyTorch and MLX models are the same files; this only chooses the loader.\nAutomatic uses the app's own choice for the checkpoint — MLX on Apple silicon when the weights are float and MLX\nknows the architecture, PyTorch otherwise. The saved checkpoint is plain safetensors either way, and BISTRO loads\nit with its own runtime choice.",
+    "typical": "",
+    "source": "",
+    "options": {
+      "Automatic": "",
+      "PyTorch": "",
+      "MLX": "The PyTorch scorer runs on the chosen Device; the MLX scorer always uses the Apple GPU. Wanda and expert pruning\nscore with PyTorch, so pick PyTorch there. The scores are the same recipe in both runtimes (block influence and\nangular distance), measured with the runtime's own numerics."
+    }
+  },
+  "athanor.prune-keep": {
+    "core": "How many experts survive per layer after dropping the least-used ones. Usage is the router's softmax weight for the\nexpert times the norm of the input it receives, summed over the calibration tokens and all layers (REAP). The same\nexpert indexes are dropped in every layer, so the checkpoint stays loadable by every runtime. At least the model's\nexperts-per-token must stay — the app refuses less.",
+    "md": "HumanEval and MBPP; at most half can usually go before quality falls.",
+    "typical": "REAP's Qwen3-Coder keeps 103 of 128 experts (20% lighter) with benchmark scores equal or better on",
+    "source": "Lasby et al. 2025, arXiv:2510.13999; cerebras/Qwen3-Coder-REAP-25B-A3B model card.",
+    "options": {}
+  },
+  "athanor.prune-method": {
+    "core": "What the prune removes: whole blocks, individual weights, or mixture-of-experts experts. Pruning removes the parts\nof a model that contribute least, measured on calibration text, and then a short healing run restores most of the\nquality. Every method writes a new safetensors checkpoint into the library, which loads in BISTRO chat like any\nother model. Pick by what your model is and what you need: depth for almost any model, Wanda for the finest-grained\nsparsity, experts for MoE checkpoints.",
+    "md": "What the prune removes: whole blocks, individual weights, or mixture-of-experts experts. Pruning removes the parts\nof a model that contribute least, measured on calibration text, and then a short healing run restores most of the\nquality. Every method writes a new safetensors checkpoint into the library, which loads in BISTRO chat like any\nother model. Pick by what your model is and what you need: depth for almost any model, Wanda for the finest-grained\nsparsity, experts for MoE checkpoints.",
+    "typical": "",
+    "source": "",
+    "options": {
+      "Depth · drop blocks": "Removes the blocks that change the hidden state least. Score each block on calibration text, remove the quietest,\nthen heal with a short LoRA run. This is the classic layer-pruning recipe.\n\nTypical: MMLU accuracy stays flat until 40–50% of layers removed for Llama-2, 35% for Mistral-7B, 25% for Phi-2 and\n20% for Qwen, then falls to random; perplexity heals back near the original.\nSource: Gromov et al. 2024, arXiv:2403.17887 (angular distance + QLoRA healing); Men et al. 2024, arXiv:2403.03853 (block influence).",
+      "Wanda · sparse weights": "Zeros the smallest |W|·‖X‖₂ weights per output row, to a chosen sparsity or a 2:4 pattern, with no weight update.\nThe saved file keeps its size (the zeros are stored); the win comes from sparse runtimes and the headroom for\ncompressed formats.\n\nTypical: on LLaMA-2-7B, 50% unstructured costs about 1.3 perplexity on WikiText-2 (5.12 → 6.42); 2:4 costs more\n(11.02) but runs on hardware 2:4 kernels; 4:8 lands between (7.97).\nSource: Sun et al. 2023, arXiv:2306.11695 (ICLR 2024); numbers from the paper's LLaMA-2 table.",
+      "Experts · MoE": "Measures each expert's router-weighted use on calibration text, drops the least-used set in every layer, reindexes\nthe survivors and rewrites the router. REAP's published Qwen3-Coder checkpoint prunes 128 experts to 103 (20%\nlighter) near-losslessly.\n\nTypical: near-lossless at 20% expert pruning on Qwen3-Coder; the paper reports near-lossless code generation even\nat 50% on Qwen3-Coder-480B and Kimi-K2.\nSource: Lasby et al. 2025, arXiv:2510.13999 (REAP); cerebras/Qwen3-Coder-REAP-25B-A3B model card."
+    }
+  },
+  "athanor.prune-pattern": {
+    "core": "The shape of the sparsity Wanda leaves behind. Unstructured keeps the best weights anywhere in each row; 2:4 keeps\nthe two largest scores in each group of four consecutive input features, the pattern NVIDIA GPUs since Ampere\naccelerate in hardware (and the reason 2:4 matters for Colab). 2:4 is always exactly 50%.",
+    "md": "The shape of the sparsity Wanda leaves behind. Unstructured keeps the best weights anywhere in each row; 2:4 keeps\nthe two largest scores in each group of four consecutive input features, the pattern NVIDIA GPUs since Ampere\naccelerate in hardware (and the reason 2:4 matters for Colab). 2:4 is always exactly 50%.",
+    "typical": "",
+    "source": "",
+    "options": {
+      "Unstructured": "",
+      "2:4": "The paper's 2:4 results cost more perplexity than unstructured at the same 50% (11.02 vs 6.42 on LLaMA-2-7B\nWikiText-2), but only 2:4 turns sparsity into faster, smaller computation on supported hardware.\nSource: Sun et al. 2023; PyTorch semi-structured sparsity."
+    }
+  },
+  "athanor.prune-score-only": {
+    "core": "Measure and show the scores without writing a checkpoint: the per-block influence, the angular distances, the\nexpert usage or the sparsity report. Read the scores, then either run the prune as set or type your own blocks in\nChoose blocks. No model is written and nothing is registered in the library.",
+    "md": "Measure and show the scores without writing a checkpoint: the per-block influence, the angular distances, the\nexpert usage or the sparsity report. Read the scores, then either run the prune as set or type your own blocks in\nChoose blocks. No model is written and nothing is registered in the library.",
+    "typical": "",
+    "source": "",
+    "options": {}
+  },
+  "athanor.prune-sparsity": {
+    "core": "The share of each weight matrix that Wanda zeroes: 50% keeps the top half of every output row's\n|weight| × input-activation scores. The paper's headline setting is 50% unstructured; higher sparsity costs more\nperplexity, and 2:4 patterns need exactly half.",
+    "md": "same sparsity.",
+    "typical": "LLaMA-2-7B at 50% unstructured: 5.12 → 6.42 WikiText-2 perplexity; magnitude pruning reaches 14.89 at the",
+    "source": "Sun et al. 2023, arXiv:2306.11695 (Table, LLaMA-2).",
+    "options": {}
+  },
   "athanor.rounds": {
     "core": "How many write–edit–compare rounds the agent may take. Each round is one program, one full edited checkpoint and one\ncomparison pass, so the cost grows with the round count and the answer length. The agent can stop earlier with\n`VERDICT: done`; otherwise the best scored round is kept.",
     "md": "How many write–edit–compare rounds the agent may take. Each round is one program, one full edited checkpoint and one\ncomparison pass, so the cost grows with the round count and the answer length. The agent can stop earlier with\n`VERDICT: done`; otherwise the best scored round is kept.",
@@ -1631,7 +1716,7 @@
     "options": {}
   },
   "athanor.seed": {
-    "core": "Fixes MergeKit's random choices (DARE's coordinate masks, near-swap decisions and any method that samples). Blank\nlets MergeKit seed itself; two runs then differ. Keep the seed in the job manifest when a comparison must be\nrepeatable.",
+    "core": "Fixes MergeKit's random choices (DARE's coordinate masks, near-swap decisions and any method that samples) and the\npruning calibration's corpus windows. Blank lets MergeKit seed itself; two runs then differ. Keep the seed in the job\nmanifest when a comparison must be repeatable.",
     "md": "Methods that sample need a fixed seed for a fair comparison; methods that do not sample ignore it. The job manifest records the value, and two runs with different seeds are different experiments even when every other field matches.",
     "typical": "One fixed seed per comparison so a DARE or near-swap difference is not sampling noise.",
     "source": "Kit `merge/mk.py` and MergeKit `random_seed`.",
@@ -1878,7 +1963,7 @@
   },
   "bistro.colab-gpu": {
     "core": "The GPUs your Colab account can start right now, each with its memory and hourly price.",
-    "md": "The list comes from Colab itself, so it follows your tier: the free tier usually offers a T4; Pro adds the L4, A100 and H100 as available. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.",
+    "md": "A price marked \"about\" is an estimate: Colab bills in compute units ($10 buys 100) and publishes no rate table. Once you have run a machine on its own, the app reads the hourly rate your account was actually billed and shows that figure from then on, without the \"about\".\n\nThe list comes from Colab itself, so it follows your tier: the free tier usually offers a T4; Pro adds the L4, A100 and H100 as available. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.",
     "typical": "T4 · 15 GB for up to ~13B in 4-bit; L4 · 22.5 GB for 8B in FP8 with long context; H100 · 80 GB for 30–70B quantized.",
     "source": "Colab machine offers read through the colab CLI; NVIDIA T4, L4 and H100 datasheets.",
     "options": {}
@@ -2144,6 +2229,17 @@
     "source": "",
     "options": {}
   },
+  "bistro.deck-cuda-graphs": {
+    "core": "Records the GPU work of one decoding step once, then replays the recording on every later step.",
+    "md": "Without graphs, each generated token makes the CPU launch hundreds of small GPU kernels one by one. On a single chat, that launch overhead can take as long as the arithmetic itself. A CUDA graph captures the whole sequence of launches at load time, for each batch size the engine expects, and replays it with one call. Capture adds a few seconds to the load and a little GPU memory; on the T4 that served Qwen3-8B-AWQ here, capturing four decode sizes took 2 s and 0.04 GB. Applies to CUDA machines: a Colab or other Compute GPU, or a local NVIDIA card. Apple GPUs do not use it.",
+    "typical": "Decode graphs for chat; Off only to diagnose a model that misbehaves under capture.",
+    "source": "NVIDIA CUDA Programming Guide, \"CUDA Graphs\"; vLLM compilation config (`cudagraph_mode`).",
+    "options": {
+      "auto": "Capture the decoding steps (vLLM's `FULL_DECODE_ONLY`). Prefill, which processes the whole prompt at once and varies in shape, runs without a graph. This is the usual choice for chat and agents, where most of the time goes to decoding token by token.",
+      "full": "Capture decoding whole and prefill in pieces (`FULL_AND_PIECEWISE`). Covers more of the work, so long prompts and many short requests gain too, at the cost of a longer capture during load and more graph memory.",
+      "off": "Launch every kernel directly (eager). Slowest per token, but each step runs exactly as the model's code describes it, which makes this the reference when a captured run looks wrong."
+    }
+  },
   "bistro.deck-downloads": {
     "core": "Choose the disk for new source checkpoint downloads.",
     "md": "The library can open model files on either disk. During a first load, the loader verifies files against the repository manifest and retains the download according to your library settings. Internal storage is useful for models you load repeatedly or stream from disk. External storage frees internal space. Its connection sets the read limit. A 1.6 GB checkpoint, such as the stored Spark shown in the setup review, needs room for the staged files and any independent conversion.",
@@ -2194,6 +2290,13 @@
     "md": "Download counts come from the file transfer and verified manifest. Weight and conversion counts come from the active loader. A stage with no known total shows elapsed time and any observed count. Ready follows runtime setup and the resulting load receipt. Failed stages keep the engine’s reason in view.",
     "typical": "",
     "source": "",
+    "options": {}
+  },
+  "bistro.deck-max-batch": {
+    "core": "How many requests the engine serves at once, and the batch sizes its CUDA graphs are captured for.",
+    "md": "One chat uses a batch of one. A larger batch lets several conversations, agent branches or API calls decode together, sharing each read of the weights, so the total tokens per second across requests rises while each request's own speed stays close to what it would get alone. Each slot reserves room in the KV cache, and graphs are captured for 1, 2, 4, 8 and so on up to this number, so a larger value costs a little memory and load time. Applies to CUDA machines.",
+    "typical": "8 for one person with agents or parallel tools; 1–2 when GPU memory is tight; 16–32 when serving many API clients from a large GPU.",
+    "source": "vLLM engine arguments (`max_num_seqs`, `cudagraph_capture_sizes`).",
     "options": {}
   },
   "bistro.deck-model": {
@@ -3837,7 +3940,7 @@
   },
   "bistro.speculation-live": {
     "core": "Shows the method automatic chose for this model, its measured acceptance and speed, and why it stepped down.",
-    "md": "Automatic starts with the checkpoint's own MTP heads, a matched draft model or block drafter, self-speculation, or n-gram prompt lookup, in that order. Generation never waits for a better drafter: prompt lookup runs at once and the chosen method switches when the candidate is ready. Every reply records acceptance and decode speed against this machine's plain rate. A method that loses twice steps one rung down; lookup keeps a gate that stops drafting on stretches with no repetition. A verdict is kept per machine, runtime, repository and revision, so a later load starts where this one ended. A cache format that quantizes inside the turn runs plain decoding, because the verify pass would not quantize it the same way. Pin a method to override it; Off returns to plain decoding.",
+    "md": "On MLX, a registered DFlash draft takes first place. While it downloads, the next available method can answer. Other candidates include checkpoint MTP, a separate draft model, self-speculation and prompt lookup. The DFlash line reports tokens accepted out of tokens drafted. Tok/s measures how the draft, target and cache work together. Use Off to measure the plain rate under the same settings. After two measured losses, Automatic steps down for that hardware, runtime, revision and workload.",
     "typical": "Automatic; pin a method only to compare it.",
     "source": "[Leviathan et al.](https://arxiv.org/abs/2211.17192) · [Prompt lookup decoding](https://github.com/apoorvumang/prompt-lookup-decoding)",
     "options": {}
@@ -3848,7 +3951,7 @@
     "typical": "Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.",
     "source": "",
     "options": {
-      "auto": "Choose among checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.\n\nAutomatic can begin with lookup while a matching draft is prepared. It tracks accepted tokens and decode speed against plain generation and can step down after repeated losses. A saved result applies to the same revision, runtime and machine. Use Automatic across mixed workloads. Pin a method for a controlled experiment, or when a dedicated drafter consistently helps your own prompts.",
+      "auto": "Choose among DFlash, checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.\n\nOn MLX, Automatic starts with DFlash for a checkpoint that has a registered draft. The draft reads intermediate features from the target and proposes up to 15 more tokens beside the current one. The target checks the block in one pass. At temperature zero it checks token identity. With sampling it accepts a proposed token $d$ with probability $\\min(1,p(d)/q(d))$, where $p$ is the target’s sampling distribution and $q$ is the draft’s. After rejection it draws from the positive part of $p-q$. Temperature, sampling filters and the selected compatible KV format still apply.\n\nThe DFlash MLX project reports 53.80 → 182.87 tok/s for Qwen3.5-4B and 30.95 → 135.34 tok/s for Qwen3.5-9B at 1,024 generated tokens on a 64 GB Apple M5 Max. These are published greedy comparisons with stock MLX-LM. During chat, read accepted out of drafted alongside tok/s. A repeated loss against Off steps down for the same model revision, chip, memory, runtime version, sampling class and KV setup.\n\nWhile the draft downloads, the next available method can answer immediately. Use Off during a comparison with the same model, prompt, sampler and cache.\nSource: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Speculative decoding](https://arxiv.org/abs/2211.17192)",
       "off": "Run the loaded model one token at a time with no proposer or draft cache.\n\nUse Off to establish the target’s decode rate, to avoid extra draft memory, or when most proposed tokens are rejected. It also makes comparisons easier when you change weight or cache precision.",
       "prompt lookup": "Propose a continuation by finding a repeated token sequence in the prompt or reply.\n\nAn n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. The greedy outputs matched.",
       "draft model": "Use a smaller language model to propose tokens, then verify them against the target.\n\nThe draft needs its own weights and cache. A same-tokenizer pair avoids detokenizing and aligning text between models. Cross-tokenizer drafting is viable on compatible paths but adds work and can reject more at token boundaries. Pick the smallest draft that agrees on your workload. Lower memory and higher acceptance both matter, so a larger drafter can lose even if it guesses more tokens.",
@@ -3865,7 +3968,7 @@
     "typical": "Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.",
     "source": "",
     "options": {
-      "auto": "Choose among checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.\n\nAutomatic can begin with lookup while a matching draft is prepared. It tracks accepted tokens and decode speed against plain generation and can step down after repeated losses. A saved result applies to the same revision, runtime and machine. Use Automatic across mixed workloads. Pin a method for a controlled experiment, or when a dedicated drafter consistently helps your own prompts.",
+      "auto": "Choose among DFlash, checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.\n\nOn MLX, Automatic starts with DFlash for a checkpoint that has a registered draft. The draft reads intermediate features from the target and proposes up to 15 more tokens beside the current one. The target checks the block in one pass. At temperature zero it checks token identity. With sampling it accepts a proposed token $d$ with probability $\\min(1,p(d)/q(d))$, where $p$ is the target’s sampling distribution and $q$ is the draft’s. After rejection it draws from the positive part of $p-q$. Temperature, sampling filters and the selected compatible KV format still apply.\n\nThe DFlash MLX project reports 53.80 → 182.87 tok/s for Qwen3.5-4B and 30.95 → 135.34 tok/s for Qwen3.5-9B at 1,024 generated tokens on a 64 GB Apple M5 Max. These are published greedy comparisons with stock MLX-LM. During chat, read accepted out of drafted alongside tok/s. A repeated loss against Off steps down for the same model revision, chip, memory, runtime version, sampling class and KV setup.\n\nWhile the draft downloads, the next available method can answer immediately. Use Off during a comparison with the same model, prompt, sampler and cache.\nSource: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Speculative decoding](https://arxiv.org/abs/2211.17192)",
       "off": "Run the loaded model one token at a time with no proposer or draft cache.\n\nUse Off to establish the target’s decode rate, to avoid extra draft memory, or when most proposed tokens are rejected. It also makes comparisons easier when you change weight or cache precision.",
       "prompt lookup": "Propose a continuation by finding a repeated token sequence in the prompt or reply.\n\nAn n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. The greedy outputs matched.",
       "draft model": "Use a smaller language model to propose tokens, then verify them against the target.\n\nThe draft needs its own weights and cache. A same-tokenizer pair avoids detokenizing and aligning text between models. Cross-tokenizer drafting is viable on compatible paths but adds work and can reject more at token boundaries. Pick the smallest draft that agrees on your workload. Lower memory and higher acceptance both matter, so a larger drafter can lose even if it guesses more tokens.",

@@ -35,7 +35,10 @@ def _dir(job: str) -> Path:
 def validate(spec):
     if not isinstance(spec, dict): raise ValueError('A job spec must be an object')
     kind = spec.get('kind')
-    if kind not in ('edit', 'merge', 'agent'): raise ValueError('kind is edit, merge or agent')
+    if kind not in ('edit', 'merge', 'agent', 'prune'): raise ValueError('kind is edit, merge, agent or prune')
+    if kind == 'prune':
+        from ..prune.registry import validate as validate_prune
+        return validate_prune(spec)
     if not isinstance(spec.get('name'), str) or not spec['name'].strip(): raise ValueError('Name the output')
     if kind in ('edit', 'agent') and not isinstance(spec.get('base'), str): raise ValueError('Choose a base model')
     if kind in ('edit', 'agent') and not spec['base'].strip(): raise ValueError('Choose a base model')
@@ -196,13 +199,17 @@ def start(spec: dict) -> dict:
     from .. import workspace
     if workspace.runtime_state().get('status') == 'loaded':
         raise ValueError('Unload the Menu model before starting ATHANOR so comparison can load one model at a time')
-    out = _out(spec['name'])
-    if out.exists(): raise FileExistsError(f'{out} already exists; choose a new output name')
-    if out.with_name(out.name+'.partial').exists(): raise FileExistsError('An incomplete output already exists; choose a new name')
-    out.parent.mkdir(parents=True, exist_ok=True)
+    output = spec.get('kind') == 'prune' and spec.get('mode') in ('compare', 'score')
+    out = _out(spec['name']) if not output else None
+    if out is not None and out.exists(): raise FileExistsError(f'{out} already exists; choose a new output name')
+    if out is not None and out.with_name(out.name+'.partial').exists(): raise FileExistsError('An incomplete output already exists; choose a new name')
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
     job = time.strftime('%Y%m%d-%H%M%S') + '-' + spec['kind'] + '-' + uuid.uuid4().hex[:8]
-    reservation = out.with_name(out.name + '.reservation')
-    with reservation.open('x') as s: s.write(job)
+    reservation = None
+    if out is not None:
+        reservation = out.with_name(out.name + '.reservation')
+        with reservation.open('x') as s: s.write(job)
     d = ROOT / job
     try:
         d.mkdir(parents=True)
@@ -218,7 +225,7 @@ def start(spec: dict) -> dict:
         _PROCS[job] = p
         threading.Thread(target=_watch, args=(job,d,p), daemon=True).start()
     except BaseException:
-        reservation.unlink(missing_ok=True)
+        if reservation is not None: reservation.unlink(missing_ok=True)
         raise
     return {'job':job}
 
@@ -284,8 +291,9 @@ class Emit:
     def __call__(self, kind: str, **kw):
         if kind == 'artifact':
             from .. import workspace
+            extra = kw.pop('metadata', None) or {}
             entry = workspace.add(kw['path'], 'model', name=Path(kw['path']).name,
-                                  metadata={'athanor': {'job': Path(self.f.name).parent.name}})
+                                  metadata={'athanor': {'job': Path(self.f.name).parent.name}, **extra})
             kw['registered'] = entry['id']
         self.f.write(json.dumps({"t": time.time(), "kind": kind, **kw}, default=str) + "\n")
 
@@ -483,7 +491,11 @@ def main(d: str):
         emit('stage', text='waiting for the shared model lease')
         with _gpu_lease() as inode:
             if inode: (d/'gpu-lease').write_text(str(inode))
-            {"edit": run_edit, "merge": run_merge, "agent": run_agent}[spec["kind"]](spec, emit)
+            if spec["kind"] == "prune":
+                from ..prune.job import run as run_prune
+                run_prune(spec, emit)
+            else:
+                {"edit": run_edit, "merge": run_merge, "agent": run_agent}[spec["kind"]](spec, emit)
         emit("done", text="finished")
     except InterruptedError as e:
         emit('stopped', text=str(e))

@@ -44,8 +44,42 @@ def catalog(q, b):
             f.write_text(json.dumps({"version": ver, 'schema':2, "methods": methods}))
         else:
             methods = []
-        _CAT = {"mergekit": ver, "methods": methods, "ops": wsl.OPS, "presets": PRESETS}
+        _CAT = {"mergekit": ver, "methods": methods, "ops": wsl.OPS, "presets": PRESETS,
+                "prune": _prune_catalog()}
     return _CAT
+
+
+def _prune_catalog() -> dict:
+    """The prune registry plus the healing recipe, read once (host-safe: plain data)."""
+    try:
+        from ..prune import registry
+        return registry.catalog()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def prune_estimate(q, b):
+    """Sizes after each pruning method at the amounts given, and whether each result fits this machine."""
+    from ..prune import estimate
+    repo = _arg(q, b, "base").strip()
+    if not repo:
+        raise ValueError("Choose a base model")
+    p = _local(repo)
+    survey = estimate.survey(p) if p else estimate.survey_remote(repo)
+    args = {"depth_n": int(_arg(q, b, "depth_n", 6) or 6),
+            "wanda_sparsity": float(_arg(q, b, "wanda_sparsity", 0.5) or 0.5),
+            "depth_criterion": _arg(q, b, "depth_criterion", "block_influence")}
+    keep = _arg(q, b, "expert_keep", "")
+    if keep != "":
+        args["expert_keep"] = int(keep)
+    return estimate.estimate_from(survey, **args)
+
+
+def heal_data(q, b):
+    """The healing recipe's dataset: WikiText-2 raw fetched once (its standard non-gated stand-in for C4), with the
+    built-in corpus as the fallback. Returns the JSONL path the ATELIER draft should use as Data."""
+    from ..prune.corpus import healing_data
+    return {"data": str(healing_data(int(_arg(q, b, "rows", 3000) or 3000)))}
 
 
 def _map_remote(repo: str) -> dict:
@@ -185,3 +219,5 @@ PRESETS = [
 ]
 
 ROUTES = {f"/api/athanor/{fn.__name__}": fn for fn in (catalog, map, check, plan, start, job, history, stop)}
+ROUTES["/api/athanor/prune_estimate"] = prune_estimate
+ROUTES["/api/athanor/heal_data"] = heal_data
