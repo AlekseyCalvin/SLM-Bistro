@@ -46,6 +46,11 @@ def check_cancelled():
     rec = getattr(_LOCAL, "call", None)
     if rec and (rec["cancel"].is_set() or time.monotonic() >= rec["deadline"]):
         raise PermissionError("The person stopped this agent call, or its time limit expired")
+    if rec:
+        from .proxy_agent.core import SESSIONS
+        session = SESSIONS.items.get(rec["client"])
+        if session is not None and session.state == "paused":
+            raise PermissionError("The person paused this proxy session")
 
 
 def activity(text):
@@ -475,6 +480,149 @@ def presence():
     """The connected external agent and the loaded model's parameter count (unknown is null)."""
     from . import agent_link
     return agent_link.status()["presence"]
+
+
+@op("observe", "def find_action(module: str, name: str) -> dict: ...")
+def find_action(module, name):
+    """One exact discovered page callback and its complete labeled input schema, without a full catalog dump."""
+    from . import agent_link
+    schema = agent_link._schema()
+    cat = agent_link.catalog(module)
+    hits = [a for a in cat["actions"] if a.get("name") == name]
+    if not hits:
+        partial = [a for a in cat["actions"] if name.lower() in str(a.get("name") or "").lower()]
+        if len(partial) == 1:
+            hits = partial
+    if len(hits) != 1:
+        candidates = sorted({str(a.get("name")) for a in cat["actions"]})
+        raise ValueError(f"Choose one exact callback name in {module}; found {len(hits)}. Candidates: {', '.join(candidates[:80])}")
+    dep = next(d for d in schema["deps"] if d.get("id") == hits[0]["id"])
+    action = {"id": dep["id"], "name": dep.get("n"), "inputs": dep["in"], "outputs": dep["out"],
+              "targets": dep.get("tg", []), "level": agent_link.action_level(dep, schema)}
+    ids = [*dep["in"], *dep["out"], *(t for t, _ in dep.get("tg", []))]
+    controls = []
+    for cid in dict.fromkeys(ids):
+        try:
+            component = agent_link._safe_component(int(cid), schema)
+        except PermissionError:
+            continue
+        props = component.get("p") or {}
+        choices = props.get("choices")
+        row = {"id": int(cid), "type": component.get("t"), "label": props.get("label"),
+               "value": props.get("value"), "interactive": props.get("interactive", True),
+               "minimum": props.get("minimum"), "maximum": props.get("maximum")}
+        if choices is not None:
+            if len(choices) > 40:
+                row["choice_count"] = len(choices)
+            else:
+                row["choices"] = choices
+        controls.append(row)
+    return {"action": action, "controls": controls}
+
+
+@op("observe", "def proxy_status() -> dict: ...")
+def proxy_status():
+    """The current OpenRouter proxy session, staged actions, measurements and Course id."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.current(call["client"]).public()
+
+
+@op("operate", "def proxy_stage_action(module: str, callback: str, title: str, values: dict, objective: str = '', measures: list[str] | None = None) -> dict: ...")
+def proxy_stage_action(module, callback, title, values, objective="", measures=None):
+    """Resolve live control labels to one exact page action, then stage it for approval."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    if not isinstance(values, dict):
+        raise ValueError("values must be an object of live control labels and values")
+    found = find_action(module, callback)
+    input_ids = {int(i) for i in found["action"]["inputs"]}
+    inputs = {}
+    for label, value in values.items():
+        hits = [c for c in found["controls"] if c.get("id") in input_ids and c.get("label") == label]
+        if len(hits) != 1:
+            raise ValueError(f"Choose one exact live input label for {module}.{callback}: {label}")
+        inputs[str(hits[0]["id"])] = value
+    return SESSIONS.stage(SESSIONS.current(call["client"]), title,
+                          {"type": "action", "action_id": found["action"]["id"], "inputs": inputs},
+                          objective, measures)
+
+
+@op("operate", "def proxy_stage(title: str, action: dict, objective: str = '', measures: list[str] | None = None) -> dict: ...")
+def proxy_stage(title, action, objective="", measures=None):
+    """Record an exact experiment action in the selected Course and wait for the person's approval before execution."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.stage(SESSIONS.current(call["client"]), title, action, objective, measures)
+
+
+@op("operate", "def proxy_execute(action_id: str) -> dict: ...")
+def proxy_execute(action_id):
+    """Execute one approved staged action through its existing operator/page path; never bypasses the person's level."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.execute(SESSIONS.current(call["client"]), action_id)
+
+
+@op("observe", "def proxy_wait(id: str, seconds: float = 60) -> dict: ...")
+def proxy_wait(id, seconds=60):
+    """Wait for a training/eval job while remaining pauseable; returns its real status, never an invented result."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.wait(SESSIONS.current(call["client"]), id, seconds)
+
+
+@op("operate", "def proxy_stop_after(id: str, step: int = 2, seconds: float = 120) -> dict: ...")
+def proxy_stop_after(id, step=2, seconds=120):
+    """Watch a real training run to a metric step, then stage and execute its exact Stop action for approval."""
+    from .proxy_agent.core import SESSIONS
+    from .train import jobs as J
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    session = SESSIONS.current(call["client"])
+    threshold = int(step)
+    if threshold < 1:
+        raise ValueError("step must be at least 1")
+    end = time.monotonic() + max(0.0, min(float(seconds), 600.0))
+    while True:
+        check_cancelled()
+        got = J.get(str(id), 0, limit=400)
+        status = got["status"]
+        observed = max([int(e.get("step", 0)) for e in got.get("events") or []
+                        if e.get("kind") == "metric"] or [0])
+        if observed >= threshold or status.get("state") not in J.LIVE or time.monotonic() >= end:
+            break
+        time.sleep(0.25)
+    if status.get("state") not in J.LIVE:
+        return {"ok": True, "status": status.get("state"), "stopped": False, "observed_step": observed}
+    staged = SESSIONS.stage(session, f"Stop {id} after step {threshold}",
+                            {"type": "op", "name": "stop", "args": {"id": str(id)}},
+                            f"Training oversight: stop the live run after metric step {threshold}",
+                            ["stopped_state", "stopped_steps"])
+    return SESSIONS.execute(session, staged["id"])
+
+
+@op("operate", "def proxy_record(name: str, value, unit: str = '', context: dict | None = None) -> dict: ...")
+def proxy_record(name, value, unit="", context=None):
+    """Append one real objective measurement, with units and context, to the proxy Course."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.record(SESSIONS.current(call["client"]), name, value, unit, context)
+
+
+@op("operate", "def proxy_report(text: str, completed_steps: list[str] | None = None) -> dict: ...")
+def proxy_report(text, completed_steps=None):
+    """Append the final report only after every required completed step is named and all work is terminal."""
+    from .proxy_agent.core import SESSIONS
+    call = getattr(_LOCAL, "call", None)
+    if call is None: raise ValueError("No OpenRouter proxy session is active for this call")
+    return SESSIONS.report(SESSIONS.current(call["client"]), text, completed_steps)
 
 
 @op('observe', 'def athanor_catalog() -> dict: ...')
