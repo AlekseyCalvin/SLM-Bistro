@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import platform
 from queue import Empty, Queue
+import re
+from shutil import copyfile
 import signal
 import subprocess
 import sys
@@ -36,6 +39,15 @@ LOOP_FILES = (
 _LOOP_ARCH = "SenseNovaLoopForConditionalGeneration"
 _VISION_IGNORE = ["*.visual.*", "visual.*", "*.vision_tower.*", "vision_tower.*",
                   "*.vision_model.*", "vision_model.*", "*.multi_modal_projector.*", "multi_modal_projector.*"]
+_VLLM_SPEC_MODES = frozenset(("", "off", "auto", "prompt lookup", "ngram", "mtp", "eagle", "draft model", "dflash"))
+FATURING_WHEELS = {
+    (3, 12): ("https://github.com/AlekseyCalvin/FATuring_v2_bistro/releases/download/"
+              "Flash_attn_turing_V2.3.2_linux_cu130_torch2.14/"
+              "flash_attn_turing-2.3.2%2Btorch214.cu130-cp312-cp312-linux_x86_64.whl"),
+    (3, 13): ("https://github.com/AlekseyCalvin/FATuring_v2_bistro/releases/download/"
+              "Flash_attn_turing_V2.3.2_linux_cu130_torch2.14/"
+              "flash_attn_turing-2.3.2%2Btorch214.cu130-cp313-cp313-linux_x86_64.whl"),
+}
 
 
 class Unsupported(ValueError):
@@ -44,17 +56,68 @@ class Unsupported(ValueError):
 
 def eligible(spec):
     kv = spec.kv
-    return (spec.backend == "torch-cuda" and spec.precision in ("keep", "auto", "bf16", "fp16", "float16", "bfloat16")
+    spec_mode = str((spec.speculative or {}).get("mode") or "off").strip().lower()
+    return (spec.backend == "torch-cuda"
+            and spec.precision in ("keep", "auto", "bf16", "fp16", "float16", "bfloat16", "fp8")
             and not spec.compile and not spec.adapters and not spec.gguf_file and spec.kernel_policy == "builtin"
-            and spec.attention in ("auto", "sdpa")
-            and (spec.speculative or {}).get("mode", "off") == "off"
+            and spec.attention in ("auto", "sdpa", "faturing", "triton", "flash_attention_2", "flash_attention_3")
+            and spec_mode in _VLLM_SPEC_MODES
             and not any(spec.offload.get(k) for k in ("enabled", "expert", "resident_layers"))
-            and kv.get("format", "full") in ("full", "auto", "fp8")
+            and kv.get("format", "full") in ("full", "auto", "fp8", "torch-fp8")
             and not any(kv.get(k) for k in ("window", "host_offload", "resident_tokens", "disk")))
 
 
+def _mtp_layers(config):
+    return int(config.get("num_nextn_predict_layers")
+               or (config.get("text_config") or {}).get("num_nextn_predict_layers") or 0)
+
+
+def _resolve_speculative(spec, config, loop, study):
+    if loop:
+        return None
+    if study.get("speculative"):
+        return dict(study["speculative"])
+    raw = spec.speculative or {}
+    mode = str(raw.get("mode") or "off").strip().lower()
+    if mode in ("", "off"):
+        return None
+    repo = str(raw.get("repo") or "").strip()
+    tokens = max(1, min(8, int(raw.get("tokens") or 4)))
+    mtp_n = _mtp_layers(config)
+    if mode == "auto":
+        if mtp_n > 0:
+            return {"method": "mtp", "num_speculative_tokens": min(tokens, mtp_n)}
+        return {"method": "ngram", "num_speculative_tokens": min(tokens, 4), "prompt_lookup_max": 4}
+    if mode in ("prompt lookup", "ngram"):
+        return {"method": "ngram", "num_speculative_tokens": tokens, "prompt_lookup_max": 4}
+    if mode == "mtp":
+        out = {"method": "mtp", "num_speculative_tokens": min(tokens, mtp_n or 2)}
+        if repo:
+            out["model"] = repo
+        return out
+    if mode == "eagle":
+        if not repo:
+            return {"method": "ngram", "num_speculative_tokens": min(tokens, 4), "prompt_lookup_max": 4}
+        method = "eagle3" if "eagle3" in repo.lower() else "eagle"
+        return {"method": method, "model": repo, "num_speculative_tokens": tokens}
+    if mode == "dflash" and repo:
+        return {"method": "dflash", "model": repo, "num_speculative_tokens": tokens}
+    if mode == "draft model" and repo:
+        low = repo.lower()
+        method = "eagle3" if "eagle3" in low else "eagle" if "eagle" in low else "dflash" if "dflash" in low else "draft_model"
+        return {"method": method, "model": repo, "num_speculative_tokens": tokens}
+    return None
+
+
+def _batch_sizes(max_batch):
+    sizes = [n for n in (1, 2, 4, 8, 16, 32) if n <= max_batch]
+    if max_batch not in sizes:
+        sizes.append(max_batch)
+    return sorted(sizes)
+
+
 def engine_options(spec, config, capability, *, study=None):
-    """Resolve the effective GPU path from architecture and serialized weight format."""
+    """Resolve the effective GPU path from architecture, deck settings and serialized weight format."""
     study = study or {}
     arch = config.get("architectures") or []
     loop = _LOOP_ARCH in arch
@@ -62,30 +125,34 @@ def engine_options(spec, config, capability, *, study=None):
         raise Unsupported("SenseNova-Loop FP8 requires an SM89 or newer GPU")
     checkpoint = config.get("quantization_config") or {}
     cmethod = checkpoint.get("quant_method")
-    dtype = {"bf16": "bfloat16", "fp16": "float16"}.get(spec.precision, spec.precision)
+    explicit_fp8 = spec.precision == "fp8"
+    if explicit_fp8 and capability < (8, 9):
+        raise Unsupported("FP8 weights require an L4 / SM89 or newer GPU")
+    dtype = {"bf16": "bfloat16", "fp16": "float16", "fp8": "bfloat16"}.get(spec.precision, spec.precision)
     if dtype in ("keep", "auto"):
         dtype = "float16" if capability < (8, 0) else "bfloat16"
     if capability < (8, 0) and dtype == "bfloat16":
         raise Unsupported("This GPU does not support BF16")
+    max_batch = max(1, min(32, int(getattr(spec, "max_batch", 8) or 8)))
+    batches = _batch_sizes(max_batch)
+    cuda_graphs = str(getattr(spec, "cuda_graphs", "auto") or "auto").strip().lower()
+    graph_mode = "FULL_AND_PIECEWISE" if cuda_graphs == "full" else "FULL_DECODE_ONLY"
     options = dict(model=spec.repo, revision=spec.revision or None, trust_remote_code=spec.trust_remote_code,
                    dtype=dtype, load_format="safetensors", safetensors_load_strategy="lazy",
                    max_model_len=-1, gpu_memory_utilization=.90,
                    enable_chunked_prefill=True, enable_prefix_caching=bool(spec.kv.get("reuse", True)),
-                   max_num_seqs=8, max_num_batched_tokens=2048,
-                   compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
-                                       "cudagraph_capture_sizes": [1, 2, 4, 8]},
+                   max_num_seqs=max_batch, max_num_batched_tokens=max(2048, max_batch * 256),
+                   compilation_config={"mode": 0, "cudagraph_mode": graph_mode,
+                                       "cudagraph_capture_sizes": list(batches)},
                    generation_config="vllm", disable_log_stats=True)
-    # A new FP8 KV format is a separate candidate with its own decode oracle.
-    # The study override is accessible only to the VM-side test driver.
-    if study.get("kv_fp8"):
+    want_fp8_kv = bool(study.get("kv_fp8") or spec.kv.get("format") in ("fp8", "torch-fp8"))
+    if want_fp8_kv:
         if capability < (8, 9):
-            raise Unsupported("The FP8 KV trial requires SM89 or newer")
+            raise Unsupported("FP8 KV cache requires an L4 / SM89 or newer GPU")
         options.update(kv_cache_dtype="fp8_e4m3", attention_backend="TRITON_ATTN")
-    elif spec.kv.get("format") == "fp8":
-        raise Unsupported("FP8 KV has no approved alignment receipt for this load")
     if loop or capability < (8, 0):
         options["attention_backend"] = "TRITON_ATTN"
-    if study.get("triton_attention"):
+    if study.get("triton_attention") or spec.attention == "triton":
         options["attention_backend"] = "TRITON_ATTN"
     if arch == ["Qwen3_5ForConditionalGeneration"] or loop:
         options["language_model_only"] = True
@@ -95,7 +162,9 @@ def engine_options(spec, config, capability, *, study=None):
         options["kernel_config"] = {"linear_backend_per_quant": {"w8a16_fp8": "marlin"}}
     elif cmethod == "compressed-tensors" and capability == (8, 9):
         options["kernel_config"] = {"linear_backend_per_quant": {"fp8_w8a8": "cutlass"}}
-    if not checkpoint and capability >= (8, 9) and dtype in ("float16", "bfloat16"):
+    want_online_fp8 = (not checkpoint and capability >= (8, 9) and not study.get("reference")
+                       and (explicit_fp8 or spec.precision in ("keep", "auto")))
+    if want_online_fp8:
         # Per-channel weight scales with dynamic per-token activations (llm-compressor's FP8_DYNAMIC):
         # closer to BF16 than one scale per tensor, on the same CUTLASS sm89 GEMM.
         options["quantization"] = "fp8_per_channel"
@@ -112,12 +181,22 @@ def engine_options(spec, config, capability, *, study=None):
         options["max_logprobs"] = -1
     if study.get("trace"):
         options["enable_trace_replay"] = True
-    if study.get("speculative") and not loop:
-        options["speculative_config"] = study["speculative"]
-    if study.get("eager"):
+    spec_cfg = _resolve_speculative(spec, config, loop, study)
+    if spec_cfg:
+        options["speculative_config"] = spec_cfg
+    if study.get("minimal_graphs"):
+        _decode_graph_sizes(options, (1, options["max_num_seqs"]))
+    elif spec_cfg and cuda_graphs != "off" and not study.get("eager"):
+        _decode_graph_sizes(options, batches)
+    if study.get("eager") or cuda_graphs == "off":
         options["enforce_eager"] = True
         options["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
     return options
+
+
+def _decode_graph_sizes(options, batches):
+    width = 1 + options.get("speculative_config", {}).get("num_speculative_tokens", 0)
+    options["compilation_config"]["cudagraph_capture_sizes"] = [n * width for n in batches]
 
 
 def _pip(*args):
@@ -147,26 +226,125 @@ def _wheel_dependencies(package_dir):
         if not version or not req.specifier.contains(version, prereleases=True):
             req.marker = None
             missing.append(str(req))
+    installed = []
     if missing:
         with tempfile.TemporaryDirectory(prefix="bistro-vllm-deps-") as directory:
             constraints = Path(directory) / "hold.txt"
+            report = Path(directory) / "installed.json"
             constraints.write_text("".join(f"{k}=={v}\n" for k, v in hold.items()))
-            _pip("install", "-q", "--only-binary=:all:", "-c", str(constraints), *missing)
+            _pip("install", "-q", "--only-binary=:all:", "-c", str(constraints), "--report", str(report), *missing)
+            installed = [row["metadata"]["name"] for row in json.loads(report.read_text())["install"]]
     # Packages such as nvidia-cutlass-dsl become importable through .pth files, which Python reads only at
     # start-up. Process them now so this worker and the engine processes it forks can import them.
     import site
     for directory in site.getsitepackages():
         site.addsitedir(directory)
+    return installed
 
 
-def _prepare(root, loop, mtp_fused=False):
+_ENV_MANIFEST = "bistro-vllm-environment.json"
+_ENV_DEPS = ".bistro-dependencies.json"
+PUBLISHED_ENV_REVISION = None
+
+
+def _environment_key(runtime, mtp_fused):
+    from ..remote_env import BASE as packages, CORE, package_version
+
+    versions = {name: package_version(name) for name in (*CORE, *packages, "triton", "hf-xet",
+                                                          "nvidia-cuda-runtime-cu13")}
+    fields = [1, runtime, WHEEL, mtp_fused, sys.version.split()[0], platform.machine(),
+              platform.libc_ver(), versions]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _restore_environment(source, dest, key):
+    with tarfile.open(source, "r:gz") as archive:
+        header = archive.next()
+        if not header or header.name != _ENV_MANIFEST or not header.isfile() or header.size > 4096:
+            raise ValueError("Invalid vLLM environment manifest")
+        if json.load(archive.extractfile(header)) != {"key": key}:
+            return False
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            stage = Path(tmp) / "site"
+            stage.mkdir()
+            # Use next() to start just after the header. Do not allow symlinks, links or devices.
+            while item := archive.next():
+                path = Path(item.name)
+                if not item.isfile() or not path.parts or path.is_absolute() or ".." in path.parts:
+                    raise ValueError("Invalid file in vLLM environment")
+                archive.extract(item, stage, filter="data")
+            if not (stage / "vllm" / "__init__.py").is_file():
+                raise ValueError("The environment does not contain vLLM")
+            (stage / ".bistro-prebuilt").touch()
+            stage.rename(dest)
+    return True
+
+
+def _pack_environment(dest, source, key):
+    from importlib import metadata
+
+    files = {p.relative_to(source): p for p in source.rglob("*")
+             if p.is_file() and "__pycache__" not in p.parts and p.name != _ENV_DEPS}
+    for name in json.loads((source / _ENV_DEPS).read_text())["packages"]:
+        dist = metadata.distribution(name)
+        for item in dist.files or ():
+            path = dist.locate_file(item)
+            if item.parts and not item.is_absolute() and ".." not in item.parts and "__pycache__" not in item.parts:
+                if path.is_file():
+                    files.setdefault(Path(item), path)
+    with tarfile.open(dest, "w:gz", compresslevel=1, dereference=True) as archive:
+        raw = json.dumps({"key": key}).encode()
+        header = tarfile.TarInfo(_ENV_MANIFEST)
+        header.size = len(raw)
+        archive.addfile(header, io.BytesIO(raw))
+        for name, source_path in sorted(files.items()):
+            archive.add(source_path, arcname=name.as_posix(), recursive=False)
+    with dest.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return dict(key=key, archive_bytes=dest.stat().st_size, sha256=digest)
+
+
+def _published_file(name, revision):
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+
+    try:
+        return Path(hf_hub_download(PUBLISHED_TRITON[0], name, revision=revision))
+    except (HfHubHTTPError, LocalEntryNotFoundError):
+        return None
+
+
+def _registered_environment(root, dest, key, published):
+    name = f"environment-{key}.tgz"
+    sources = (("carried", root.parent / f"in-{name}"), ("published", None))
+    for origin, source in sources:
+        if source is None:
+            if not (published and PUBLISHED_ENV_REVISION):
+                continue
+            source = _published_file(name, PUBLISHED_ENV_REVISION)
+        if source is not None and source.is_file():
+            try:
+                if _restore_environment(source, dest, key):
+                    return origin
+            except (OSError, ValueError, tarfile.TarError):
+                continue
+    return None
+
+
+def _prepare(root, loop, mtp_fused=False, *, prebuilt=False):
     from importlib import invalidate_caches
+    import site
     from urllib.request import urlopen
 
+    runtime = LOOP if loop else BASE
+    key = _environment_key(runtime, mtp_fused)
     suffix = "-mtp-fused" if mtp_fused else ""
-    dest = root / ((LOOP if loop else BASE) + suffix)
+    dest = root / (runtime + suffix)
+    origin = "session"
     if not dest.is_dir():
         root.mkdir(parents=True, exist_ok=True)
+        origin = _registered_environment(root, dest, key, prebuilt) or "wheels"
+    if not dest.is_dir():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             stage = Path(tmp) / "site"
             _pip("install", "-q", "--no-deps", "--only-binary=:all:", "--target", str(stage), WHEEL)
@@ -189,14 +367,34 @@ def _prepare(root, loop, mtp_fused=False):
                     "            from bistro_mtp_input import vllm_predictor_input\n"
                     "            hidden_states = vllm_predictor_input(self, inputs_embeds, hidden_states)"))
             stage.rename(dest)
-    _wheel_dependencies(dest)
-    sys.path.insert(0, str(dest))
-    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(dest), os.environ.get("PYTHONPATH"))))
+    if not (dest / ".bistro-prebuilt").exists():
+        deps = dest / _ENV_DEPS
+        installed = _wheel_dependencies(dest)
+        if deps.is_file():
+            manifest = json.loads(deps.read_text())
+            key = manifest["key"]
+            installed = sorted(set(manifest["packages"]) | set(installed))
+        deps.write_text(json.dumps(dict(key=key, packages=installed)))
+    layer_paths = [str(dest)]
+    if not (dest / ".bistro-prebuilt").exists():
+        origin = origin if origin != "session" else "session-wheels"
+    else:
+        origin = origin if origin != "session" else "session-prebuilt"
+        before = set(sys.path)
+        site.addsitedir(str(dest))
+        layer_paths.extend(p for p in sys.path if p not in before and p != str(dest))
+    sys.path[:0] = layer_paths
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (*layer_paths, os.environ.get("PYTHONPATH"))))
     invalidate_caches()
-    return LOOP if loop else BASE
+    return runtime, dict(key=key, origin=origin, directory=dest.name)
 
 
-_PLUGIN_FLAGS = ("BISTRO_VLLM_TURING_QUANT", "BISTRO_VLLM_FATURING", "BISTRO_VLLM_C_NORM", "BISTRO_VLLM_MTP_SHARED_VOCAB")
+_PLUGIN_FLAGS = (
+    "BISTRO_VLLM_TURING_QUANT", "BISTRO_VLLM_FATURING", "BISTRO_VLLM_C_NORM",
+    "BISTRO_VLLM_MTP_SHARED_VOCAB", "BISTRO_VLLM_LOOP_SHARED_WEIGHTS",
+)
+_TRITON_AUDIT = "BISTRO_VLLM_TRITON_AUDIT"
+_NGRAM_CACHE = "BISTRO_VLLM_NGRAM_CACHE"
 # FlashInfer publishes prebuilt JIT modules for these GPUs only (flashinfer-jit-cache 0.7.2.post1's
 # _provider_requirements.txt: sm80, sm89, sm90a, sm100a, sm103a, sm120f).
 _FLASHINFER_ARCH = {(8, 0): "sm80", (8, 9): "sm89", (9, 0): "sm90a"}
@@ -254,6 +452,123 @@ def _mtp_shared_vocab():
         mtp._bistro_shared_vocab = True
 
 
+def _loop_shared_weights():
+    """Avoid allocating duplicate GPU copies of looped SenseNova-Loop layers during init.
+
+    SenseNova-Loop-9B unrolls 32 physical layers into 56 virtual execution layers (24 repeated).
+    Upstream `SenseNovaLoopModel.__init__` allocates all 56 layers in GPU memory before
+    `process_weights_after_loading` aliases them, which spikes ~28 GiB in BF16 and OOMs an L4
+    (22.03 GiB) inside `initialize_model` (`/private/tmp/bistro-C-l4-loop.json`).
+    We construct only the first execution of each physical layer on the target device, place
+    repeated executions on the `meta` device with their `quant_method` deferred, load weights
+    once per physical layer (while reporting repeated names for strict weight tracking), and
+    alias parameters, buffers and post-processed quant state in `share_loop_parameters()`.
+    """
+    import itertools
+    import torch
+    from vllm.model_executor.models import sensenova_loop as sl
+
+    if getattr(sl, "_bistro_loop_shared_weights", False):
+        return
+
+    orig_init = sl.SenseNovaLoopModel.__init__
+    orig_load = sl.SenseNovaLoopForConditionalGeneration.load_weights
+
+    def patched_init(self, *, vllm_config, prefix: str = "") -> None:
+        orig_layer_cls = sl.SenseNovaLoopDecoderLayer
+        physical_indices = list(vllm_config.model_config.hf_text_config.loop_physical_indices)
+        seen: set[int] = set()
+        cursor = [0]
+
+        def build_layer(vc, layer_type, layer_prefix):
+            idx = cursor[0]
+            cursor[0] += 1
+            physical = physical_indices[idx]
+            if physical not in seen:
+                seen.add(physical)
+                return orig_layer_cls(vc, layer_type, layer_prefix)
+            with torch.device("meta"):
+                layer = orig_layer_cls(vc, layer_type, layer_prefix)
+            for sub in layer.modules():
+                qm = getattr(sub, "quant_method", None)
+                if qm is not None:
+                    sub._bistro_loop_quant_method = qm
+                    sub.quant_method = None
+            return layer
+
+        sl.SenseNovaLoopDecoderLayer = build_layer
+        try:
+            orig_init(self, vllm_config=vllm_config, prefix=prefix)
+        finally:
+            sl.SenseNovaLoopDecoderLayer = orig_layer_cls
+
+    def patched_share(self) -> None:
+        first: dict[int, torch.nn.Module] = {}
+        for physical, layer in zip(self.config.loop_physical_indices, self.layers):
+            if physical not in first:
+                first[physical] = layer
+                continue
+            src_root = first[physical]
+            for sub_name, src_sub in src_root.named_modules():
+                dst_sub = layer.get_submodule(sub_name) if sub_name else layer
+                if hasattr(dst_sub, "_bistro_loop_quant_method"):
+                    dst_sub.quant_method = getattr(src_sub, "quant_method", dst_sub._bistro_loop_quant_method)
+                    delattr(dst_sub, "_bistro_loop_quant_method")
+                for pname, param in list(src_sub._parameters.items()):
+                    dst_sub._parameters[pname] = param
+                for bname, buf in list(src_sub._buffers.items()):
+                    dst_sub._buffers[bname] = buf
+                for attr, val in list(src_sub.__dict__.items()):
+                    if attr.startswith("_"):
+                        continue
+                    cur = dst_sub.__dict__.get(attr)
+                    if isinstance(cur, torch.Tensor) and cur.is_meta:
+                        dst_sub.__dict__[attr] = val
+                    elif attr not in dst_sub.__dict__ and isinstance(val, torch.Tensor):
+                        dst_sub.__dict__[attr] = val
+        leftover = [n for n, t in itertools.chain(self.layers.named_parameters(), self.layers.named_buffers())
+                    if getattr(t, "is_meta", False)]
+        if leftover:
+            raise RuntimeError(f"SenseNova-Loop share_loop_parameters left meta tensors: {leftover[:6]}")
+
+    def patched_load_weights(self, weights):
+        destinations: dict[int, list[int]] = {}
+        for execution, physical in enumerate(self.config.loop_physical_indices):
+            destinations.setdefault(physical, []).append(execution)
+        first_to_dups = {execs[0]: execs[1:] for execs in destinations.values() if len(execs) > 1}
+
+        def primary_weights():
+            for name, weight in weights:
+                name = name.replace("model.language_model.", "model.", 1)
+                if name == "model.loop_gate.logits":
+                    continue
+                if name.startswith(("model.visual.", "visual.", "mtp.")):
+                    continue
+                if name.startswith("model.layers."):
+                    _, _, index, suffix = name.split(".", 3)
+                    yield f"model.layers.{destinations[int(index)][0]}.{suffix}", weight
+                else:
+                    yield name, weight
+
+        loaded = sl.AutoWeightsLoader(self).load_weights(primary_weights())
+        if loaded is not None:
+            extras = set()
+            for item in loaded:
+                if item.startswith("model.layers."):
+                    parts = item.split(".", 3)
+                    if len(parts) == 4 and parts[2].isdigit():
+                        for dup in first_to_dups.get(int(parts[2]), ()):
+                            extras.add(f"model.layers.{dup}.{parts[3]}")
+            loaded.update(extras)
+        return loaded
+
+    sl.SenseNovaLoopModel.__init__ = patched_init
+    sl.SenseNovaLoopModel.share_loop_parameters = patched_share
+    sl.SenseNovaLoopForConditionalGeneration.load_weights = patched_load_weights
+    sl._bistro_loop_shared_weights = True
+    sl._bistro_orig_load_weights = orig_load
+
+
 def _flashinfer_cache(capability, torch):
     """Install FlashInfer's prebuilt modules for this GPU; False where FlashInfer publishes none."""
     from ..remote_env import package_version
@@ -291,10 +606,19 @@ def _plugin_entry(root):
 
 def _load_plugins():
     """Entry point for the frontend, registry subprocess and GPU worker."""
+    if os.environ.get(_TRITON_AUDIT):
+        _audit_triton(Path(os.environ[_TRITON_AUDIT]))
+    if os.environ.get(_NGRAM_CACHE):
+        from vllm.v1.spec_decode import ngram_proposer
+
+        _cache_ngram(ngram_proposer.batch_propose_numba,
+                     ngram_proposer._find_longest_matched_ngram_and_propose_tokens)
     if os.environ.get("BISTRO_VLLM_C_NORM"):
         _vllm_c_norm()
     if os.environ.get("BISTRO_VLLM_MTP_SHARED_VOCAB"):
         _mtp_shared_vocab()
+    if os.environ.get("BISTRO_VLLM_LOOP_SHARED_WEIGHTS"):
+        _loop_shared_weights()
     if os.environ.get("BISTRO_VLLM_TURING_QUANT"):
         from bistro_fp8_w8a16_turing.vllm_adapter import register
 
@@ -305,19 +629,41 @@ def _load_plugins():
         register_vllm()
 
 
-def _enable_turing_plugins(root, study, options):
-    wheel = study.get("faturing")
+def _enable_turing_plugins(root, spec, study, options, out=None):
+    import importlib.util
+
+    explicit_wheel = study.get("faturing")
+    want_default = (not explicit_wheel and spec.attention in ("auto", "faturing")
+                    and not study.get("triton_attention") and not study.get("reference"))
+    wheel = explicit_wheel or (FATURING_WHEELS.get(sys.version_info[:2]) if want_default else None)
+    faturing_active = False
     if wheel:
         if not wheel.startswith("https://github.com/AlekseyCalvin/FATuring_v2_bistro/releases/download/") or not wheel.endswith(".whl"):
             raise ValueError("Use the prebuilt FATuring release wheel")
-        _pip("install", "-q", "--no-deps", "--only-binary=:all:", wheel)
-        os.environ["BISTRO_VLLM_FATURING"] = "1"
-        from bistro_faturing import register_vllm
+        try:
+            if explicit_wheel or importlib.util.find_spec("flash_attn_turing") is None:
+                if out is not None:
+                    _write(out, "activity", {"text": "Installing prebuilt FATuring FlashAttention wheel for T4", "stage": "setup"})
+                _pip("install", "-q", "--no-deps", "--only-binary=:all:", wheel)
+            os.environ["BISTRO_VLLM_FATURING"] = "1"
+            from bistro_faturing import register_vllm
 
-        options["attention_backend"] = register_vllm()
+            options["attention_backend"] = register_vllm()
+            faturing_active = True
+        except Exception as exc:
+            os.environ.pop("BISTRO_VLLM_FATURING", None)
+            if explicit_wheel or spec.attention == "faturing":
+                raise
+            if out is not None:
+                _write(out, "activity", {"text": f"FATuring unavailable ({type(exc).__name__}); using Triton attention", "stage": "setup"})
+    else:
+        os.environ.pop("BISTRO_VLLM_FATURING", None)
     if study.get("turing_w8a16"):
         os.environ["BISTRO_VLLM_TURING_QUANT"] = "1"
         options.pop("kernel_config", None)  # The compressed-tensors scheme forces its kernel.
+    else:
+        os.environ.pop("BISTRO_VLLM_TURING_QUANT", None)
+    return faturing_active
 
 
 def _ornith_mtp(root):
@@ -350,41 +696,160 @@ def _ornith_mtp(root):
 
 # Prebuilt Triton caches for the loads we publish, so a person's first session skips the JIT.
 # One archive per cache key, built by a plain app-equivalent load (`tests/remote/s1_vllm.py --save-triton`).
-PUBLISHED_TRITON = ("AlekseyCalvin/bistro-vllm-triton", "fea7b13dab107ac36bb883b900d06b019895718b")
+PUBLISHED_TRITON = ("AlekseyCalvin/bistro-vllm-triton", "b6e1b4907761cbacdd200feab45d6b4871f22c0e")
 
 
-def _triton_cache(root, runtime, capability, torch, options, repo, revision):
+def _triton_group_paths(group):
+    children = json.loads(group.read_text())["child_paths"]
+    if not isinstance(children, dict) or not children:
+        raise ValueError("Empty Triton group")
+    paths = {}
+    for name, old in children.items():
+        if (not isinstance(old, str) or not name or name in (".", "..")
+                or Path(name).name != name or Path(old).name != name or name.startswith("__grp__")):
+            raise ValueError("Invalid Triton group child")
+        local = group.parent / name
+        if local.is_symlink() or not local.is_file():
+            raise ValueError("Missing Triton group child")
+        paths[name] = str(local.absolute())
+    return children, paths
+
+
+def _relocate_triton_groups(directory):
+    """Triton v3.8 stores absolute file paths in its group manifests."""
+    rebased = discarded = 0
+    for group in directory.glob("*/__grp__*.json"):
+        try:
+            children, paths = _triton_group_paths(group)
+        except (KeyError, TypeError, ValueError):
+            group.unlink()
+            discarded += 1
+            continue
+        if paths != children:
+            with tempfile.NamedTemporaryFile(mode="w", dir=group.parent, delete=False) as writer:
+                json.dump({"child_paths": paths}, writer)
+            os.replace(writer.name, group)
+            rebased += 1
+    return dict(rebased_groups=rebased, discarded_groups=discarded)
+
+
+def _seed_triton_groups(source, directory):
+    """Share compiler hash groups from the stock engine in the same lease."""
+    if not source.is_dir():
+        raise ValueError("Stock Triton cache is missing from this assignment")
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with tempfile.TemporaryDirectory(dir=directory.parent) as folder:
+        stage = Path(folder) / "cache"
+        (stage / "triton").mkdir(parents=True)
+        for manifest in source.glob("*/__grp__*.json"):
+            key = manifest.parent.name
+            if not re.fullmatch(r"[A-Z2-7]{52}", key) or manifest.parent.is_symlink() or manifest.is_symlink():
+                continue
+            try:
+                _, children = _triton_group_paths(manifest)
+            except (KeyError, TypeError, ValueError):
+                continue
+            target = stage / "triton" / key
+            target.mkdir(exist_ok=True)
+            for name, path in children.items():
+                copyfile(path, target / name)
+            copyfile(manifest, target / manifest.name)
+            count += 1
+        stage.rename(directory)
+    return count
+
+
+def _audit_triton(path):
+    from triton import knobs
+
+    def record(*, src, metadata, metadata_group, times, cache_hit):
+        reading = dict(name=metadata.get("name") or str(getattr(src, "name", "")),
+                       hash=metadata.get("hash"), hit=cache_hit, pid=os.getpid(),
+                       at=time.monotonic(), times=asdict(times))
+        with path.open("a") as stream:
+            stream.write(json.dumps(reading) + "\n")
+
+    knobs.compilation.listener = record
+
+
+def _cache_ngram(*dispatchers):
+    from numba.core import caching
+
+    class Locator(caching.UserProvidedCacheLocator):
+        @classmethod
+        def get_suitable_cache_subpath(cls, py_file):
+            return "vllm-ngram"
+
+        def get_source_stamp(self):
+            # The source must be identical across launches. Its VM path and mtime can differ.
+            return hashlib.sha256(Path(self._py_file).read_bytes()).hexdigest()
+
+    class CacheImpl(caching.CompileResultCacheImpl):
+        _locator_classes = [Locator]
+
+    class FunctionCache(caching.FunctionCache):
+        _impl_class = CacheImpl
+
+    for dispatcher in dispatchers:
+        dispatcher._cache = FunctionCache(dispatcher.py_func)
+
+
+def _triton_cache(root, runtime, capability, torch, options, repo, revision, *, replay=False, seed=None):
     from . import compile_cache
     from ..remote_env import package_version
 
     # The cache holds generated Triton code and launchers. Its key is everything that decides which kernels compile:
     # interpreter, CUDA runtime, GPU, Triton, the engine options and the plugin switches. Session paths are left out.
-    plugins = {flag: os.environ.get(flag, "") for flag in _PLUGIN_FLAGS}
+    plugins = {flag: os.environ.get(flag, "") for flag in _PLUGIN_FLAGS[:3]}
+    plugins.update({flag: os.environ[flag] for flag in _PLUGIN_FLAGS[3:] if os.environ.get(flag)})
+    if options.get("speculative_config", {}).get("method") == "ngram":
+        plugins[_NGRAM_CACHE] = [1, package_version("numba"), package_version("llvmlite")]
     engine = json.loads(json.dumps(options, sort_keys=True, default=str).replace(str(root), "<root>"))
     identity = [2, runtime, repo, revision, capability, str(torch.__version__), torch.version.cuda,
                 torch.cuda.get_device_name(), platform.machine(), platform.libc_ver(),
                 sys.implementation.cache_tag, package_version("triton"), engine, plugins]
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    directory = root / "s1-triton" / key
-    source, origin = root / "vllm-triton-in.tgz", None
-    if not directory.exists() and not source.is_file() and PUBLISHED_TRITON[1]:
-        from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import EntryNotFoundError
+    directory = root / ("s1-triton-replay" if replay else "s1-triton") / key
+    origin = None
+    relocated = dict(rebased_groups=0, discarded_groups=0)
 
+    def restore(source):
         try:
-            source = Path(hf_hub_download(PUBLISHED_TRITON[0], f"{key}.tgz", revision=PUBLISHED_TRITON[1]))
-            origin = "published"
-        except EntryNotFoundError:
-            pass
-    if not directory.exists() and source.is_file():
-        try:
-            if compile_cache.restore(source, directory, key):
-                origin = origin or "carried"
+            return compile_cache.restore(source, directory, key)
         except (OSError, ValueError, tarfile.TarError):
-            origin = None
+            return False
+
+    if not directory.exists():
+        inputs = (root / "vllm-triton-out.tgz",) if replay else (
+            root / f"vllm-triton-in-{key}.tgz", root / "vllm-triton-in.tgz")
+        for source in inputs:
+            if source.is_file() and restore(source):
+                origin = "replay" if replay else "carried"
+                break
+    if replay and origin != "replay":
+        raise ValueError("Artifact replay requires a fresh cache root and a matching export")
+    if not directory.exists() and PUBLISHED_TRITON[1]:
+        source = _published_file(f"{key}.tgz", PUBLISHED_TRITON[1])
+        if source is not None and restore(source):
+            origin = "published"
+    seeded = 0
+    if seed is not None and not replay and not directory.exists():
+        if not compile_cache.is_key(seed):
+            raise ValueError("Invalid stock Triton cache key")
+        seeded = _seed_triton_groups(root / "s1-triton" / seed / "triton", directory)
+    if directory.is_dir():
+        relocated = _relocate_triton_groups(directory / "triton")
     os.environ["TRITON_CACHE_DIR"] = str(directory / "triton")
+    if capability == (7, 5):
+        os.environ.update(VLLM_CACHE_ROOT=str(directory / "triton" / "vllm-state"), VLLM_ENABLE_STARTUP_PLAN="1")
+    if _NGRAM_CACHE in plugins:
+        os.environ[_NGRAM_CACHE] = "1"
+        os.environ["NUMBA_CACHE_DIR"] = str(directory / "triton" / "numba")
+    plans = sorted(p.name for p in (directory / "triton" / "vllm-state" / "startup_plan").glob("*.json"))
     return dict(key=key, carried=origin is not None, origin=origin,
-                allocated_bytes=compile_cache.allocated_bytes(directory))
+                allocated_bytes=compile_cache.allocated_bytes(directory), startup_plans=plans,
+                seeded_groups=seeded, **relocated)
 
 
 def sampling_kwargs(settings, max_new, tokenizer):
@@ -508,20 +973,28 @@ class Process:
 
 async def _load(row, study, root, out):
     import torch
+    from .compile_cache import checkpoint_commit
     from .rpc import LoadSpec
 
     spec = LoadSpec(**row)
     study = study or {}
-    started = time.perf_counter()
+    started = time.monotonic()
+    if study.get("artifact_replay"):
+        _audit_mark(root, "replay_start")
+        print("[BISTRO] vLLM artifact replay started", flush=True)
     if (sys.platform != "linux" or platform.machine() != "x86_64" or torch.version.cuda != "13.0"
             or torch.__version__.partition("+")[0] not in ("2.14.0", "2.14.1")):
         raise Unsupported("The pinned vLLM wheel needs Linux x86-64 with Torch 2.14 and CUDA 13.0")
-    cfg = json.loads(subprocess.check_output([
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    cfg, revision = json.loads(subprocess.check_output([
         sys.executable, "-B", "-c",
-        "from huggingface_hub import hf_hub_download; import sys; "
-        "print(open(hf_hub_download(sys.argv[1], 'config.json', revision=sys.argv[2] or None)).read())",
+        "from huggingface_hub import hf_hub_download; from pathlib import Path; import json, sys; "
+        "p=Path(hf_hub_download(sys.argv[1], 'config.json', revision=sys.argv[2] or None)); "
+        "print(json.dumps([json.loads(p.read_text()), p.parent.name]))",
         spec.repo, spec.revision,
     ]))
+    if checkpoint_commit(revision):
+        spec = replace(spec, revision=revision)
     capability = torch.cuda.get_device_capability()
     if capability < (7, 5):
         raise Unsupported("vLLM's CUDA inference route requires SM75 or newer")
@@ -530,42 +1003,81 @@ async def _load(row, study, root, out):
     if (cfg.get("vision_config") or cfg.get("audio_config")) and not options.get("language_model_only"):
         raise Unsupported("This checkpoint's multimodal inputs use the Transformers worker")
     # The weights download while the wheels install: on a fresh VM the Hub transfer is most of the load.
-    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    config_fetch_s = time.monotonic() - started
+    marks = root / "s1-weight-download.json"
+    marks.unlink(missing_ok=True)
     download = subprocess.Popen([
         sys.executable, "-B", "-c",
-        "from huggingface_hub import snapshot_download; import sys; "
+        "import json, sys, time; from pathlib import Path; "
+        "from huggingface_hub import snapshot_download; start=time.monotonic(); "
         "snapshot_download(sys.argv[1], revision=sys.argv[2] or None, "
-        "allow_patterns=['*.json', '*.safetensors', '*.jinja', '*.txt', '*.model', '*.tiktoken'])",
-        spec.repo, spec.revision], stdin=subprocess.DEVNULL)
-    _write(out, "activity", {"text": "Preparing vLLM wheels on the Compute machine", "stage": "setup"})
+        "allow_patterns=['*.json', '*.safetensors', '*.jinja', '*.txt', '*.model', '*.tiktoken']); "
+        "Path(sys.argv[3]).write_text(json.dumps(dict(start=start,end=time.monotonic())))",
+        spec.repo, spec.revision, str(marks)], stdin=subprocess.DEVNULL)
     try:
-        runtime = _prepare(root / "s1-vllm", loop, mtp_fused=bool(study.get("mtp_fused")))
+        return await _load_engine(spec, row, study, root, out, cfg, capability, torch, options, loop,
+                                  started, config_fetch_s, download, marks)
+    finally:
+        if download.poll() is None:
+            download.terminate()
+            try:
+                await asyncio.to_thread(download.wait, 4)
+            except subprocess.TimeoutExpired:
+                download.kill()
+                await asyncio.to_thread(download.wait)
+
+
+async def _load_engine(spec, row, study, root, out, cfg, capability, torch, options, loop, started,
+                       config_fetch_s, download, marks):
+    _write(out, "activity", {"text": "Preparing the vLLM runtime on the Compute machine", "stage": "setup"})
+    setup_started = time.monotonic()
+    try:
+        runtime, environment = _prepare(root / "s1-vllm", loop, mtp_fused=bool(study.get("mtp_fused")),
+                                        prebuilt=capability == (7, 5))
     except (OSError, ImportError, subprocess.CalledProcessError) as exc:
-        download.kill()
         raise Unsupported(f"The pinned vLLM runtime could not be prepared ({type(exc).__name__})") from exc
-    _write(out, "activity", {"text": "Downloading the weights on the Compute machine", "stage": "download"})
-    if await asyncio.to_thread(download.wait):
-        raise RuntimeError("The checkpoint download failed on the Compute machine")
-    download_s = time.perf_counter() - started
+    environment_s = time.monotonic() - setup_started
+    faturing_active = False
     if capability == (7, 5):
-        _enable_turing_plugins(root, study, options)
+        faturing_active = _enable_turing_plugins(root, spec, study, options, out)
     if not _flashinfer_cache(capability, torch):
         os.environ["BISTRO_VLLM_C_NORM"] = "1"
-    if study.get("mtp"):
+    if study.get("mtp") or (options.get("speculative_config", {}).get("method") == "mtp" and capability < (8, 0)):
         os.environ["BISTRO_VLLM_MTP_SHARED_VOCAB"] = "1"
-    if any(os.environ.get(flag) for flag in _PLUGIN_FLAGS):
-        _plugin_entry(root)
+    else:
+        os.environ.pop("BISTRO_VLLM_MTP_SHARED_VOCAB", None)
+    if loop:
+        os.environ["BISTRO_VLLM_LOOP_SHARED_WEIGHTS"] = "1"
+    else:
+        os.environ.pop("BISTRO_VLLM_LOOP_SHARED_WEIGHTS", None)
+    if study.get("audit"):
+        audit = root / "s1-triton-events.jsonl"
+        os.environ[_TRITON_AUDIT] = str(audit)
     options["worker_extension_cls"] = "bistro_local.engine.vllm_remote.WorkerFacts"
-    if study.get("mtp"):
-        if spec.repo != "Sohailhosseini/Ornith-1.5-9B-FP8":
+    if study.get("mtp") or (options.get("speculative_config", {}).get("method") == "mtp"
+                            and not options["speculative_config"].get("model")
+                            and spec.repo == "Sohailhosseini/Ornith-1.5-9B-FP8"):
+        if study.get("mtp") and spec.repo != "Sohailhosseini/Ornith-1.5-9B-FP8":
             raise Unsupported("The pinned MTP draft was loaded from Ornith's matching base model")
         options["speculative_config"] = {"method": "mtp", "model": _ornith_mtp(root), "num_speculative_tokens": 2}
         # The artifact contains every MTP tensor. vLLM aliases the missing
         # embedding and head from the trunk after loading the predictor.
         options["speculative_config"]["draft_load_config"] = {
             "load_format": "safetensors", "model_loader_extra_config": {"enable_weights_track": False}}
-    cache = _triton_cache(root, runtime, capability, torch, options, spec.repo, spec.revision)
-    setup_s = time.perf_counter() - started
+    if (options.get("speculative_config", {}).get("method") in ("mtp", "ngram", "eagle", "eagle3", "draft_model", "dflash")
+            and not options.get("enforce_eager")):
+        max_b = options.get("max_num_seqs", 8)
+        _decode_graph_sizes(options, (1, max_b) if study.get("minimal_graphs") else _batch_sizes(max_b))
+    cache_started = time.monotonic()
+    cache = _triton_cache(root, runtime, capability, torch, options, spec.repo, spec.revision,
+                          replay=bool(study.get("artifact_replay")), seed=study.get("triton_seed"))
+    cache_s = time.monotonic() - cache_started
+    model_plugin_s = cache_started - setup_started - environment_s
+    if os.environ.get(_NGRAM_CACHE) and study.get("audit"):
+        os.environ["NUMBA_DEBUG_CACHE"] = "1"
+    if any(os.environ.get(flag) for flag in (*_PLUGIN_FLAGS, _TRITON_AUDIT, _NGRAM_CACHE)):
+        _plugin_entry(root)
+    frontend_started = time.monotonic()
     try:
         from vllm import ModelRegistry
         from vllm.engine.arg_utils import AsyncEngineArgs
@@ -579,32 +1091,73 @@ async def _load(row, study, root, out):
     config = args.create_engine_config()
     if config.model_config.runner_type != "generate":
         raise Unsupported("This vLLM model does not implement text generation")
-    _write(out, "stage", {"stage": "load"})
+    frontend_s = time.monotonic() - frontend_started
+    if download.poll() is None:
+        _write(out, "activity", {"text": "Downloading the weights on the Compute machine", "stage": "download"})
+    wait_started = time.monotonic()
+    if await asyncio.to_thread(download.wait):
+        raise RuntimeError("The checkpoint download failed on the Compute machine")
+    download_wait_s = time.monotonic() - wait_started
+    transfer = json.loads(marks.read_text())
+    download_s = transfer["end"] - transfer["start"]
+    setup_s = time.monotonic() - started
+    attn_label = "FATuring" if faturing_active else options.get("attention_backend", "auto")
+    spec_opt = options.get("speculative_config") or {}
+    spec_label = (f"{spec_opt['method']}({spec_opt.get('num_speculative_tokens', '')})" if spec_opt else "off")
+    quant_planned = options.get("quantization") or (cfg.get("quantization_config") or {}).get("quant_method") or "none"
+    graph_label = options["compilation_config"]["cudagraph_mode"]
+    kv_planned = options.get("kv_cache_dtype", "auto")
+    gpu_name = torch.cuda.get_device_name()
+    route_desc = (f"vLLM on {gpu_name}: {options['dtype']}"
+                  + (f" · {quant_planned}" if quant_planned != "none" else "")
+                  + f" · {attn_label} · KV {kv_planned} · graphs {graph_label} · batch≤{options['max_num_seqs']} · spec {spec_label}")
+    _write(out, "stage", {"stage": "load", "detail": route_desc})
+    _write(out, "activity", {"text": route_desc, "stage": "weights"})
     ready = time.perf_counter()
+    if study.get("audit"):
+        _audit_mark(root, "engine_start")
     engine = AsyncLLM.from_vllm_config(config, disable_log_stats=args.disable_log_stats)
+    if study.get("audit"):
+        _audit_mark(root, "engine_ready")
     activation = config.model_config.dtype
     limit = config.model_config.max_model_len
     tokenizer = engine.get_tokenizer()
-    kv = dict(scheme=config.cache_config.cache_dtype, reuse=config.cache_config.enable_prefix_caching)
+    kv_scheme = config.cache_config.cache_dtype
+    kv = dict(format=kv_scheme, scheme=kv_scheme, reuse=config.cache_config.enable_prefix_caching)
     context = min(limit, spec.context or limit)
     kernel_routes = options.get("kernel_config", {}).get("linear_backend_per_quant", {})
     quant = options.get("quantization") or config.model_config.quantization or "none"
-    execution = dict(compile="off", attention=options.get("attention_backend", "auto"),
-                     cuda_graph=options["compilation_config"]["cudagraph_mode"],
-                     speculative=options.get("speculative_config", {}),
+    spec_method = spec_opt.get("method", "")
+    spec_rung = {"mtp": "mtp", "ngram": "lookup", "eagle": "drafter", "eagle3": "drafter",
+                 "draft_model": "drafter", "dflash": "drafter"}.get(spec_method, "off")
+    spec_reported = (dict(spec_opt, mode="prompt lookup" if spec_method == "ngram" else spec_method,
+                          rung=spec_rung, tokens=spec_opt.get("num_speculative_tokens"),
+                          auto=str((spec.speculative or {}).get("mode") or "").strip().lower() == "auto")
+                     if spec_opt else {"mode": "off", "rung": "off"})
+    execution = dict(engine="vllm", compile="off", attention=attn_label,
+                     cuda_graph=graph_label, max_batch=options["max_num_seqs"],
+                     quantization=quant, kv_cache_dtype=kv_scheme, prefix_cache=kv["reuse"],
+                     speculative=spec_reported,
                      adapters=[], unavailable=({"media": "This route loads the text decoder for chat."}
                                                if options.get("language_model_only") else {}),
-                     vllm=dict(revision=runtime, quantization=quant, download_done_s=download_s, linear_backend_per_quant=kernel_routes,
+                     vllm=dict(revision=runtime, quantization=quant, download_done_s=transfer["end"] - started,
+                               linear_backend_per_quant=kernel_routes, faturing=faturing_active,
                                setup_s=setup_s, engine_start_s=time.perf_counter() - ready,
+                               startup=dict(config_fetch_s=config_fetch_s, environment_s=environment_s,
+                                            model_plugin_s=model_plugin_s, cache_restore_s=cache_s, frontend_s=frontend_s,
+                                            weights_transfer_s=download_s, weights_wait_s=download_wait_s),
                                profiled_context=limit, capability=list(capability),
                                torch=str(torch.__version__), python=sys.version.split()[0], cuda=torch.version.cuda,
-                               prefix_cache=kv["reuse"], chunked_prefill=True, triton_cache=cache))
+                               prefix_cache=kv["reuse"], chunked_prefill=True, triton_cache=cache,
+                               environment=environment))
     dtype = str(activation).removeprefix("torch.")
     return engine, tokenizer, dict(loaded=True, backend="vllm-cuda", name=spec.repo.split("/")[-1],
-                                   repo=spec.repo, path=spec.repo, precision=dtype, context=context, kv=kv,
-                                   memory={}, spec=row, execution=execution,
+                                   repo=spec.repo, path=spec.repo, precision=dtype, dtype=dtype, quantization=quant,
+                                   context=context, kv=kv, memory={}, spec=row, execution=execution,
                                    effective=dict(row, backend="vllm-cuda", context=context, precision=dtype,
-                                                  kv=kv, compile=False, attention=execution["attention"]))
+                                                  dtype=dtype, quantization=quant, kv=kv, compile=False,
+                                                  attention=attn_label, cuda_graphs=graph_label,
+                                                  max_batch=options["max_num_seqs"], speculative=spec_reported))
 
 
 def _settings_skipped(settings):
@@ -743,7 +1296,8 @@ async def _measure(engine, tokenizer, context, data, cancel):
 
     decode = {str(size): await batch(size, data["tokens"]) for size in (1, 8)}
     prefill = {}
-    for n in tuple(dict.fromkeys((1024, 16384, *(data.get("context_probe", ()) or ())))):
+    contexts = () if data.get("decode_only") else (1024, 16384, *data.get("context_probe", ()))
+    for n in dict.fromkeys(contexts):
         if context <= n:
             prefill[str(n)] = dict(status="does_not_fit")
             continue
@@ -753,6 +1307,44 @@ async def _measure(engine, tokenizer, context, data, cancel):
         row["prefill_to_first_token_tok_s"] = (n - row["cached_tokens"]) / row["ttft_s"]
         prefill[str(n)] = row
     return dict(decode=decode, prefill=prefill, gpu=await engine.collective_rpc("bistro_worker_facts", timeout=15))
+
+
+def _greedy_result(reference, actual):
+    first = next((i for i, (a, b) in enumerate(zip(reference, actual)) if a != b),
+                 min(len(reference), len(actual)) if len(reference) != len(actual) else None)
+    departure = (None if first is None else
+                 dict(index=first, reference=reference[first] if first < len(reference) else None,
+                      candidate=actual[first] if first < len(actual) else None))
+    return dict(greedy_exact=departure is None, first_departure=departure,
+                reference_tokens=len(reference), candidate_tokens=len(actual))
+
+
+async def _greedy(engine, tokenizer, data, cancel):
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+    from .settings import GenSettings
+
+    settings = GenSettings(temperature=0, reasoning="off")
+    messages = [{"role": "user", "content": data["prompt"]}]
+    ids, _, _ = _prompt(tokenizer, messages, settings)
+    params = SamplingParams(temperature=0, max_tokens=data["tokens"], ignore_eos=True, detokenize=False,
+                            output_kind=RequestOutputKind.FINAL_ONLY)
+    if engine.vllm_config.speculative_config is not None:
+        params.per_request_spec_decode_metrics = "summary"
+    rid = uuid4().hex
+    async with aclosing(engine.generate({"prompt_token_ids": ids}, params, rid)) as stream:
+        async for row in stream:
+            if cancel.exists():
+                await engine.abort(rid)
+                raise InterruptedError("Greedy run cancelled")
+            if row.finished:
+                output, = row.outputs
+                tokens = list(output.token_ids)
+                if len(tokens) != data["tokens"]:
+                    raise ValueError("Incomplete greedy stream")
+                metrics = output.spec_decode_metrics
+                return dict(prompt=ids, tokens=tokens, speculative=asdict(metrics) if metrics else None)
+    raise ValueError("Missing greedy stream")
 
 
 async def _parity(engine, tokenizer, root, data, cancel):
@@ -814,6 +1406,11 @@ async def _parity(engine, tokenizer, root, data, cancel):
     return verdict
 
 
+def _audit_mark(root, phase):
+    with (root / "s1-triton-events.jsonl").open("a") as stream:
+        stream.write(json.dumps(dict(phase=phase, at=time.monotonic())) + "\n")
+
+
 def main(root):
     # The engine and its GPU children log to stdout. Keep JSON IPC on the original fd.
     import traceback
@@ -836,11 +1433,29 @@ def main(root):
                         result = (len(tokenizer.encode(value, add_special_tokens=False)) if isinstance(value, str)
                                   else len(_prompt(tokenizer, value)[0]))
                     elif action == "generate":
+                        if study and study.get("audit"):
+                            _audit_mark(root, "chat_start")
                         runner.run(_generate(engine, tokenizer, receipt["context"], data, cancel, out))
+                        if study and study.get("audit"):
+                            _audit_mark(root, "chat_end")
                     elif action == "vllm_measure" and study:
+                        if study.get("audit"):
+                            _audit_mark(root, "bench_start")
                         result = runner.run(_measure(engine, tokenizer, receipt["context"], data, cancel))
+                        if study.get("audit"):
+                            _audit_mark(root, "bench_end")
+                    elif action == "vllm_env_export" and study and study.get("save_environment"):
+                        env = receipt["execution"]["vllm"]["environment"]
+                        source = root / "s1-vllm" / env["directory"]
+                        result = _pack_environment(root / "vllm-env-out.tgz", source, env["key"])
                     elif action == "vllm_parity" and study and study.get("parity"):
                         result = runner.run(_parity(engine, tokenizer, root, data, cancel))
+                    elif action == "vllm_parity" and study and study.get("greedy"):
+                        if study.get("audit"):
+                            _audit_mark(root, "greedy_start")
+                        result = runner.run(_greedy(engine, tokenizer, data, cancel))
+                        if study.get("audit"):
+                            _audit_mark(root, "greedy_end")
                     else:
                         raise ValueError(f"Unknown vLLM request {action}")
                     _write(out, "end", result)

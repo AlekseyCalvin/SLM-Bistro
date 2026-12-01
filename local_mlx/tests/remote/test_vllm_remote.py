@@ -56,9 +56,51 @@ class VllmPolicyTests(unittest.TestCase):
     def test_ineligible_settings_keep_transformers(self):
         base = dict(repo="fixture/model", backend="torch-cuda")
         self.assertTrue(v.eligible(LoadSpec(**base)))
+        # Speculation auto / prompt lookup / mtp / eagle and FP8 weights/KV remain eligible for vLLM.
+        for ok_update in [{"speculative": {"mode": "auto"}}, {"speculative": {"mode": "prompt lookup"}},
+                          {"speculative": {"mode": "mtp"}}, {"speculative": {"mode": "eagle", "repo": "x/eagle3"}},
+                          {"precision": "fp8"}, {"kv": {"format": "torch-fp8"}}, {"attention": "faturing"}]:
+            self.assertTrue(v.eligible(LoadSpec(**(base | ok_update))), ok_update)
         for update in [{"adapters": ["foo"]}, {"kv": {"host_offload": True}}, {"compile": True},
                        {"kernel_policy": "auto"}, {"backend": "torch-cpu"}, {"precision": "quanto_int4"}]:
             self.assertFalse(v.eligible(LoadSpec(**(base | update))))
+
+    def test_deck_speculative_fp8_kv_cuda_graphs_and_batching(self):
+        # Auto speculation chooses ngram on standard models and mtp when checkpoint has MTP heads.
+        auto_std = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
+                                             speculative={"mode": "auto", "tokens": 4}),
+                                    {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+        self.assertEqual(auto_std["speculative_config"]["method"], "ngram")
+        self.assertEqual(auto_std["speculative_config"]["num_speculative_tokens"], 4)
+        self.assertEqual(auto_std["compilation_config"]["cudagraph_capture_sizes"], [5, 10, 20, 40])
+
+        auto_mtp = v.engine_options(LoadSpec("Qwen/Qwen3.5-9B", backend="torch-cuda",
+                                             speculative={"mode": "auto", "tokens": 4}),
+                                    {"num_nextn_predict_layers": 2}, (8, 9))
+        self.assertEqual(auto_mtp["speculative_config"], {"method": "mtp", "num_speculative_tokens": 2})
+
+        eagle = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda",
+                                          speculative={"mode": "eagle", "repo": "yuhuili/EAGLE3-Qwen3-8B", "tokens": 3}),
+                                 {}, (8, 9))
+        self.assertEqual(eagle["speculative_config"]["method"], "eagle3")
+        self.assertEqual(eagle["speculative_config"]["model"], "yuhuili/EAGLE3-Qwen3-8B")
+
+        # Explicit BF16 on L4 is honored without silent FP8; explicit FP8 enables fp8_per_channel.
+        bf16_l4 = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", precision="bf16"), {}, (8, 9))
+        self.assertNotIn("quantization", bf16_l4)
+        fp8_l4 = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", precision="fp8",
+                                           kv={"format": "torch-fp8"}, max_batch=16, cuda_graphs="full"),
+                                  {}, (8, 9))
+        self.assertEqual(fp8_l4["quantization"], "fp8_per_channel")
+        self.assertEqual(fp8_l4["kv_cache_dtype"], "fp8_e4m3")
+        self.assertEqual(fp8_l4["max_num_seqs"], 16)
+        self.assertEqual(fp8_l4["compilation_config"]["cudagraph_mode"], "FULL_AND_PIECEWISE")
+        self.assertEqual(fp8_l4["compilation_config"]["cudagraph_capture_sizes"], [1, 2, 4, 8, 16])
+
+        # CUDA graphs off -> enforce_eager.
+        eager = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", cuda_graphs="off"), {}, (7, 5))
+        self.assertTrue(eager["enforce_eager"])
+        self.assertEqual(eager["compilation_config"]["cudagraph_mode"], "NONE")
 
     def test_sampling_maps_backend_ranges(self):
         params = v.sampling_kwargs(GenSettings(temperature=9, top_p=0., min_new_tokens=9, seed=-1,
@@ -83,19 +125,365 @@ class VllmPolicyTests(unittest.TestCase):
 
         torch = SimpleNamespace(__version__="2.14.1+cu130", version=SimpleNamespace(cuda="13.0"),
                                 cuda=SimpleNamespace(get_device_name=lambda: "Tesla T4"))
-        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst, patch.dict("os.environ"):
+        with (tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst, patch.dict("os.environ"),
+              patch.object(v, "PUBLISHED_TRITON", ("fixture/cache", None))):
             source, dest = Path(src), Path(dst)
             cold = v._triton_cache(source, v.BASE, (7, 5), torch, {}, "fixture/model", "rev")
             cache = source / "s1-triton" / cold["key"]
-            (cache / "triton").mkdir(parents=True)
-            (cache / "triton" / "fixture.cubin").write_bytes(b"fixture")
+            group = cache / "triton" / "kernel-key"
+            group.mkdir(parents=True)
+            cubin = group / "fixture.cubin"
+            cubin.write_bytes(b"fixture")
+            (group / "__grp__fixture.json").write_text(json.dumps({"child_paths": {cubin.name: str(cubin)}}))
+            (group / "__grp__missing.json").write_text(
+                json.dumps({"child_paths": {"absent.cubin": str(group / "absent.cubin")}}))
             compile_cache.pack(cache, dest / "vllm-triton-in.tgz", cold["key"])
             warm = v._triton_cache(dest, v.BASE, (7, 5), torch, {}, "fixture/model", "rev")
             self.assertTrue(warm["carried"])
             self.assertEqual(warm["key"], cold["key"])
+            self.assertEqual((warm["rebased_groups"], warm["discarded_groups"]), (1, 1))
+            received = dest / group.relative_to(source)
+            self.assertEqual(json.loads((received / "__grp__fixture.json").read_text()),
+                             {"child_paths": {cubin.name: str(received / cubin.name)}})
+            self.assertFalse((received / "__grp__missing.json").exists())
+            cache_copy = dest / "vllm-triton-out.tgz"
+            cache_copy.write_bytes((dest / "vllm-triton-in.tgz").read_bytes())
+            replay = v._triton_cache(dest, v.BASE, (7, 5), torch, {}, "fixture/model", "rev", replay=True)
+            self.assertEqual(replay["origin"], "replay")
+            self.assertEqual(replay["key"], warm["key"])
+            replay_group = dest / "s1-triton-replay" / replay["key"] / "triton" / "kernel-key"
+            self.assertEqual(json.loads((replay_group / "__grp__fixture.json").read_text()),
+                             {"child_paths": {cubin.name: str(replay_group / cubin.name)}})
             different_gpu = v._triton_cache(dest, v.BASE, (8, 9), torch, {}, "fixture/model", "rev")
             self.assertFalse(different_gpu["carried"])
             self.assertNotEqual(different_gpu["key"], cold["key"])
+
+    def test_environment_layer_round_trip_without_resolving_pip(self):
+        import os
+        import sys
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "environment"
+            root.mkdir()
+            source = Path(folder) / "source"
+            (source / "vllm").mkdir(parents=True)
+            (source / "vllm" / "__init__.py").write_text("fixture = True\n")
+            (source / "cutlass-path.pth").write_text("cutlass-overlay\n")
+            (source / "cutlass-overlay").mkdir()
+            (source / "cutlass-overlay" / "dsl.py").write_text("fixture = True\n")
+            (source / v._ENV_DEPS).write_text(json.dumps({"key": "a" * 64, "packages": []}))
+            key = "a" * 64
+            archive = Path(folder) / f"in-environment-{key}.tgz"
+            receipt = v._pack_environment(archive, source, key)
+            self.assertEqual(receipt["key"], key)
+            self.assertEqual(receipt["archive_bytes"], archive.stat().st_size)
+            self.assertFalse(v._restore_environment(archive, root / "wrong", "b" * 64))
+            with (patch.dict(os.environ), patch.object(sys, "path", sys.path[:]),
+                  patch.object(v, "_environment_key", return_value=key), patch.object(v, "_pip") as pip,
+                  patch.object(v, "_wheel_dependencies") as dependencies):
+                runtime, row = v._prepare(root, False)
+                self.assertEqual(runtime, v.BASE)
+                self.assertEqual(row["origin"], "carried")
+                pip.assert_not_called()
+                dependencies.assert_not_called()
+                self.assertTrue((root / v.BASE / "vllm" / "__init__.py").is_file())
+                self.assertIn(str(root / v.BASE / "cutlass-overlay"), os.environ["PYTHONPATH"].split(os.pathsep))
+
+    def test_stock_seed_copies_only_complete_compiler_groups(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "stock"
+            candidate = Path(folder) / "candidate"
+            group = source / ("A" * 52)
+            group.mkdir(parents=True)
+            binary = group / "fixture.cubin"
+            binary.write_bytes(b"compiled")
+            manifest = group / "__grp__fixture.json"
+            manifest.write_text(json.dumps({"child_paths": {binary.name: str(binary)}}))
+            (group / "__grp__incomplete.json").write_text(json.dumps({"child_paths": {"missing": "missing"}}))
+            (group / "fixture.autotune.json").write_text("{}")
+            (source / "vllm-state").mkdir()
+            (source / "vllm-state" / "plan.json").write_text("{}")
+            self.assertEqual(v._seed_triton_groups(source, candidate), 1)
+            self.assertEqual(v._relocate_triton_groups(candidate / "triton")["rebased_groups"], 1)
+            received = candidate / "triton" / group.name
+            self.assertEqual(sorted(f.name for f in received.iterdir()), [manifest.name, binary.name])
+            self.assertEqual(json.loads((received / manifest.name).read_text())["child_paths"],
+                             {binary.name: str(received / binary.name)})
+            self.assertEqual(list((candidate / "triton").iterdir()), [received])
+
+    def test_greedy_comparison_reports_first_token_and_length_departures(self):
+        self.assertTrue(v._greedy_result([2, 3, 5], [2, 3, 5])["greedy_exact"])
+        self.assertEqual(v._greedy_result([2, 3, 5], [2, 4, 9])["first_departure"],
+                         {"index": 1, "reference": 3, "candidate": 4})
+        self.assertEqual(v._greedy_result([2, 3, 5], [2, 3])["first_departure"],
+                         {"index": 2, "reference": 5, "candidate": None})
+
+    def test_loop_shared_weights_avoids_duplicate_gpu_allocs_and_matches_forward(self):
+        import torch
+        from torch import nn
+
+        process_calls = []
+
+        class FakeQuantMethod:
+            def process_weights_after_loading(self, mod):
+                process_calls.append(mod.prefix)
+                if mod.weight.is_meta:
+                    raise RuntimeError("meta tensor passed to process_weights_after_loading")
+                mod.weight = nn.Parameter(mod.weight.data * 2.0, requires_grad=False)
+                mod.weight_scale = torch.tensor(0.5, device=mod.weight.device)
+
+        class FakeLinear(nn.Module):
+            def __init__(self, d, prefix):
+                super().__init__()
+                self.prefix = prefix
+                self.quant_method = FakeQuantMethod()
+                self.weight = nn.Parameter(torch.empty(d, d), requires_grad=False)
+
+            def forward(self, x):
+                return (x @ self.weight.t()) * getattr(self, "weight_scale", 1.0)
+
+        class FakeAttn(nn.Module):
+            def __init__(self, idx, d):
+                super().__init__()
+                self.layer_idx = idx
+                self.proj = FakeLinear(d, f"attn.{idx}")
+                self.register_buffer("cos_sin", torch.ones(d))
+
+            def forward(self, x):
+                return self.proj(x) + self.cos_sin
+
+        class FakeDecoderLayer(nn.Module):
+            def __init__(self, vllm_config, layer_type, prefix):
+                super().__init__()
+                self.layer_idx = int(prefix.rsplit(".", 1)[-1])
+                self.layer_type = layer_type
+                self.self_attn = FakeAttn(self.layer_idx, 4)
+
+            def forward(self, x):
+                return self.self_attn(x)
+
+        class FakeAutoWeightsLoader:
+            def __init__(self, root):
+                self.root = root
+
+            def load_weights(self, weights):
+                params = dict(self.root.named_parameters())
+                loaded = set()
+                for name, tensor in weights:
+                    if name in params:
+                        params[name].data.copy_(tensor)
+                        loaded.add(name)
+                return loaded
+
+        class FakeLoopModel(nn.Module):
+            def __init__(self, *, vllm_config, prefix=""):
+                super().__init__()
+                self.config = vllm_config.model_config.hf_text_config
+                self.layers = nn.ModuleList(
+                    mod.SenseNovaLoopDecoderLayer(vllm_config, lt, f"{prefix}.layers.{i}")
+                    for i, lt in enumerate(self.config.layer_types)
+                )
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+            def share_loop_parameters(self):
+                first = {}
+                for physical, layer in zip(self.config.loop_physical_indices, self.layers):
+                    if physical not in first:
+                        first[physical] = layer
+                        continue
+                    for name, param in first[physical].named_parameters():
+                        parent, _, leaf = name.rpartition(".")
+                        setattr(layer.get_submodule(parent), leaf, param)
+
+        class FakeLoopForCG(nn.Module):
+            def __init__(self, *, vllm_config, prefix=""):
+                super().__init__()
+                self.config = vllm_config.model_config.hf_text_config
+                self.model = mod.SenseNovaLoopModel(vllm_config=vllm_config, prefix="model")
+
+            def load_weights(self, weights):
+                destinations = {}
+                for execution, physical in enumerate(self.config.loop_physical_indices):
+                    destinations.setdefault(physical, []).append(execution)
+
+                def expanded():
+                    for name, w in weights:
+                        if name.startswith("model.layers."):
+                            _, _, idx, suf = name.split(".", 3)
+                            for ex in destinations[int(idx)]:
+                                yield f"model.layers.{ex}.{suf}", w
+                        else:
+                            yield name, w
+
+                return mod.AutoWeightsLoader(self).load_weights(expanded())
+
+            def process_weights_after_loading(self):
+                self.model.share_loop_parameters()
+
+            def forward(self, x):
+                return self.model(x)
+
+        mod = ModuleType("vllm.model_executor.models.sensenova_loop")
+        mod.SenseNovaLoopDecoderLayer = FakeDecoderLayer
+        mod.SenseNovaLoopModel = FakeLoopModel
+        mod.SenseNovaLoopForConditionalGeneration = FakeLoopForCG
+        mod.AutoWeightsLoader = FakeAutoWeightsLoader
+
+        # 4 physical layers unrolled into 6 execution layers (layers 3 & 4 repeat physical 1 & 2)
+        cfg = SimpleNamespace(
+            loop_physical_indices=[0, 1, 2, 1, 2, 3],
+            layer_types=["full_attention"] * 6,
+        )
+        vcfg = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=cfg))
+        torch.manual_seed(7)
+        ckpt = [(f"model.layers.{p}.self_attn.proj.weight", torch.randn(4, 4)) for p in range(4)]
+        x = torch.randn(2, 4)
+
+        # Reference unpatched run
+        ref = FakeLoopForCG(vllm_config=vcfg)
+        ref.load_weights(ckpt)
+        for m in ref.modules():
+            qm = getattr(m, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(m)
+        ref.process_weights_after_loading()
+        y_ref = ref(x)
+
+        # Patched run via _loop_shared_weights
+        process_calls.clear()
+        vllm_pkg = ModuleType("vllm")
+        vllm_me = ModuleType("vllm.model_executor")
+        vllm_models = ModuleType("vllm.model_executor.models")
+        vllm_models.sensenova_loop = mod
+        with patch.dict(sys.modules, {
+            "vllm": vllm_pkg,
+            "vllm.model_executor": vllm_me,
+            "vllm.model_executor.models": vllm_models,
+            "vllm.model_executor.models.sensenova_loop": mod,
+        }):
+            v._loop_shared_weights()
+            cand = mod.SenseNovaLoopForConditionalGeneration(vllm_config=vcfg)
+
+            # Repeated layers 3 & 4 start on meta (0 GPU bytes) with deferred quant_method
+            for idx in (0, 1, 2, 5):
+                self.assertFalse(cand.model.layers[idx].self_attn.proj.weight.is_meta)
+                self.assertIsNotNone(cand.model.layers[idx].self_attn.proj.quant_method)
+            for idx in (3, 4):
+                self.assertTrue(cand.model.layers[idx].self_attn.proj.weight.is_meta)
+                self.assertIsNone(cand.model.layers[idx].self_attn.proj.quant_method)
+
+            # Strict weight tracking sees all 6 layers initialized while only loading 4 physical tensors
+            expected_names = {name for name, _ in cand.named_parameters()}
+            loaded = cand.load_weights(ckpt)
+            self.assertEqual(expected_names - loaded, set())
+
+            # Quant post-processing runs on the 4 physical layers only (never double-processed or meta)
+            for m in cand.modules():
+                qm = getattr(m, "quant_method", None)
+                if qm is not None:
+                    qm.process_weights_after_loading(m)
+            self.assertEqual(sorted(process_calls), ["attn.0", "attn.1", "attn.2", "attn.5"])
+
+            # Finalize shares parameters, buffers, quant_method and post-processed attrs; zero meta left
+            cand.process_weights_after_loading()
+            self.assertFalse(any(p.is_meta for p in cand.parameters()))
+            self.assertFalse(any(b.is_meta for b in cand.buffers()))
+            self.assertIs(cand.model.layers[3].self_attn.proj.weight, cand.model.layers[1].self_attn.proj.weight)
+            self.assertIs(cand.model.layers[4].self_attn.proj.weight, cand.model.layers[2].self_attn.proj.weight)
+            self.assertIsNot(cand.model.layers[3].self_attn, cand.model.layers[1].self_attn)
+            self.assertEqual(cand.model.layers[3].self_attn.layer_idx, 3)
+            self.assertIsNotNone(cand.model.layers[3].self_attn.proj.quant_method)
+            torch.testing.assert_close(cand(x), y_ref, atol=0.0, rtol=0.0)
+
+
+class VllmDriverTests(unittest.TestCase):
+    def _paired(self, draft, depart=False):
+        from local_mlx.tests.remote import s1_vllm
+
+        transport = Mock(root=Path("/content/fake"), deadline=1200)
+        args = SimpleNamespace(model="ornith", draft=draft, parity="stock", audit=True,
+                               minimal_graphs=True, decode_only=True, context_probe=[], kv_fp8=False,
+                               faturing_wheel=None, turing_w8a16=False, triton_in=[], environment_in=None,
+                               save_environment=None, save_triton=None, verify_artifact=False)
+        calls = []
+        study = current = None
+
+        def request(name, payload, stop):
+            nonlocal study, current
+            if name == "load":
+                study = payload["_vllm_study"]
+                current = "mtp" if study.get("mtp") else study.get("speculative", {}).get("method", "stock")
+                cache = {"key": "b" * 64 if current == "stock" else "a" * 64}
+                yield "end", {"backend": "vllm-cuda", "execution": {"vllm": {"triton_cache": cache}}}
+            calls.append((name, current))
+            if name == "generate":
+                yield "text", current
+                yield "stats", {"completion_tokens": 64, "ttft": .1}
+                yield "done", {"text": current}
+            if name == "vllm_parity":
+                self.assertTrue(study.get("greedy"), f"{current} did not load in greedy mode")
+                self.assertEqual(set(payload), {"prompt", "tokens"})
+                tokens = [7] * payload["tokens"]
+                if depart and current == draft:
+                    tokens[2] = 9
+                yield "end", {"prompt": [1, 2], "tokens": tokens, "speculative": current}
+            if name == "vllm_measure":
+                yield "end", {"route": current}
+
+        transport.request.side_effect = request
+        report = {}
+        if depart:
+            with self.assertRaisesRegex(ValueError, "Greedy verification failed"):
+                s1_vllm._run(transport, args, report)
+        else:
+            with patch("builtins.print"):
+                s1_vllm._run(transport, args, report)
+        return report, calls, study
+
+    def test_draft_oracle_compares_the_loaded_candidate_before_timing(self):
+        for draft in ("mtp", "ngram"):
+            with self.subTest(draft=draft):
+                report, calls, study = self._paired(draft)
+                self.assertIn(("vllm_parity", draft), calls)
+                self.assertLess(calls.index(("load", draft)), calls.index(("vllm_parity", draft)))
+                self.assertLess(calls.index(("vllm_parity", draft)), calls.index(("vllm_measure", draft)))
+                self.assertTrue(study["greedy"])
+                self.assertEqual(study["triton_seed"], "b" * 64)
+                self.assertEqual(report["chat"]["done"]["text"], draft)
+                self.assertEqual(report["parity"]["free_form"]["speculative"], draft)
+                self.assertTrue(report["parity"]["repeat"]["greedy_exact"])
+                self.assertEqual(report["bench"]["free_form"]["route"], draft)
+
+    def test_candidate_departure_keeps_the_oracle_closed(self):
+        with patch("builtins.print"):
+            report, calls, _ = self._paired("mtp", depart=True)
+        self.assertEqual(report["parity"]["free_form"]["first_departure"],
+                         {"index": 2, "reference": 7, "candidate": 9})
+        self.assertNotIn(("vllm_measure", "mtp"), calls)
+
+    def test_environment_upload_reassembles_chunks_and_retries_lost_ack(self):
+        from local_mlx.tests.remote import s1_vllm
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "environment.tgz"
+            source.write_bytes(b"a distinct archive split across chunks")
+            transport = Mock(root=root)
+            transport.upload.side_effect = lambda file, name: (root / name).write_bytes(file.read_bytes())
+
+            def poll(snippet):
+                exec(snippet, {})
+                exec(snippet, {})  # The first response can be lost after the VM applies the write.
+
+            transport.poll.side_effect = poll
+            s1_vllm._upload_environment(transport, source, block_size=8)
+            self.assertGreater(transport.upload.call_count, 1)
+            self.assertEqual((root / "in-environment.tgz").read_bytes(), source.read_bytes())
+            self.assertFalse(any(root.glob("*.partial")))
 
 
 class VllmStreamTests(unittest.IsolatedAsyncioTestCase):

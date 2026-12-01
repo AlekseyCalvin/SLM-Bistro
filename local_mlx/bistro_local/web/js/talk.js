@@ -27,6 +27,7 @@ import {
 export { mountTalkList, ensureHarnessCss };
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|avif)$/i;
+const AUDIO_EXT_RE = /\.(wav|mp3|m4a|flac|ogg|opus|aac|aiff?)$/i;
 
 // ── Model page (H9) formatters & starter builders ────────────────────────────────────────────────────────────
 function formatParamCount(n) {
@@ -207,12 +208,23 @@ function formatLoadStateLine(loadTopic, status, facts, chosenRepo) {
       'torch-cpu': 'Torch · CPU', 'torch-cuda': 'Torch · CUDA' }[status.backend] || status.backend;
     const bk = status.remote?.label || (status.remote ? status.remote.device || 'Remote machine' : backend);
     if (bk) bits.push(bk);
+    const ex = status.execution || {};
+    if (ex.engine === 'vllm' || status.remote?.backend === 'vllm-cuda') bits.push('vLLM');
     if (status.dtype) bits.push(status.dtype);
     const quant = status.quantization;
     const label = { bitsandbytes_nf4: 'NF4', hqq_int4: 'HQQ INT4', hqq_int8: 'HQQ INT8',
-      dynamic_int8: 'Dynamic INT8' }[quant] || quant;
+      dynamic_int8: 'Dynamic INT8', fp8_per_channel: 'FP8' }[quant] || quant;
     if (quant && quant !== 'none') bits.push(label);
     else if (!status.dtype && status.precision) bits.push(status.precision);
+    if (status.remote) {
+      if (ex.attention && ex.attention !== 'auto') bits.push(ex.attention === 'TRITON_ATTN' ? 'Triton' : ex.attention);
+      if (ex.kv_cache_dtype && ex.kv_cache_dtype !== 'auto') bits.push(`KV ${ex.kv_cache_dtype}`);
+      const sp = ex.speculative || {};
+      const sm = sp.method || (sp.mode && sp.mode !== 'off' ? sp.mode : '');
+      if (sm && sm !== 'off') bits.push(`spec ${sm}${sp.tokens ? '(' + sp.tokens + ')' : ''}`);
+      if (ex.cuda_graph && ex.cuda_graph !== 'NONE') bits.push('CUDA graphs');
+      else if (ex.cuda_graph === 'NONE') bits.push('eager');
+    }
     const ctx = formatContextCount(status.context);
     if (ctx) bits.push(`${ctx} context`);
     return { kind: 'loaded', text: bits.join(' · ') };
@@ -511,17 +523,20 @@ export function mountConversation(host, {
     const status = state.modelStatus;
     const modelName = facts?.short_name || facts?.name || status?.name || (state.chosenRepo ? String(state.chosenRepo).split('/').pop() : '');
 
-    // 1. Attach: images only for vision models; explain why not in the info dock (never a visible caption).
+    // 1. Attach: media follows the selected model's advertised input modalities.
     const canVision = Boolean(facts?.vision);
+    const canAudio = Boolean(facts?.audio);
+    const media = [canVision ? 'images' : '', canAudio ? 'audio' : ''].filter(Boolean).join(' or ');
     attachBtn.dataset.vision = String(canVision);
-    attachBtn.setAttribute('aria-label', canVision ? 'Attach files, folders, or images' : 'Attach text files or folders');
+    attachBtn.dataset.audio = String(canAudio);
+    attachBtn.setAttribute('aria-label', media ? `Attach files, folders, or ${media}` : 'Attach text files or folders');
     attachBtn.dataset.tiph = 'Attach';
     if (facts && modelName) {
-      attachBtn.dataset.tipmd = canVision
-        ? `Attach text files, folders, or images. **${modelName}** has a vision encoder and reads images.`
-        : `Attach text files or folders. Images are disabled because **${modelName}** is a text-only model without a vision encoder.`;
+      attachBtn.dataset.tipmd = media
+        ? `Attach text files, folders, or ${media}. **${modelName}** advertises the matching input modalities.`
+        : 'Attach text files or folders. Image and audio input are disabled because this model does not advertise them.';
     } else {
-      attachBtn.dataset.tipmd = 'Attach files or folders. Image support adapts once a model is chosen.';
+      attachBtn.dataset.tipmd = 'Attach files or folders. Media support adapts once a model is chosen.';
     }
 
     // 2. THINK: appears only when the model's template can think.
@@ -845,6 +860,8 @@ export function mountConversation(host, {
     }
 
     const metaEl = h('span', { class: 'hx-msg-meta' }, metaParts.filter(Boolean).join(' · '));
+    const providerUsage = UI.turnUsage?.(usage);
+    if (providerUsage) metaEl.append(providerUsage);
     msgEl.append(h('div', { class: 'hx-msg-h' }, h('span', { class: 'hx-msg-who' }, who), metaEl, acts));
 
     // Reasoning foldout
@@ -929,6 +946,8 @@ export function mountConversation(host, {
         if (u?.tps) parts.push(`${Number(u.tps).toFixed(1)} tok/s`);
         if (u?.completion_tokens) parts.push(`${u.completion_tokens} tok`);
         metaEl.textContent = parts.filter(Boolean).join(' · ');
+        const providerUsage = UI.turnUsage?.(u);
+        if (providerUsage) metaEl.append(providerUsage);
       },
       finalize(finalEntryId) {
         if (finalEntryId) msgEl.dataset.entryId = finalEntryId;
@@ -1230,26 +1249,25 @@ export function mountConversation(host, {
   // ── Composer bar interactions ────────────────────────────────────────────────────────────────────────────
   attachBtn.onclick = async () => {
     const canVision = Boolean(state.modelFacts?.vision);
+    const canAudio = Boolean(state.modelFacts?.audio);
     const modelName = state.modelFacts?.short_name || state.modelFacts?.name || state.modelStatus?.name || 'This model';
+    const media = [canVision ? 'images' : '', canAudio ? 'audio' : ''].filter(Boolean).join(' or ');
     const picked = await pickPaths({
       mode: 'any',
       multiple: true,
-      message: canVision ? 'Attach files, folders, or images' : 'Attach text files or folders',
+      message: media ? `Attach files, folders, or ${media}` : 'Attach text files or folders',
     }).catch(() => []);
     if (!picked?.length) return;
 
     const allowedPaths = [];
-    let rejectedImages = 0;
+    let rejectedImages = 0, rejectedAudio = 0;
     for (const p of picked) {
-      if (!canVision && IMAGE_EXT_RE.test(String(p || ''))) {
-        rejectedImages++;
-      } else {
-        allowedPaths.push(p);
-      }
+      if (!canVision && IMAGE_EXT_RE.test(String(p || ''))) rejectedImages++;
+      else if (!canAudio && AUDIO_EXT_RE.test(String(p || ''))) rejectedAudio++;
+      else allowedPaths.push(p);
     }
-    if (rejectedImages > 0) {
-      toast({ kind: 'err', text: `${modelName} does not read images — attach text files or folders instead.` });
-    }
+    if (rejectedImages > 0) toast({ kind: 'err', text: `${modelName} does not read images — attach text files or folders instead.` });
+    if (rejectedAudio > 0) toast({ kind: 'err', text: `${modelName} does not read audio — attach text files or folders instead.` });
     if (!allowedPaths.length) return;
 
     try {
@@ -1258,13 +1276,15 @@ export function mountConversation(host, {
       for (const it of (r?.items || [])) {
         if (it.kind === 'missing') continue;
         if (!canVision && (it.kind === 'image' || IMAGE_EXT_RE.test(String(it.path || it.name || '')))) {
-          rejectedFromApi++;
-          continue;
+          rejectedFromApi++; continue;
+        }
+        if (!canAudio && (it.kind === 'audio' || AUDIO_EXT_RE.test(String(it.path || it.name || '')))) {
+          rejectedFromApi++; continue;
         }
         if (!state.attachments.some(x => x.path === it.path)) state.attachments.push(it);
       }
-      if (rejectedFromApi > 0 && rejectedImages === 0) {
-        toast({ kind: 'err', text: `${modelName} does not read images — attach text files or folders instead.` });
+      if (rejectedFromApi > 0 && rejectedImages === 0 && rejectedAudio === 0) {
+        toast({ kind: 'err', text: `${modelName} does not advertise that media input — attach text files or folders instead.` });
       }
       drawAttachments();
     } catch (err) {

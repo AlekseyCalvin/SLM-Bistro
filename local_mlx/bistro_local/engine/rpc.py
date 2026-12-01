@@ -42,6 +42,8 @@ class LoadSpec:
     revision: str = ""
     gguf_file: str = ""
     kernel_policy: str = "builtin"
+    cuda_graphs: str = "auto"
+    max_batch: int = 8
 
 
 @contextmanager
@@ -115,6 +117,7 @@ def _load_model(settings, cancelled=None):
     if settings.backend.startswith("remote:"):
         from . import remote_runtime
         with serve.LOCK, _load_lock():
+            progress.stage("setup", detail="Connect to the selected compute session")
             current = dual.DUAL.remote_inference
             if current and current.receipt["spec"] == asdict(settings):
                 return state.read()
@@ -136,10 +139,14 @@ def _load_model(settings, cancelled=None):
         with serve.LOCK:
             dual.DUAL.unload_all()
             state.write(dict(loaded=False))
+    from .. import openrouter_free
+    remote_api = openrouter_free.parse_remote(settings.repo) is not None
+    if settings.backend == "remote" and not remote_api:
+        raise RpcError("Provider API is only available for remote model ids", "Choose an OpenRouter, OpenAI, Anthropic or Ollama model.")
     modes = {"auto": dual.DEFAULT_MODE, "mlx": dual.MLX_ONLY, "torch-mps": dual.TORCH_MPS,
              "torch-cuda": dual.TORCH_CUDA, "torch-cpu": dual.TORCH_CPU,
              **dict.fromkeys(kv_formats.GGUF, dual.LLAMA_MODE)}
-    if settings.backend not in modes:
+    if not remote_api and settings.backend not in modes:
         raise RpcError("Unknown execution backend", "Choose a backend from Model.")
     if settings.backend in ("torch-mps", "torch-cuda") and modes[settings.backend] != dual.GPU_MODE:
         raise RpcError(f"{settings.backend} is not installed here", "Choose an installed backend.")
@@ -148,8 +155,8 @@ def _load_model(settings, cancelled=None):
     if not settings.repo.strip():
         raise RpcError("Choose a model before loading", "Select a model from the Menu.")
     precision = canonical(settings.precision)
-    effective = settings.backend
-    mode = modes[effective]
+    effective = "remote" if remote_api else settings.backend
+    mode = modes[effective] if not remote_api else dual.DEFAULT_MODE
     if effective == "auto":
         if settings.gguf_file or settings.repo.lower().endswith(".gguf") or (
                 precision not in TORCH_QUANTS and dual.LL.choose() and dual.LL.wants(settings.repo, "", None)):
@@ -178,6 +185,7 @@ def _load_model(settings, cancelled=None):
             return live
         load_cache = _LOAD_CACHE.set(None)
         try:
+            progress.stage("resolve", detail=settings.repo)
             kv, speculative, limitations = configure(settings, effective)
             limitations.update(pending)
             launch = None
@@ -227,8 +235,7 @@ def _load_model(settings, cancelled=None):
                 state.write(dict(loaded=False))
             elif dual.DUAL.current is None or id(dual.DUAL.current) != old_bundle:
                 state.write(dict(loaded=False))
-            failure = progress.current().get("error") or {}
-            raise RpcError(str(exc), failure.get("action", "")) from exc
+            raise
         finally:
             _LOAD_CACHE.reset(load_cache)
 
@@ -242,12 +249,37 @@ def load(spec, ctx=None):
         spec["precision"] = parts
     settings = LoadSpec(**spec)
     yield {"stage": "resolve", "repo": settings.repo}
-    result = _load_model(settings, ctx.cancelled if ctx is not None else None)
-    quant = result.get("quantization")
-    summary = " · ".join(filter(None, (result.get("name") or result["repo"], result.get("backend"),
-                                       result.get("dtype"), quant if quant != "none" else "")))
-    progress.stage("ready", detail=summary, runtime=result.get("backend") or settings.backend, status="done")
-    progress.flush()
+    try:
+        with progress.model_load(settings.repo, settings.backend):
+            result = _load_model(settings, ctx.cancelled if ctx is not None else None)
+            quant = result.get("quantization")
+            ex = result.get("execution") or {}
+            extra = []
+            if result.get("remote"):
+                if ex.get("engine") == "vllm":
+                    extra.append("vLLM")
+                if ex.get("attention") and ex["attention"] != "auto":
+                    extra.append(ex["attention"])
+                if ex.get("kv_cache_dtype") and ex["kv_cache_dtype"] != "auto":
+                    extra.append(f"KV {ex['kv_cache_dtype']}")
+                sp = ex.get("speculative") or {}
+                if sp.get("method"):
+                    extra.append(f"spec {sp['method']}({sp.get('tokens', '')})")
+                if ex.get("cuda_graph") and ex["cuda_graph"] != "NONE":
+                    extra.append(f"graphs {ex['cuda_graph']}")
+                elif ex.get("cuda_graph") == "NONE":
+                    extra.append("eager")
+            summary = " · ".join(filter(None, (
+                result.get("name") or result["repo"],
+                (result.get("remote") or {}).get("label") or result.get("backend"),
+                result.get("dtype"), quant if quant and quant != "none" else "", *extra)))
+            progress.stage("ready", detail=summary, runtime=result.get("backend") or settings.backend, status="done")
+            progress.flush()
+    except RpcError:
+        raise
+    except Exception as exc:
+        detail = progress.current().get("error") or {}
+        raise RpcError(str(exc) or type(exc).__name__, detail.get("action", "")) from exc
     yield {"stage": "ready", "repo": result["repo"]}
     return result
 

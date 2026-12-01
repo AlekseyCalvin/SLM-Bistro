@@ -22,6 +22,7 @@ MPS_QUANTS = {"mps_int4": 64, "mps_int4-g32": 32, "mps_int4-g128": 128}
 MLX_DYNAMIC = {"dyn4": 4, "dyn6": 6}
 MLX_MIXED = ("mixed_2_6", "mixed_3_4", "mixed_3_6", "mixed_4_6")
 MLX_FLOAT = {"mxfp4": (4, 32), "nvfp4": (4, 16), "mxfp8": (8, 32)}
+TORCH_EXTRAS = {"bitsandbytes_nf4", "bitsandbytes_int8", "torchao_int4", "torchao_int8", "hqq_int4", "hqq_int8"}
 AFFINE = re.compile(r"^q([234568])(?:-g(32|64|128))?$")
 
 
@@ -86,16 +87,25 @@ def normalize_precision(value, backend):
         return "auto", "none", ""
     if value in FLOATS and backend != "llama.cpp":
         return FLOATS[value], "none", ""
+    calibrated = re.fullmatch(r"mlx (?:gptq[248](?:-g(?:32|64|128))?|awq[34]|dwq4|turbo[234])", value)
     if backend == "mlx":
         plan = plan_value(value)
         if plan is not None and all(mlx_part(v) for k, v in plan.items() if k != "act"):
             return "auto", "mlx " + value, ("MLX affine weights use the checkpoint activation dtype." if "act" in plan else "")
-        if value.startswith("mlx ") and (mlx_format(value[4:]) or value[4:] in (*MLX_MIXED, *MLX_DYNAMIC)):
+        if value.startswith("mlx ") and (mlx_format(value[4:]) or value[4:] in (*MLX_MIXED, *MLX_DYNAMIC)
+                                          or calibrated):
             return "auto", value, ""
     if backend == "torch-cpu" and (value in TORCH_QUANTS or plan_value(value) is not None):
         return "auto", value, ""
-    if backend == "torch-mps" and value in MPS_QUANTS:
+    if backend == "torch-cpu" and value in TORCH_EXTRAS:
+        return "auto", value, ""
+    if backend == "torch-mps" and (value in MPS_QUANTS or value in ("quanto_int8", "quanto_int4")
+                                    or value in TORCH_EXTRAS):
         return "float16", value, ""   # the kernel reads half (or float) activations
+    if backend == "torch-cuda" and (value in TORCH_EXTRAS or value == "fp8"):
+        return "auto", value, ""
+    if backend == "llama.cpp" and value in ("bf16", "fp16", "fp32"):
+        return "auto", {"bf16": "BF16", "fp16": "F16", "fp32": "F32"}[value], ""
     if backend == "llama.cpp" and re.fullmatch(r"(?:IQ|Q|TQ)[A-Z0-9_]+|F16|BF16|F32", value.upper()):
         return "auto", value.upper(), ""
     return "auto", "none", f"{value} runs on another backend, so this {backend} load keeps the stored precision."

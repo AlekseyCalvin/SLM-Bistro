@@ -5,10 +5,14 @@ from importlib import import_module
 
 
 @lru_cache(maxsize=1)
-def wheel():
+def supports_d256():
     extension = import_module("flash_attn_turing")
-    if not getattr(extension, "supports_d256", False):
-        raise RuntimeError("The FATuring V2.4 D256 wheel is required")
+    return bool(getattr(extension, "supports_d256", False))
+
+
+@lru_cache(maxsize=1)
+def wheel():
+    import_module("flash_attn_turing")
     return import_module("flash_attention_interface")
 
 

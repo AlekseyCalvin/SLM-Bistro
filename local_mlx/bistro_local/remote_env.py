@@ -20,7 +20,8 @@ BASE = {
 TRAINING = {"datasets": "3.0", "trl": "1.0", "pyyaml": None}
 CORE = ("torch", "torchvision", "torchaudio", "numpy")
 CUDA_KERNELS = "0.18.2"
-BUILTIN_OPTIMIZERS = {"adamw_torch", "adamw_8bit_cpu", "adamw_4bit_cpu", "microadam", "sophiag", "cosmos", "also"}
+BUILTIN_OPTIMIZERS = {"adamw", "adamw_torch", "adamw_8bit_cpu", "adamw_4bit_cpu", "microadam", "sophiag", "cosmos", "also"}
+NO_DEPS_PACKAGES = frozenset({"unsloth", "unsloth_zoo"})
 
 
 def training_requirements(spec):
@@ -29,7 +30,21 @@ def training_requirements(spec):
     if ((opt not in BUILTIN_OPTIMIZERS and not opt.startswith("torch_"))
             or spec.get("meta_wrapper") not in (None, "", "none")):
         requirements["pytorch-optimizer"] = None
-    if spec.get("adapter") in ("qlora4", "qlora8") or spec.get("merged_precision") in ("q4", "q8"):
+    target = str(spec.get("target") or "").strip().lower()
+    device = str(spec.get("device") or "").strip().lower()
+    is_cuda = (device == "cuda") or (target.startswith(("colab:", "runpod:")) and target != "colab:cpu")
+    cuda_backend = str(spec.get("cuda_train_backend") or "auto").strip().lower()
+    if is_cuda:
+        if cuda_backend != "builtin":
+            requirements["kernels"] = CUDA_KERNELS
+        if spec.get("adapter") in ("qlora4", "qlora8") or cuda_backend == "unsloth":
+            requirements["bitsandbytes"] = None
+        if spec.get("merged_precision") in ("q4", "q8"):
+            requirements["optimum-quanto"] = None
+        if cuda_backend == "unsloth":
+            requirements["unsloth"] = None
+            requirements["unsloth_zoo"] = None
+    elif spec.get("adapter") in ("qlora4", "qlora8") or spec.get("merged_precision") in ("q4", "q8"):
         requirements["optimum-quanto"] = None
     return requirements
 
@@ -38,15 +53,19 @@ def inference_requirements(spec, checkpoint_scheme=""):
     requirements = {**BASE, "fastapi": None}
     if spec["backend"].startswith("llama.cpp"):
         return requirements
-    precision = spec.get("precision")
-    cache = str((spec.get("kv") or {}).get("format") or "")
-    if (isinstance(precision, str) and precision.startswith("quanto_") and spec["backend"] == "torch-cpu"
-            or cache.startswith("quanto-") or "quanto" in checkpoint_scheme):
+    precision = str(spec.get("precision") or "").lower()
+    scheme = str(checkpoint_scheme or "").lower()
+    cache = str((spec.get("kv") or {}).get("format") or "").lower()
+    if (precision.startswith("quanto_") or cache.startswith("quanto-") or "quanto" in scheme):
         requirements["optimum-quanto"] = None
-    if cache.startswith("hqq-"):
+    if precision.startswith("hqq_") or cache.startswith("hqq-") or "hqq" in scheme:
         requirements["hqq"] = None
-    if checkpoint_scheme in ("bitsandbytes", "bnb_4bit", "bnb_8bit"):
+    if precision.startswith("bitsandbytes_") or scheme in ("bitsandbytes", "bnb_4bit", "bnb_8bit"):
         requirements["bitsandbytes"] = None
+    if precision.startswith("torchao_"):
+        requirements["torchao"] = "0.16"
+    if "awq" in scheme or "gptq" in scheme:
+        requirements["gptqmodel"] = None
     if spec.get("backend") == "torch-cuda":
         explicit = spec.get("cuda_kernels")
         policy = str(spec.get("kernel_policy") or "builtin").strip().lower()
@@ -83,12 +102,14 @@ def install(requirements, report=print):
     pip = [sys.executable, "-m", "pip", "--disable-pip-version-check"]
     env = {**os.environ, "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_ROOT_USER_ACTION": "ignore"}
     if need:
+        normal = [r for r in need if r.split(">")[0].split("=")[0].split("<")[0].strip().lower() not in NO_DEPS_PACKAGES]
+        no_deps = [r for r in need if r.split(">")[0].split("=")[0].split("<")[0].strip().lower() in NO_DEPS_PACKAGES]
         report("Installing required wheels: " + ", ".join(need))
         with TemporaryDirectory(prefix="bistro-wheels-") as tmp:
             held = Path(tmp) / "constraints.txt"
             pins = [f"{name}=={v}" for name in CORE if (v := package_version(name))]
             if requirements.get("kernels") != CUDA_KERNELS and any(
-                req == "kernels" or req.startswith("kernels>") for req in need
+                req == "kernels" or req.startswith("kernels>") for req in normal
             ):
                 try:
                     from transformers.utils.import_utils import KERNELS_MAX_VERSION, KERNELS_MIN_VERSION
@@ -96,8 +117,14 @@ def install(requirements, report=print):
                 except Exception:
                     pass
             held.write_text("\n".join(pins) + "\n")
-            subprocess.run([*pip, "install", "-q", "--only-binary=:all:", "-c", str(held), *need],
-                           check=True, stdin=subprocess.DEVNULL, env=env)
+            if normal:
+                subprocess.run([*pip, "install", "-q", "--only-binary=:all:", "-c", str(held), *normal],
+                               check=True, stdin=subprocess.DEVNULL, env=env)
+            if no_deps:
+                # Optional training accelerators (e.g. Unsloth) pin older transformers/torch; install
+                # with --no-deps so the image's CUDA torch and Bistro's transformers stay untouched.
+                subprocess.run([*pip, "install", "-q", "--no-deps", *no_deps],
+                               check=True, stdin=subprocess.DEVNULL, env=env)
         invalidate_caches()
     else:
         report("Using the image's installed libraries")

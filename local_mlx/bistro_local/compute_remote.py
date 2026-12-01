@@ -73,7 +73,23 @@ DEFAULT_CAPS = {'caps_enabled': False, 'max_usd': 2.0, 'max_minutes': 30, 'colab
 COLAB_GPUS = frozenset(('T4', 'L4', 'G4', 'A100', 'H100'))
 COLAB_TPUS = frozenset(('V5E1', 'V6E1'))
 COLAB_SINGLE_SHAPE = COLAB_TPUS | {'L4'}
-COLAB_VRAM_GIB = {'L4': 22.5}  # Rounded from the device counter on the tested Colab L4 image.
+COLAB_VRAM_GIB = {'T4': 15.0, 'L4': 22.5, 'G4': 24.0, 'A100': 40.0, 'H100': 80.0, 'V5E1': 16.0, 'V6E1': 32.0}
+# Approximate Colab Pro compute units / hr (at $0.10/CU: T4 high-RAM ~$0.11-0.12/h, L4 <=$0.17/h, H100 <$2/h).
+COLAB_CU_PER_HR = {
+    ('cpu', 'standard'): 0.07,
+    ('cpu', 'high-ram'): 0.11,
+    ('T4', 'standard'): 1.1,
+    ('T4', 'high-ram'): 1.15,
+    ('L4', 'single'): 1.7,
+    ('G4', 'standard'): 2.0,
+    ('G4', 'high-ram'): 2.4,
+    ('A100', 'standard'): 6.0,
+    ('A100', 'high-ram'): 7.0,
+    ('H100', 'standard'): 11.0,
+    ('H100', 'high-ram'): 12.5,
+    ('V5E1', 'single'): 2.0,
+    ('V6E1', 'single'): 3.5,
+}
 COLAB_ACTIVITY_LEASE = 45
 STORAGE_HR = 30 * .10 / 730
 PROVIDERS: dict[str, dict] = {}
@@ -193,10 +209,15 @@ def _colab_catalog(raw):
 
     def add(model, device, shape, label):
         suffix = ':high-ram' if shape == 'high-ram' else ''
+        free_eligible = model in ('cpu', 'T4') and shape == 'standard'
+        cu_hr = 0.0 if (balance == 0 and free_eligible) else COLAB_CU_PER_HR.get((model, shape), 0.0)
         offers.append({'id': 'colab:' + model + suffix, 'provider': 'colab', 'name': label,
                        'device': device, 'accelerator': model, 'shape': shape, 'memory_gb': COLAB_VRAM_GIB.get(model),
-                       'price_hr': 0, 'quote_at': time.time(), 'requires_paid_budget': balance > 0,
-                       'free_tier': balance == 0 and model in ('cpu', 'T4') and shape == 'standard',
+                       'estimated_cu_hr': cu_hr,
+                       'price_hr': round(cu_hr * DEFAULT_COLAB_USD_PER_UNIT, 4) if cu_hr else 0.0,
+                       'quote_at': time.time(), 'requires_paid_budget': balance > 0,
+                       'free_tier': free_eligible and (balance == 0 or model == 'T4'),
+                       'free_eligible': free_eligible,
                        'notebook_only': device == 'tpu' or (balance == 0 and model != 'T4')})
 
     if isinstance(eligible, list):
@@ -471,6 +492,8 @@ def _cost(s, now=None):
     if _track_units(s):
         price = s.get('unit_price') or DEFAULT_COLAB_USD_PER_UNIT
         return _estimated_units(s, now) * price
+    if s.get('provider') == 'colab':
+        return 0.0
     end = s.get('ended') or now
     return max(0, end - s['started']) / 3600 * s.get('price_hr', 0)
 
@@ -514,11 +537,27 @@ def snapshot(publish=True):
         assigned = {s.get('assignment_id') for s in sessions if s['provider'] == 'colab' and s['state'] in LIVE}
         external = [{k: row[k] for k in ('id', 'accelerator', 'shape')}
                     for row in _COLAB_ASSIGNMENTS if row.get('local_name') not in names and row['id'] not in assigned]
+        probed_mem = {}
+        for s in sessions:
+            mem = (s.get('hardware') or {}).get('memory_gb')
+            if isinstance(mem, (int, float)) and mem > 0 and s.get('target'):
+                probed_mem[s['target']] = round(float(mem), 2)
+        unit_price = d['caps'].get('colab_usd_per_unit') or DEFAULT_COLAB_USD_PER_UNIT
+        colab_balance = PROVIDERS.get('colab', {}).get('paid_units', 0)
         offers = copy.deepcopy(OFFERS)
-        if not caps_on:
-            for o in offers:
-                if o.get('provider') == 'colab':
+        for o in offers:
+            if o.get('provider') == 'colab':
+                if not caps_on:
                     o['requires_paid_budget'] = False
+                if o['id'] in probed_mem:
+                    o['memory_gb'] = probed_mem[o['id']]
+                cu_hr = o.get('estimated_cu_hr')
+                if cu_hr is None:
+                    cu_hr = COLAB_CU_PER_HR.get((o.get('accelerator'), o.get('shape')), 0.0)
+                if colab_balance == 0 and o.get('free_eligible'):
+                    o['price_hr'] = 0.0
+                elif cu_hr:
+                    o['price_hr'] = round(cu_hr * unit_price, 4)
         out = {'caps': d['caps'], 'providers': [PROVIDERS.get(p, {'id': p, 'installed': bool(shutil.which('colab' if p == 'colab' else 'runpodctl')), 'connected': False}) for p in ('colab', 'runpod')],
                'offers': offers, 'sessions': sessions, 'targets': active_targets(d),
                'spent_usd': round(sum(s['cost_usd'] for s in sessions), 6), 'colab_assignments': external,

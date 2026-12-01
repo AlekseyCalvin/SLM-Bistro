@@ -13,7 +13,7 @@ from ..inference_metadata import analyze
 from ..library import locate
 from ..model_facts import components
 from ..rpc import rpc
-from .precision import MLX_DYNAMIC, MLX_FLOAT, MLX_MIXED, MPS_QUANTS, TORCH_QUANTS, suffix
+from .precision import suffix
 from .settings import defaults, generation_rows, model_context
 from .state import read
 
@@ -86,12 +86,17 @@ def _model_info(repo, revision=None, *, detail=False):
         ctx = meta.get("context_length") if meta else None
         inputs = meta.get("input_modalities") or ["text"] if meta else ["text"]
         display = meta.get("name") if meta else model_id.split("/")[-1]
+        supported = set(meta.get("supported_parameters") or [])
+        known = bool(supported)
+        reasoning = bool(meta.get("reasoning")) or "reasoning" in supported
+        tools = not known or "tools" in supported
         result = dict(
             name=model_id, short_name=display, params=None, layers=None, hidden=None, heads=None, kv_heads=None,
             head_dim=None, max_context=ctx, vocab=None, dtype_stored=None, quantized=None, parts=[], files=[],
-            has_gguf=[], vision="image" in inputs, audio="audio" in inputs, mtp=False, sliding_window=None,
-            chat_template=True, reasoning=True, tool_format="remote", tools=True,
-            defaults=defaults({}, {}, {}, ctx, repo=repo), family=provider, revision="remote",
+            has_gguf=[], vision="image" in inputs, audio="audio" in inputs, mtp=False,
+            recurrent_loop_spec=False, sliding_window=None,
+            chat_template=True, reasoning=reasoning, tool_format="remote" if tools else None, tools=tools,
+            defaults=defaults({}, meta.get("default_parameters") or {}, {}, ctx, repo=repo), family=provider, revision="remote",
             trust_code_files=[], moe=False, backend="remote", warnings=[],
         )
         if detail:
@@ -173,6 +178,11 @@ def _model_info(repo, revision=None, *, detail=False):
                          conf.get("num_next_token_predict_layers") or conf.get("mtp_num_hidden_layers") or
                          any(".mtp." in m["name"] for m in mc["modules"]) or
                          any(k.endswith(".nextn_predict_layers") and v for k, v in gg.items())),
+                recurrent_loop_spec=(
+                    family == "dory"
+                    and str(conf.get("recurrent_kv_cache_mode") or "per_loop") == "per_loop"
+                    and int(conf.get("n_recurrent_loops", 2) or 0) >= 2
+                ),
                 sliding_window=conf.get("sliding_window") or gg_value("attention.sliding_window"),
                 chat_template=bool(template), reasoning=reasoning, tool_format=tool_format, tools=bool(tool_format),
                 defaults=defaults(conf, gen, {k: v["default"] for k, v in card.items()}, context, repo=repo),
@@ -243,82 +253,10 @@ def choice(value, label, group=None, **details):
                 source=None) | details
 
 
-# tests/gpu/claude_mps_int4.py, 2026-11-22: Qwen2.5-0.5B-Instruct, Apple M3, 96 greedy tokens, clipped ranges.
-# KL is per token against the fp16 model along its own continuation; speed is against fp16 in the same run.
-MPS_NOTES = {
-    "mps_int4": dict(quality="Measured KL 0.17 nats per token against fp16 (max 1.12).",
-                     speed="Decode 1.4× fp16 measured; weights 497 MB against 988 MB."),
-    "mps_int4-g128": dict(quality="Measured KL 0.20 nats per token against fp16 (max 1.73).",
-                          speed="Decode 1.6× fp16 measured; weights 474 MB against 988 MB."),
-    "mps_int4-g32": dict(quality="Measured KL 0.10 nats per token against fp16 (max 0.49).",
-                         speed="Decode 0.84× fp16 measured: the extra scales cost more than the smaller weights "
-                               "save; weights 541 MB against 988 MB."),
-}
-
-
 def _precision_choices(model, backend):
-    size = sum(p["bytes"] for p in model["parts"]) or None
-    params = model["params"]
+    from ..quant_formats import choices
 
-    def estimate(value, label, group, bits, *, overhead=0, source="Approximation from checkpoint parameters"):
-        return choice(value, label, group, size_bytes=round(params * (bits + overhead) / 8) if params else None,
-                      note="Approximate size. Unchanged tensors and padding vary by checkpoint.", source=source)
-
-    rows = [choice("keep", "Keep as stored", "Stored", size_bytes=size)]
-    if backend == "llama.cpp":
-        seen = set()
-        for f in model["files"]:
-            if f["name"].endswith(".gguf"):
-                value = Path(f["name"]).stem.split("-")[-1].upper()
-                if value in seen:
-                    continue
-                seen.add(value)
-                rows.append(choice(value, value, "GGUF", size_bytes=f["bytes"], source="Repository file size"))
-        return rows
-    if model["quantized"]:
-        return rows
-    rows += [estimate(key, label, "Float", bits) for key, label, bits in
-             (("bf16", "BFloat16", 16), ("fp16", "Float16", 16), ("fp32", "Float32", 32))]
-    if str(backend).startswith("mlx"):
-        reference = {"mlx q4": "168.8 tok/s", "mlx q6": "124.3 tok/s", "mlx q8": "101.0 tok/s",
-                     "mlx mxfp4": "181.6 tok/s"}
-        for b in (2, 3, 4, 5, 6, 8):
-            for g in (64, 32, 128):
-                rows.append(estimate(f"mlx q{b}" + (f"-g{g}" if g != 64 else ""),
-                                     f"MLX {b}-bit affine · group {g}", "MLX affine", b, overhead=32 / g))
-        rows.extend(choice(f"mlx {name}", f"MLX mixed {name[6:].replace('_', ' / ')}-bit", "MLX mixed",
-                           source="mlx-lm mixed quantization recipe") for name in MLX_MIXED)
-        rows.extend(estimate(f"mlx {key}", key.upper(), "MLX floating formats", bits, overhead=8 / g)
-                    for key, (bits, g) in MLX_FLOAT.items())
-        rows.extend(choice(f"mlx {key}", f"MLX {bits}-bit dynamic", "Dynamic",
-                           note="Per-block calibration measures which weights need more bits.",
-                           source="Bistro KL calibration") for key, bits in MLX_DYNAMIC.items())
-        for row in rows:
-            if row["value"] in reference:
-                row.update(speed=f"{reference[row['value']]} · Qwen3-0.6B",
-                           source="Bistro BENCHMARKS.md, Qwen3-0.6B weight formats on M3")
-            if row["value"] == "mlx q4" and model["short_name"].lower() == "smollm2-360m-instruct":
-                row.update(size_bytes=203_614_080, quality="KLD 0.179 · 8 prompts",
-                           source="Bistro BENCHMARKS.md, SmolLM2-360M quantization probe and Qwen3 decode reference")
-    elif backend == "torch-cpu":
-        for key, label in TORCH_QUANTS.items():
-            if key == "dynamic_int4" and not (platform.system() == "Darwin" and platform.machine() == "arm64"):
-                continue
-            bits = 16 if "fp16" in key else 4 if "int4" in key else 8
-            group = "Dynamic" if key.startswith("dynamic") else "Weight-only"
-            rows.append(estimate(key, label, group, bits))
-    elif backend == "torch-mps":
-        for key, g in MPS_QUANTS.items():
-            row = estimate(key, f"4-bit weights · group {g}", "Weight-only", 4, overhead=64 / g,
-                           source="kernels/mps_int4.py: triton-msl's int4 GEMV, per-group clipping search")
-            if model["parts"]:   # attention, MLP and expert matrices go to 4-bit; embeddings and the head stay
-                row["size_bytes"] = round(sum(p["params"] * (4 + 64 / g) / 8 if p["key"] in ("attention", "mlp", "experts")
-                                              else p["bytes"] for p in model["parts"]))
-            row.update(MPS_NOTES.get(key, {}), on_load=True)   # made at each load in seconds; no copy is saved
-            rows.append(row)
-    if model["parts"] and (backend == "torch-cpu" or str(backend).startswith("mlx")):
-        rows.append(choice("custom", "Custom per part…", "Custom"))
-    return rows
+    return choices(model, backend)
 
 
 @rpc("engine.options", where="host")
@@ -339,19 +277,31 @@ def options(repo="", backend="auto"):
     mlx = str(effective).startswith("mlx")
     llama = effective in kv_formats.GGUF
     mlx_text = effective == "mlx"
-    registry = kv_formats.formats(effective, model=model)
+    api_remote = effective == "remote"
+    registry = [] if api_remote else kv_formats.formats(effective, model=model)
     format_rows = [choice(f.id, f.label, note="Preserves cache precision." if f.exact else "Changes cache precision.",
                           source=f.evidence[0].get("source") if f.evidence and isinstance(f.evidence[0], dict) else None,
                           cache_format=f.describe()) for f in registry]
-    precisions = _precision_choices(model, "llama.cpp" if llama else effective)
+    precisions = [choice("keep", "Provider stored", "Remote")] if api_remote else _precision_choices(
+        model, "llama.cpp" if llama else effective)
     rows = [
-        _row("backend", "Backend", "Backend", "select", "auto",
-             [choice(row["id"], row["label"]) for row in kernels if row["available"]]),
+        _row("backend", "Backend", "Backend", "select", "remote" if api_remote else "auto",
+             [choice("remote", "Provider API")] if api_remote else
+             [choice(row["id"], row["label"]) for row in kernels if row["available"]],
+             why="The selected provider runs this model." if api_remote else ""),
         _row("precision", "Precision", "Precision", "select", "keep", precisions),
         _row("context", "Context length", "Context and KV cache", "integer", model["max_context"],
              low=1, high=model["max_context"], step=1, why="" if model["max_context"] else "The checkpoint declares no context length."),
         _row("attention", "Attention kernel", "Speed", "select", "auto",
-             [choice("auto", "Auto")] + ([choice("sdpa", "SDPA"), choice("eager", "Eager")] if str(effective).startswith("torch") else [])),
+             [choice("auto", "Auto")] + (
+                 ([choice("faturing", "FATuring (T4)"), choice("triton", "Triton")] if effective == "torch-cuda" else [])
+                 + [choice("sdpa", "SDPA"), choice("eager", "Eager")]
+                 if str(effective).startswith("torch") else [])),
+        _row("cuda_graphs", "CUDA graphs", "Speed", "select", "auto",
+             [choice("auto", "Decode graphs"), choice("full", "Full + piecewise"), choice("off", "Off (eager)")],
+             why="" if effective == "torch-cuda" else "CUDA graphs apply to CUDA GPUs."),
+        _row("max_batch", "Batch size", "Speed", "integer", 8, low=1, high=32, step=1,
+             why="" if effective == "torch-cuda" else "Batched serving applies to CUDA GPUs."),
         _row("kv.format", "Cache format", "Context and KV cache", "select", "auto",
              [choice("auto", "Automatic"), *format_rows]),
         _row("kv.boundary_layers", "Protect edge attention layers", "Context and KV cache", "integer", 2,
@@ -372,13 +322,19 @@ def options(repo="", backend="auto"):
              [choice("builtin", "Built-in"), choice("auto", "Measure kernels")],
              why="" if effective == "torch-mps" or remote and effective == "torch-cuda"
              else "This backend uses its built-in kernels."),
-        _row("speculative.mode", "Speculative decoding", "Speed", "select", "off",
-             [choice("off", "Off"), *([choice("prompt lookup", "Prompt lookup")] if mlx_text or str(effective).startswith("torch") else []),
+        _row("speculative.mode", "Speculative decoding", "Speed", "select", "off" if api_remote else "auto",
+             ([] if api_remote else [choice("auto", "Automatic")])
+             + [choice("off", "Off"), *([choice("prompt lookup", "Prompt lookup")] if mlx_text or llama or str(effective).startswith("torch") else []),
               *([choice("draft model", "Draft model")] if mlx_text or llama or str(effective).startswith("torch") else []),
-              *([choice("mtp", "Checkpoint MTP")] if model.get("mtp") and (llama or str(effective).startswith("torch")) else []),
-              *([choice("self · early exit", "Self · early exit"), choice("self · layer skip", "Self · layer skip"),
+              *([choice("mtp", "Checkpoint MTP")]
+                if model.get("mtp") and (llama or mlx_text or str(effective).startswith("torch")) else []),
+              *([choice("eagle", "EAGLE")] if effective == "torch-cuda" else []),
+              *([choice("self · early exit", "Self · early exit")]
+                if (mlx_text and model.get("recurrent_loop_spec")) or str(effective).startswith("torch") else []),
+              *([choice("self · layer skip", "Self · layer skip"),
                  choice("block drafter", "Block drafter")] if str(effective).startswith("torch") else [])],
-             why="The multimodal worker does not use this draft policy." if effective == "mlx-vlm" else ""),
+             why="The provider owns decoding; local draft policies do not apply." if api_remote else
+                  "The multimodal worker does not use this draft policy." if effective == "mlx-vlm" else ""),
         _row("speculative.repo", "Draft model", "Speed", "text", "",
              why="" if mlx_text or llama or str(effective).startswith("torch") else "This route uses prompt lookup."),
         _row("speculative.tokens", "Draft tokens", "Speed", "integer", 4, low=1, high=16, step=1),
@@ -436,6 +392,29 @@ def generation_fields(repo="", backend="auto"):
     effective = (live["backend"] if repo and live["repo"] == repo else model.get("backend")) if backend == "auto" else backend
     effective = "torch" if str(effective).startswith("torch") or not effective else effective
     return generation_rows(model, effective)
+
+
+@rpc("engine.spec_status", where="host")
+def spec_status(repo="", backend="auto", revision=""):
+    """The automatic speculation verdict for this model on this machine, and its measured acceptance."""
+    from . import spec_auto, state
+
+    live = read()
+    runtime = backend
+    if backend in ("", "auto") and live.get("repo") == repo:
+        runtime = live.get("backend") or "mlx"
+    if backend in ("", "auto") and not live.get("loaded"):
+        # before a load, show the verdict this repository already earned on any runtime of this machine
+        for candidate in ("mlx", "torch", "llama.cpp"):
+            if spec_auto.get(repo, revision or "", candidate):
+                runtime = candidate
+                break
+    row = spec_auto.status(repo, runtime, revision or "")
+    chosen = ((live.get("execution") or {}).get("speculative") or {}) if live.get("repo") == repo else {}
+    if chosen:
+        row["chosen"] = {key: chosen.get(key) for key in
+                         ("mode", "rung", "repo", "tokens", "auto", "reason", "guard", "pending", "candidates")}
+    return row
 
 
 @rpc("engine.presets", where="host")

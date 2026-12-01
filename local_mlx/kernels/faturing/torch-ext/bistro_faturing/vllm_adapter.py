@@ -12,8 +12,10 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadataBuilder,
 )
 
-from . import wheel
+from . import supports_d256, wheel
 from .prefill import is_fresh_prefill
+
+_BASE_HEAD_DIMS = frozenset((32, 64, 96, 128))
 
 
 @dataclass
@@ -39,12 +41,13 @@ class FATuringImpl(TritonAttentionImpl):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._fat_varlen = wheel().flash_attn_varlen_func
+        self._fat_head_ok = self.head_size in _BASE_HEAD_DIMS or (self.head_size == 256 and supports_d256())
 
     def forward(self, layer, query, key, value, kv_cache, attn_metadata, output,
                 output_scale=None, output_block_scale=None):
         if (
             attn_metadata is not None and getattr(attn_metadata, "fat_prefill", False)
-            and self.head_size == 256 and self.attn_type == AttentionType.DECODER
+            and self._fat_head_ok and self.attn_type == AttentionType.DECODER
             and self.kv_cache_dtype in ("auto", "float16")
             and self.sliding_window == (-1, -1) and self.sinks is None
             and self.alibi_slopes is None and not self.logits_soft_cap

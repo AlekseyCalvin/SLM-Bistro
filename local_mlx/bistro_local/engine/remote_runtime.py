@@ -47,20 +47,30 @@ def _terminal(events):
 def _bundle(path):
     from ..train.remote import REPO, SRC
 
+    entries = []
+    for source, target in ((REPO / "bistro", "bistro"), (SRC / "bistro_local", "bistro_local")):
+        for file in source.rglob("*.py"):
+            rel = file.relative_to(source)
+            if not file.is_symlink() and not any(part.startswith(".") or part in ("__pycache__", "web") for part in rel.parts):
+                entries.append((str(Path(target) / rel), file))
+    # Some settings and fallback model recipes are static package data.
+    for file in (SRC / "bistro_local" / "train").glob("*.json"):
+        entries.append((str(Path("bistro_local/train") / file.name), file))
+    for name in ("faturing", "fp8-w8a16-turing", "mtp-input"):
+        source = SRC / "kernels" / name / "torch-ext"
+        for file in source.rglob("*.py"):
+            if not file.is_symlink() and "__pycache__" not in file.relative_to(source).parts:
+                entries.append((str(file.relative_to(source)), file))
+    entries.sort(key=lambda item: item[0])
+    digest = hashlib.sha256()
     with tarfile.open(path, "w:gz") as archive:
-        for source, target in ((REPO / "bistro", "bistro"), (SRC / "bistro_local", "bistro_local")):
-            for file in source.rglob("*.py"):
-                rel = file.relative_to(source)
-                if not file.is_symlink() and not any(part.startswith(".") or part in ("__pycache__", "web") for part in rel.parts):
-                    archive.add(file, str(Path(target) / rel), recursive=False)
-        # Some settings and fallback model recipes are static package data.
-        for file in (SRC / "bistro_local" / "train").glob("*.json"):
-            archive.add(file, str(Path("bistro_local/train") / file.name), recursive=False)
-        for name in ("faturing", "fp8-w8a16-turing", "mtp-input"):
-            source = SRC / "kernels" / name / "torch-ext"
-            for file in source.rglob("*.py"):
-                if not file.is_symlink() and "__pycache__" not in file.relative_to(source).parts:
-                    archive.add(file, str(file.relative_to(source)), recursive=False)
+        for arcname, file in entries:
+            digest.update(arcname.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(file.read_bytes())
+            digest.update(b"\0")
+            archive.add(file, arcname, recursive=False)
+    return digest.hexdigest()[:16]
 
 
 class Transport:
@@ -252,17 +262,41 @@ while True:
 
     def boot(self, stop):
         prefix = f"from pathlib import Path\np=Path({str(self.root)!r})\n"
-        probe = self.poll(prefix + f"print({_PREFIX!r}+str((p/'ready').is_file()))")
-        if _PREFIX + "True" in probe:
-            return
-        progress.activity("remote", "Preparing the inference worker on the Compute machine")
-        self.poll(prefix + "p.mkdir(mode=0o700,parents=True,exist_ok=True)")
         with tempfile.TemporaryDirectory(prefix="bistro-inference-package-") as temp:
             file = Path(temp) / "code.tgz"
-            _bundle(file)
+            bundle_sha = _bundle(file)
+            probe = self.poll(prefix + f"""import json, os
+ready = (p/'ready').is_file()
+sha = (p/'bundle.sha').read_text().strip() if (p/'bundle.sha').is_file() else ''
+alive = False
+try:
+    os.kill(int((p/'launched').read_text()), 0); alive = True
+except (OSError, ValueError):
+    alive = False
+print({_PREFIX!r} + json.dumps(dict(ready=ready, sha=sha, alive=alive)))
+""")
+            state_row = next((json.loads(x[len(_PREFIX):]) for x in probe.splitlines() if x.startswith(_PREFIX)), {})
+            if state_row.get("ready") and state_row.get("alive") and state_row.get("sha") == bundle_sha:
+                return
+            if state_row.get("alive") or state_row.get("ready"):
+                progress.activity("remote", "Updating the inference worker on the Compute machine")
+                self.poll(prefix + """import os, signal, time
+try:
+    pid = int((p/'launched').read_text())
+    os.killpg(pid, signal.SIGTERM)
+    time.sleep(.4)
+except (OSError, ValueError):
+    pass
+for name in ('launched', 'ready', 'exit_status', 'bundle.sha'):
+    (p/name).unlink(missing_ok=True)
+""")
+            else:
+                progress.activity("remote", "Preparing the inference worker on the Compute machine")
+            self.poll(prefix + "p.mkdir(mode=0o700,parents=True,exist_ok=True)")
             if stop is not None and stop.is_set():
                 raise InterruptedError("Remote setup cancelled")
             self.upload(file)
+            self.poll(prefix + f"(p/'bundle.sha').write_text({bundle_sha!r})\n")
         from ..remote_env import PROBE
         setup = """set -eu
 echo "Unpacking the code"
@@ -512,8 +546,6 @@ def load(settings, stop, transport=None):
             from .host import facts
             model = facts(settings.repo, settings.revision or None)
             spec["_checkpoint_scheme"] = str((model.get("quantized") or {}).get("scheme") or "").lower()
-        if spec.get("compile"):
-            spec["compile"] = False
         gpu = session.get("hardware", {}).get("gpu") or session["name"]
         archive = _triton_archive(settings.repo, settings.revision, gpu)
         if spec["backend"] == "torch-cuda" and archive.is_file():
@@ -529,17 +561,14 @@ def load(settings, stop, transport=None):
                 progress.relay_model_load(value, relay)
             elif event == "activity":
                 stage = value.get("stage")
-                if not relay and stage in ("setup", "download"):
+                if not relay and stage in ("setup", "download", "weights"):
                     progress.stage(stage, detail=value["text"])
                 else:
                     progress.activity("remote", value["text"])
             elif not relay and event == "stage" and value.get("stage") == "load":
-                progress.stage("weights", detail="Initialize the serving engine and run its startup checks")
+                progress.stage("weights", detail=value.get("detail") or "Initialize the serving engine and run its startup checks")
         if not result or not result.get("loaded"):
             raise InterruptedError("Remote load ended before the model was ready")
-        if getattr(settings, "compile", False):
-            result.setdefault("execution", {}).setdefault("unavailable", {})["compile"] = (
-                "Compute chat uses prebuilt kernels and CUDA graphs where available.")
         key = result.get("execution", {}).get("compile_cache", {}).get("key")
         if compile_cache.is_key(key):
             transport.compile_caches[settings.repo] = key

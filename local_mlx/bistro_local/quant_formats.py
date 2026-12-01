@@ -324,6 +324,11 @@ def torch_formats(model, backend) -> list[Format]:
                               note=_note("4-bit weights in groups along the input dimension, decoded by Bistro's Metal "
                                          "GEMV. The only format with a native MPS kernel here, made at each load."),
                               source="kernels/mps_int4.py; triton-msl int4 GEMV"))
+    if backend == "torch-cuda":
+        out.append(Format("fp8", "FP8 · per-channel (Ada+)", "Float", 8.0, stored=False,
+                          note=_note("Per-channel FP8 weights with dynamic per-token activations on CUTLASS SM89+ "
+                                     "(L4, H100). Halves weight bandwidth with near-BF16 quality."),
+                          source="vLLM CUTLASS SM89 FP8 GEMM"))
     for value, label, bpw, why, source in _torch_extra(c, backend):
         out.append(Format(value, label, "Weight-only", bpw, 64, stored=not value.startswith(("torchao", "hqq")),
                           note=_note(why), source=source))
