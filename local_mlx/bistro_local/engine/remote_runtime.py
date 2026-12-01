@@ -26,6 +26,40 @@ _KEYS = frozenset(("load", "unload", "generate", "tokens", "vllm_measure", "vllm
                    "vllm_env_export", "compile_key", "compile_pack"))
 
 
+def inline_local_media(messages: list[dict]) -> list[dict]:
+    """Convert local image file paths in chat messages to base64 data URLs before sending to a remote VM."""
+    from .. import media
+
+    if not media.has_media(messages):
+        return messages
+    import copy
+    import mimetypes
+
+    out = copy.deepcopy(messages)
+    for msg in out:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            for key in ("image", "image_url", "url", "path"):
+                val = part.get(key)
+                if isinstance(val, dict) and isinstance(val.get("url"), str):
+                    src = val["url"]
+                    if not src.startswith(("data:", "http://", "https://")):
+                        p = Path(src).expanduser()
+                        if p.is_file() and p.stat().st_size <= (64 << 20):
+                            mime = mimetypes.guess_type(p.name)[0] or "image/png"
+                            val["url"] = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+                elif isinstance(val, str) and not val.startswith(("data:", "http://", "https://")):
+                    p = Path(val).expanduser()
+                    if p.is_file() and p.stat().st_size <= (64 << 20):
+                        mime = mimetypes.guess_type(p.name)[0] or "image/png"
+                        part[key] = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+    return out
+
+
 def _hf_token() -> str:
     """Resolve the person's Hugging Face token in memory; never log, write to disk, or send to the page."""
     try:
@@ -245,7 +279,7 @@ class Transport:
         self._log_pending = rows.pop()
         for line in rows:
             text = _ANSI.sub("", line.decode("utf-8", "replace")).strip()
-            if text:
+            if text and not text.startswith("[BISTRO Activity]"):
                 progress.activity("remote", text[:240])
 
     def _events(self, prefix, cursor, watch):

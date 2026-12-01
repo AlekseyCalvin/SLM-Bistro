@@ -92,12 +92,18 @@ class VllmPolicyTests(unittest.TestCase):
             with self.assertRaises(v.Unsupported):
                 v._prepare_vllm_lora(root, [{"path": str(dora), "w": 1.0, "label": "dora"}])
 
-            # Worker log lines piggyback into Activity cleanly without ANSI escapes.
+            # Worker log lines piggyback into Activity cleanly without ANSI escapes or raw Activity JSON.
             t = remote_runtime.Transport(dict(id="logtest", provider="colab", resource="unused", deadline=time.time() + 60))
             seen = []
             with patch.object(remote_runtime.progress, "activity", side_effect=lambda kind, text: seen.append((kind, text))):
-                t._emit_worker_log(b"\x1b[32mINFO vLLM engine ready\x1b[0m\nsecond line\n")
+                t._emit_worker_log(b"\x1b[32mINFO vLLM engine ready\x1b[0m\n[BISTRO Activity] {\"ignored\":true}\nsecond line\n")
             self.assertEqual(seen, [("remote", "INFO vLLM engine ready"), ("remote", "second line")])
+
+            # Local images are inlined as base64 data URLs before remote transport.
+            img = root / "dot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            inlined = remote_runtime.inline_local_media([{"role": "user", "content": [{"type": "image", "image": str(img)}]}])
+            self.assertTrue(inlined[0]["content"][0]["image"].startswith("data:image/png;base64,"))
 
     def test_deck_speculative_fp8_kv_cuda_graphs_and_batching(self):
         # Auto speculation chooses ngram on standard models and mtp when checkpoint has MTP heads.

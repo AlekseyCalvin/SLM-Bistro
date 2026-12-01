@@ -35,14 +35,14 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
     from .. import serve
 
     stop = _TurnStop(cancel)
-    from .remote_runtime import RemoteBundle
+    from .remote_runtime import RemoteBundle, inline_local_media
 
     with serve.LOCK:
         bundle = _bundle()
         if isinstance(bundle, RemoteBundle):
             try:
                 for event, value in bundle.transport.request("generate",
-                        dict(messages=messages, tools=tools or [], settings=asdict(settings)), stop):
+                        dict(messages=inline_local_media(messages), tools=tools or [], settings=asdict(settings)), stop):
                     if event == "stats" and (measurement := (value.get("runtime") or {}).get("compile_measurement")):
                         from . import state
 

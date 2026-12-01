@@ -936,19 +936,28 @@ def sampling_kwargs(settings, max_new, tokenizer):
     return kwargs
 
 
-def _prompt(tokenizer, messages, settings=None, tools=None):
+def _prompt(tokenizer, messages, settings=None, tools=None, *, multimodal=False):
     from .prompt import render
-    from ..media import has_media
+    from ..media import has_media, load_image, parts
 
-    if has_media(messages):
-        raise Unsupported("This GPU route serves text chat. Select the Transformers route for media.")
     opts = dict(settings.template_kwargs or {}) if settings else {}
     if settings and settings.reasoning in ("on", "off"):
         opts["enable_thinking"] = settings.reasoning == "on"
+    if has_media(messages):
+        if not multimodal:
+            raise Unsupported("This GPU route serves text chat. Select a vision-capable model or the Transformers route for media.")
+        normalized, media_map = parts(messages)
+        if media_map.get("audio") or media_map.get("video"):
+            raise Unsupported("Audio and video inputs use the Transformers worker.")
+        images = [load_image(src) for src in media_map.get("image") or ()]
+        prompt = tokenizer.apply_chat_template(normalized, tokenize=False, add_generation_prompt=True, **opts)
+        bos = getattr(tokenizer, "bos_token", None)
+        ids = tokenizer.encode(prompt, add_special_tokens=bos is None or not prompt.startswith(bos))
+        return ids, None, "", {"prompt": prompt, "multi_modal_data": {"image": images}}
     prompt, fmt, prefill = render(tokenizer, messages, tools, template_kwargs=opts)
     bos = getattr(tokenizer, "bos_token", None)
     ids = tokenizer.encode(prompt, add_special_tokens=bos is None or not prompt.startswith(bos))
-    return ids, fmt, prefill
+    return ids, fmt, prefill, None
 
 
 def _write(out, event, value):
@@ -1292,7 +1301,12 @@ async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=
     start = time.perf_counter()
     requested = GenSettings(**data["settings"])
     settings = normalize(requested, context, len(tokenizer))
-    ids, fmt, prefill = _prompt(tokenizer, data["messages"], settings, data.get("tools"))
+    multimodal = bool(getattr(getattr(engine, "model_config", None), "is_multimodal_model", False))
+    prompt_out = _prompt(tokenizer, data["messages"], settings, data.get("tools"), multimodal=multimodal)
+    if len(prompt_out) == 4:
+        ids, fmt, prefill, mm_input = prompt_out
+    else:
+        ids, fmt, prefill, mm_input = (*prompt_out, None)
     max_new = min(context - len(ids), settings.max_new_tokens)
     if max_new <= 0:
         raise ValueError(f"The prompt has {len(ids)} tokens and the context is {context}")
@@ -1311,7 +1325,8 @@ async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=
     finished, finish, ttft, count = False, "stop", 0., 0
     stop_sequence = None
     gen_kwargs = {"lora_request": lora_request} if lora_request is not None else {}
-    async with aclosing(engine.generate({"prompt_token_ids": ids}, params, request_id, **gen_kwargs)) as stream:
+    engine_input = mm_input if mm_input is not None else {"prompt_token_ids": ids}
+    async with aclosing(engine.generate(engine_input, params, request_id, **gen_kwargs)) as stream:
         next_output = asyncio.create_task(anext(stream, None))
         try:
             while not finished and not cancel.exists():
@@ -1449,7 +1464,7 @@ async def _greedy(engine, tokenizer, data, cancel):
 
     settings = GenSettings(temperature=0, reasoning="off")
     messages = [{"role": "user", "content": data["prompt"]}]
-    ids, _, _ = _prompt(tokenizer, messages, settings)
+    ids = _prompt(tokenizer, messages, settings)[0]
     params = SamplingParams(temperature=0, max_tokens=data["tokens"], ignore_eos=True, detokenize=False,
                             output_kind=RequestOutputKind.FINAL_ONLY)
     if engine.vllm_config.speculative_config is not None:
