@@ -1040,8 +1040,18 @@ def _lookup(hist: list[int], k: int, max_ngram: int = 3) -> list[int]:
     return []
 
 
+def verify_pick(logp, draft: int, sampler=None):
+    """One target row's accept-or-resample decision for a deterministic draft.
+
+    The draw is from the processed target distribution p. Emitting it only when it equals the draft,
+    and otherwise emitting the draw, is exactly sampling from p: the draft token is never counted twice,
+    and every other token keeps its own probability. Greedy is argmax (temperature 0's plain rule)."""
+    t = int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item())
+    return t, t == int(draft)
+
+
 def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, max_tokens: int,
-                  stop: Callable[[], bool], drafter: Callable | None = None):
+                  stop: Callable[[], bool], drafter: Callable | None = None, stats_out: dict | None = None):
     """Yield (token, came_from_the_draft) pairs. `drafter(hist, last, k)` proposes tokens (default: prompt lookup).
     Each check feeds [last, d1..dk] in one pass; greedy targets accept the longest agreeing prefix, sampled targets
     accept a draft token d with probability p(d) and otherwise resample from p with d removed (accept-or-resample for
@@ -1063,10 +1073,18 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
     hist = list(prompt)
     y = hist[-1]
     produced = 0
+    rounds = drafted = accepted_total = 0
+    if stats_out is not None:
+        stats_out.update(rounds=0, drafted=0, accepted=0, acceptance=0.0)
     while produced < max_tokens and not stop():
         draft = propose(hist, y, k)
         if packed_cap is not None and len(draft) >= packed_cap:
             draft = draft[: packed_cap - 1]
+        rounds += 1
+        drafted += len(draft)
+        if stats_out is not None:
+            stats_out.update(rounds=rounds, drafted=drafted,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
         n_fed = 1 + len(draft)
         # n_fed >= 2 uses _update_concat on RotatingKVCache so pre-verify arrays are never mutated in place.
         snaps = snapshot_cache_rollback(cache, copy_slot=False) if draft else None
@@ -1078,11 +1096,16 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             ctx = mx.array(hist + out)
             for pr in processors:
                 lj = pr(ctx, lj)
+            # Match `mlx_lm.generate.generate_step` exactly: plain decoding
+            # subtracts the row logsumexp in the model dtype and its greedy
+            # sampler argmaxes that. A "more precise" fp32 log-softmax would
+            # pick the raw-logit argmax at a near-tie and break token identity
+            # with plain decoding (the spec path's lossless contract).
             logp = lj - mx.logsumexp(lj, axis=-1, keepdims=True)
             if j < len(draft):
                 d = draft[j]
-                t = int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item())
-                if t == d:
+                t, same = verify_pick(logp, d, sampler)
+                if same:
                     out.append(d)
                     accepted += 1
                     continue
@@ -1091,6 +1114,10 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             out.append(int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item()))
         if feedback is not None:
             feedback(len(draft), accepted)
+        accepted_total += accepted
+        if stats_out is not None:
+            stats_out.update(accepted=accepted_total,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
         n_keep = len(out)          # y plus the accepted drafts are now cached; the bonus token is fed next round
         if snaps is not None and n_keep < n_fed:
             rollback_cache(cache, snaps, n_fed, n_keep)
@@ -1099,8 +1126,11 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             produced += 1
             yield t, i < accepted
             if produced >= max_tokens or stop():
-                return
+                break
         y = out[-1]
+        if stats_out is not None:
+            stats_out.update(rounds=rounds, drafted=drafted, accepted=accepted_total,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
 
 
 def pld_generate(model, cache, prompt: list[int], k: int, sampler, processors, max_tokens: int, stop: Callable[[], bool]):

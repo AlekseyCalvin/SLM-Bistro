@@ -75,9 +75,9 @@ def repetition_score(tokens, width=3):
 
 
 class LookupGate:
-    def __init__(self, prompt, lookup):
+    def __init__(self, prompt, lookup, force_off=False):
         self.lookup = lookup
-        self.enabled = repetition_score(prompt) >= .02
+        self.enabled = (not force_off) and repetition_score(prompt) >= .02
         self.steps = self.accepted = self.cooldown = 0
 
     def __call__(self, history, last, count):
@@ -138,6 +138,10 @@ def prepare_torch(bundle, spec, why):
             finally:
                 speculative._DRAFTS.clear()
             bundle._engine_draft_tokenizer = tok
+        elif spec.get("auto"):
+            # Auto loads a trained block drafter lazily on its first turn: the first chat on the n-gram
+            # rung never waits for the block checkpoint's weights.
+            spec["repo"] = source
         else:
             bundle._engine_block = speculative.BlockDrafter(source, bundle.model, None)
         if lease is not None:
@@ -154,8 +158,22 @@ def torch_draft(bundle, spec, kwargs):
     from bistro import speculative
 
     mode = spec["mode"]
-    if mode == "block drafter":
-        return getattr(bundle, "_engine_block", None)
+    if mode in ("block drafter", speculative.BLOCK_MODE):
+        block = getattr(bundle, "_engine_block", None)
+        if block is None and spec.get("repo"):
+            source = str(spec["repo"])
+            if "::" not in source and not Path(source).expanduser().is_dir():
+                from .. import library
+                lease = library.Lease(source)
+                source = str(lease.prepare())
+                try:
+                    block = speculative.BlockDrafter(source, bundle.model, None)
+                finally:
+                    lease.success()
+            else:
+                block = speculative.BlockDrafter(source, bundle.model, None)
+            bundle._engine_block = block
+        return block
     if mode == "draft model":
         assistant, tok = getattr(bundle, "_engine_draft", None), getattr(bundle, "_engine_draft_tokenizer", None)
         if assistant is None:

@@ -285,6 +285,13 @@ def mlx_pipeline(settings, tokenizer, eos, *, model=None, max_kv=0, max_new=None
             lens.capture(scores, token)
         return token
 
+    if not settings.xtc_probability:
+        def probs_fn(logits):
+            scores = transform(logits.astype(mx.float32))
+            return mx.softmax(scores, axis=-1)
+
+        sampler._bistro_probs_fn = probs_fn
+
     return sampler, procs
 
 

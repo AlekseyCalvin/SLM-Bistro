@@ -143,7 +143,8 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          "https://developer.apple.com/documentation/appkit/nsopenpanel"),
         ("jundot/oMLX", "hot / cold KV tiers, write-through with fsync, memory enforcer, idle unload, MoE expert offload",
          GH + "jundot/omlx"),
-        ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts on MLX", AX + "2211.17192"),
+        ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts and loop-0 Dory self-speculation on MLX", AX + "2211.17192"),
+        ("Zhang et al. 2023, Draft & Verify; Elhoushi et al. 2024, LayerSkip", "lossless early-exit / loop-0 self-speculation reusing shared prefix K/V caches (`dory_selfspec.py`)", AX + "2404.16710"),
         ("Saxena 2023, Prompt Lookup Decoding", "n-gram drafts from the context", GH + "apoorvumang/prompt-lookup-decoding"),
         ("MTPLX (Apache-2.0) · Powered by MTPLX", "verify-shape affine matmul, packed GQA attention, fused add+RMSNorm, "
          "checkpoint MTP drafting and device draft chains ported to `mx.fast.metal_kernel` (`bistro_local/mlx_fast/`)",
