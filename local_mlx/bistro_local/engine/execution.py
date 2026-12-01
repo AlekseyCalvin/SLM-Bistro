@@ -260,6 +260,7 @@ def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
     release_kernel_choice(bundle)
     policy = getattr(request, "kernel_policy", "builtin")
     choice = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False, "rows": []}
+    progress.stage("kernel", detail="Check compatible candidates" if policy == "auto" else "Built-in")
     if policy == "auto":
         if kind != "torch" or getattr(bundle, "runtime", None) != "torch · mps":
             choice["reason"] = "No measured candidates for this local backend."
@@ -289,6 +290,7 @@ def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
                     choice = measured
                     bundle._engine_kernel_undo = undo
     bundle._engine_kernel_choice = choice
+    progress.stage("kernel", detail=" · ".join(filter(None, (choice["label"], choice.get("reason")))))
     previous = (old.get("winner", "builtin"), old.get("version", ""))
     current = (choice["winner"], choice["version"])
     if previous != current:

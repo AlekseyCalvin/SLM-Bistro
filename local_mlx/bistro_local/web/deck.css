@@ -270,6 +270,12 @@
 .pk-act { all: unset; cursor: pointer; font-family: var(--nx-mono); font-size: 1rem; color: var(--nx-gilt); white-space: nowrap; }
 .pk-act:hover, .pk-act:focus-visible { color: var(--nx-ink); }
 
+/* The load journal reports one stage's fraction at a time. */
+.nx-load-dock .ld-stages li { align-content: start; min-width: 0; }
+.nx-load-dock .ld-stage-name { display: flex; justify-content: space-between; gap: .35rem; min-width: 0; }
+.nx-load-dock .ld-stage-time { font: .9rem var(--nx-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.nx-load-dock .ld-stage-progress { grid-column: 2; width: 100%; height: .4rem; accent-color: var(--nx-teal); }
+
 /* Context · cache from the engine's plan (2026-11-21): growth, the policy's steps in token order, the projection */
 .dk-ctx .dk-kv { text-align: left; margin-top: 0; white-space: normal; }
 .dk-kvf { white-space: normal; overflow-wrap: anywhere; }
