@@ -49,6 +49,17 @@ class Bundle:
     note: str = ""
 
 
+def provider_for(repo: str) -> str | None:
+    """Provider-backed representation ids use the API; local ids keep the existing loader."""
+    from . import openrouter_free
+    parsed = openrouter_free.parse_remote(repo)
+    return parsed[0] if parsed and parsed[0] == "openrouter" else None
+
+
+def is_api_model(repo: str) -> bool:
+    return provider_for(repo) is not None
+
+
 class Engine:
     def __init__(self):
         self.current: Bundle | None = None
@@ -59,20 +70,21 @@ class Engine:
         with self.lock:
             previous,self.current = self.current,None
             gc.collect()
-            if HAS_MLX:
-                from .mlx_engine import on_mlx
-                def clear():
-                    import mlx.core as mx
-                    mx.synchronize()
-                    mx.clear_cache()
-                on_mlx(clear)
-            import torch
-            if torch.backends.mps.is_available():
-                torch.mps.empty_cache()
+            if previous is not None and previous.backend != "openrouter":
+                if HAS_MLX:
+                    from .mlx_engine import on_mlx
+                    def clear():
+                        import mlx.core as mx
+                        mx.synchronize()
+                        mx.clear_cache()
+                    on_mlx(clear)
+                import torch
+                if torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
             from .library import release
             release(previous)
 
-    def load(self, repo: str, kind: str = "embedding", backend: str = "auto") -> Bundle:
+    def _load_local(self, repo: str, kind: str = "embedding", backend: str = "auto") -> Bundle:
         from .remote_code import install
         install()
         from bistro.config import resolve_repo_id
@@ -142,15 +154,55 @@ class Engine:
             self.current = bundle
             return bundle
 
+    def load(self, repo: str, kind: str = "embedding", backend: str = "auto") -> Bundle:
+        """Load a local representation or bind an API embedding model without evicting chat weights."""
+        if provider_for(repo) is None:
+            return self._load_local(repo, kind, backend)
+        if kind != "embedding":
+            raise ValueError("This API route provides embeddings, not a cross-encoder reranking head")
+        if backend not in ("auto", "openrouter"):
+            raise ValueError("OpenRouter embeddings run on the OpenRouter API backend")
+        from . import openrouter_free
+        raw = str(repo).strip()
+        model_id = raw[len("openrouter:"):] if raw.startswith("openrouter:") else raw
+        meta = openrouter_free.get_model(model_id)
+        if not meta.get("can_embed"):
+            raise ValueError(f"{model_id} is not listed as an OpenRouter embedding model")
+        with self.lock:
+            if self.current and self.current.repo == raw and self.current.kind == kind and self.current.backend == "openrouter":
+                return self.current
+            if self.current is not None:
+                self.unload()
+            config = {"pooling": "provider-defined", "provider": "openrouter", "model_id": model_id,
+                      "dimensions": meta.get("dimensions"), "architecture": meta.get("architecture") or {},
+                      "pricing": meta.get("pricing") or {}, "supported_parameters": meta.get("supported_parameters") or []}
+            bundle = Bundle(raw, kind, "openrouter", None, None, config,
+                            "Pooling and tokenization are defined by the selected OpenRouter endpoint")
+            bundle.requested = backend
+            self.current = bundle
+            return bundle
+
     def embed(self, repo: str, texts: list, backend: str = "auto", batch_size: int = 8,
-              max_length: int = 512, pooling: str = "auto", normalize: bool = True) -> np.ndarray:
+              max_length: int = 512, pooling: str = "auto", normalize: bool = True,
+              dimensions: int | None = None) -> np.ndarray:
         with self.lock:
             b = self.load(repo, "embedding", backend)
             start = time.perf_counter()
             vectors = []
+            prompt_tokens = 0
             for begin in range(0, len(texts), max(1, int(batch_size))):
                 batch = texts[begin:begin + max(1, int(batch_size))]
-                if b.backend == "mlx":
+                if b.backend == "openrouter":
+                    if pooling != "auto":
+                        raise ValueError("OpenRouter embeddings use the endpoint's fixed pooling; choose Automatic")
+                    if not all(isinstance(t, str) for t in batch):
+                        raise ValueError("This embedding route accepts text inputs")
+                    from . import openrouter_free
+                    response = openrouter_free.embed(b.config["model_id"], batch, dimensions=dimensions)
+                    vectors.append(np.asarray(response["embeddings"], dtype=np.float32))
+                    prompt_tokens += int((response.get("usage") or {}).get("prompt_tokens") or 0)
+                    continue
+                elif b.backend == "mlx":
                     from .mlx_engine import on_mlx
                     def infer():
                         import mlx.core as mx
@@ -222,10 +274,18 @@ class Engine:
             if not vectors:
                 raise ValueError("Supply at least one embedding input")
             result = np.concatenate(vectors, axis=0)
+            if dimensions is not None:
+                dim = int(dimensions)
+                if not 0 < dim <= result.shape[1]:
+                    raise ValueError("dimensions must lie within the model's embedding width")
+                if b.backend != "openrouter":
+                    result = result[:, :dim]
             if normalize:
                 result = result / np.maximum(np.linalg.norm(result, axis=-1, keepdims=True), 1e-12)
             self.last = {"kind": "embedding", "backend": b.backend, "count": len(texts),
-                         "seconds": time.perf_counter() - start, "dimensions": result.shape[-1], "note": b.note}
+                         "seconds": time.perf_counter() - start, "dimensions": result.shape[-1], "note": b.note,
+                         "prompt_tokens": prompt_tokens if b.backend == "openrouter" else None, "pooling": b.config.get("pooling"),
+                         "provider": b.config.get("provider"), "model_id": b.repo}
             return result
 
     def rerank(self, repo: str, query: str, documents: list[str], backend: str = "auto", top_n: int | None = None,
@@ -260,7 +320,7 @@ class Engine:
 
 
 from .library import wrap_loader as _library_loader
-Engine.load = _library_loader(Engine.load)
+Engine._load_local = _library_loader(Engine._load_local)
 ENGINE = Engine()
 
 

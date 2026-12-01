@@ -210,6 +210,9 @@ def _prepare_attachments(attachments: list[dict[str, Any]] | None) -> tuple[list
                 try:
                     data = p.read_bytes()
                     rec["bytes"] = len(data)
+                    if p.suffix.lower() in _AUDIO_SUFFIXES:
+                        normalized.append(rec)
+                        continue
                     if b"\0" not in data[:4096]:
                         txt = data.decode("utf-8", errors="replace")
                         snippet = txt[:8000]
@@ -225,7 +228,8 @@ def _prepare_attachments(attachments: list[dict[str, Any]] | None) -> tuple[list
 
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
-_IMAGE_LIMIT = 64 << 20   # media.load_image's own bound for inline data
+_AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".aiff", ".aif"}
+_MEDIA_LIMIT = 64 << 20   # bounded inline media, matching the image path
 
 
 def _attached_images(attachments: list[dict[str, Any]]) -> list[str]:
@@ -235,11 +239,37 @@ def _attached_images(attachments: list[dict[str, Any]]) -> list[str]:
         p = Path(str(rec.get("path") or "")).expanduser()
         if rec.get("kind") == "file" and p.suffix.lower() in _IMAGE_SUFFIXES and p.is_file():
             try:
-                if p.stat().st_size <= _IMAGE_LIMIT:
+                if p.stat().st_size <= _MEDIA_LIMIT:
                     out.append(str(p.resolve()))
             except OSError:
                 pass
     return out
+
+
+def _attached_audio(attachments: list[dict[str, Any]]) -> list[str]:
+    """Local audio files kept as paths; the provider adapter performs bounded base64 encoding."""
+    out = []
+    for rec in attachments:
+        p = Path(str(rec.get("path") or "")).expanduser()
+        if rec.get("kind") in ("file", "audio") and p.suffix.lower() in _AUDIO_SUFFIXES and p.is_file():
+            try:
+                if p.stat().st_size <= _MEDIA_LIMIT:
+                    out.append(str(p.resolve()))
+            except OSError:
+                pass
+    return out
+
+
+def _takes_audio() -> bool:
+    try:
+        from .. import remote
+        from ..engine.generate import _bundle
+        bundle = _bundle()
+        if isinstance(bundle, remote.RemoteBundle):
+            return bool(bundle.meta.get("has_audio_input"))
+    except Exception:
+        pass
+    return False
 
 
 def _takes_images() -> bool:
@@ -502,16 +532,27 @@ class AgentLoop:
         # Replace final user message content with attachment-enriched prompt for this turn only.
         if att_text and messages and messages[-1].get("role") == "user":
             messages[-1] = {**messages[-1], "content": user_content_for_model}
-        # Attached images go to the model as content parts of this turn's user message; text-only turns keep the string.
+        # Advertised image/audio inputs become content parts; text-only turns keep the string.
         images = _attached_images(norm_att)
-        if images and messages and messages[-1].get("role") == "user":
-            if _takes_images():
-                messages[-1] = {**messages[-1], "content": [{"type": "text", "text": user_content_for_model},
-                                                            *({"type": "image_url", "image_url": {"url": p}} for p in images)]}
-            else:
-                from .. import progress
-                progress.activity("warning", "This model reads text only, so the attached image was not sent",
-                                  images=[Path(p).name for p in images])
+        audios = _attached_audio(norm_att)
+        if (images or audios) and messages and messages[-1].get("role") == "user":
+            parts = [{"type": "text", "text": user_content_for_model}]
+            if images:
+                if _takes_images():
+                    parts.extend({"type": "image_url", "image_url": {"url": p}} for p in images)
+                else:
+                    from .. import progress
+                    progress.activity("warning", "This model does not advertise image input, so the attached image was not sent",
+                                      images=[Path(p).name for p in images])
+            if audios:
+                if _takes_audio():
+                    parts.extend({"type": "input_audio", "path": p} for p in audios)
+                else:
+                    from .. import progress
+                    progress.activity("warning", "This model does not advertise audio input, so the attached audio was not sent",
+                                      audio=[Path(p).name for p in audios])
+            if len(parts) > 1:
+                messages[-1] = {**messages[-1], "content": parts}
 
         # 7. Max rounds (default 32, no artificial low ceiling).
         raw_rounds = cfg.get("max_rounds", DEFAULT_MAX_ROUNDS)

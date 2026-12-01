@@ -97,6 +97,21 @@ def configure(request, backend):
     repo = str(spec.get("repo") or spec.get("draft_repo") or "")
     draft_tokens = max(1, min(16, int(spec.get("tokens") or 4)))
     why = {}
+    if backend == "remote":
+        if mode not in ("off", "auto"):
+            why["speculative"] = "The provider owns decoding; local draft policies do not apply."
+        if request.adapters:
+            why["adapters"] = "Remote API models do not load local adapters."
+        if request.compile:
+            why["compile"] = "Remote API models do not use local compilation."
+        if any(v not in (None, "", "auto", "full", 0, False) for k, v in request.kv.items()
+               if k not in ("reuse", "disk", "host_offload")):
+            why["kv"] = "The provider owns its attention cache."
+        kv.format, kv.scheme, kv.bits = "full", "remote", 0
+        kv.k_bits = kv.v_bits = 16
+        kv.reuse = kv.disk = kv.host_offload = False
+        _LOAD_CACHE.set(kv)
+        return kv, dict(mode="off", repo="", tokens=draft_tokens, skip=.5), why
     original_id = kv.format
     fmt = kv_formats.resolve(backend, kv)
     if backend == "torch-cuda" and kv.host_offload:
@@ -249,6 +264,7 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         bundle._engine_adapter_paths = []
         bundle._engine_adapter_details = {}
         bundle._engine_kernel_choice = {"winner": "builtin", "label": "Remote API", "version": "", "cached": False, "rows": []}
+        progress.stage("kernel", detail="Selected by the serving provider")
         return
     _adapters(bundle, kind, request.adapters, why)
     if kind == "mlx":

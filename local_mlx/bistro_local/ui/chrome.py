@@ -139,7 +139,16 @@ def _or_line() -> tuple[bool, str]:
         return False, f"key could not be verified ({err[:60]})"
     use = f" · used ${float(s['usage'] or 0):.2f}" if s.get("usage") is not None else ""
     lim = f" of ${float(s['limit']):.2f}" if s.get("limit") else ""
-    return True, f"{s.get('label') or 'key'}{use}{lim}"
+    line = f"{s.get('label') or 'key'}{use}{lim}"
+    try:
+        from .. import openrouter_free
+        payload = openrouter_free.status_payload()
+        quota = openrouter_free.quota_text(payload)
+        if quota:
+            line += " · " + quota
+    except Exception:
+        pass
+    return True, line
 
 
 def icons_html() -> str:

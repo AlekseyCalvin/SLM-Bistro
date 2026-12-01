@@ -31,7 +31,9 @@ const SPEC = {
         instructions: { t: 'text', long: true, label: 'Instruction' },
         criteria: { t: 'list', label: 'Options', noun: 'option', def: '', item: { t: 'text' } } } } },
     model: { t: 'text', label: 'Model', ph: 'the loaded model' },
-    backend: { t: 'choice', label: 'Runs on', options: [['Automatic', 'auto'], ['MLX', 'mlx'], ['PyTorch', 'torch']] } } },
+    backend: { t: 'choice', label: 'Runs on', options: [['Automatic', 'auto'], ['OpenRouter', 'openrouter'], ['MLX', 'mlx'], ['PyTorch', 'torch']] },
+    samples: { t: 'number', int: true, min: 1, max: 20, label: 'Structured samples', note: 'bistro.openrouter-decision-samples',
+      tip: 'Repeated structured answers provide empirical probabilities; one sample returns a validated label without invented confidence.' } } },
   'Tool Schemas (JSON)': { t: 'list', noun: 'tool', blank: [],
     def: { type: 'function', function: { name: '', description: '', parameters: { type: 'object', properties: {}, required: [] } } },
     item: { t: 'object', hide: ['type'], fields: { function: { t: 'object', flat: true, fields: {
@@ -83,7 +85,7 @@ function blank(spec, like) {
 }
 
 // ── editors: each returns a Node and reports a new value through put(v) ──────────────────────────────────────────────
-const row = (name, tip, ctl, cls = '') => h('div', { class: 'jf-r ' + cls }, name ? h('span', { class: 'jf-n' + (tip ? ' has-info' : ''), 'data-tip': tip || null }, name) : null, ctl);
+const row = (name, tip, ctl, cls = '', note = '') => h('div', { class: 'jf-r ' + cls }, name ? h('span', { class: 'jf-n' + (tip || note ? ' has-info' : ''), 'data-tip': tip || null, 'data-note': note || null }, name) : null, ctl);
 const addBtn = (text, fn) => h('button', { type: 'button', class: 'jf-add', onclick: fn }, '+ ' + text.toLowerCase());   // a quiet line, not a frame button (owner: oversized buttons everywhere)
 const delBtn = fn => h('button', { class: 'jf-x', 'data-tip': 'Remove', 'aria-label': 'Remove', onclick: fn }, '×');
 
@@ -132,7 +134,7 @@ function objEdit(spec, v, put) {
     const node = edit(fs, v[k], x => { v[k] = x; put(v); }, k);
     if (fs.flat) { box.append(...node.childNodes); continue; }
     const deep = ['list', 'map', 'object', 'shape', 'constraint'].includes(fs.t) || fs.long;
-    box.append(row(fs.label || human(k), fs.tip, node, deep ? 'deep' : ''));
+    box.append(row(fs.label || human(k), fs.tip, node, deep ? 'deep' : '', fs.note || ''));
   }
   const missing = Object.keys(spec.fields || {}).filter(k => !(k in v) && !(spec.hide || []).includes(k) && !spec.fields[k].flat);
   if (missing.length) {

@@ -250,6 +250,18 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          GH + "openai/openai-python"),
         ("OpenRouter docs, OpenAI-compatible API", "base URL, reasoning and sampling extras (top_k, min_p, "
          "repetition_penalty), /api/v1/key", "https://openrouter.ai/docs/api/reference/overview"),
+        ("OpenRouter API, models and endpoints", "whole-catalog filters, architecture, pricing, limits, provider "
+         "latency/uptime/throughput and ZDR discovery", "https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties"),
+        ("OpenRouter API, embeddings", "embedding model list, batched text input, dimensions and returned usage",
+         "https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request"),
+        ("OpenRouter API, generation receipts", "generation id lookup, provider, cost, latency, token and cache accounting",
+         "https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation"),
+        ("OpenRouter docs, provider selection and model fallbacks", "provider order/fallbacks, ZDR/data collection, "
+         "price/latency/throughput sorting and fallback model lists", "https://openrouter.ai/docs/guides/routing/provider-selection"),
+        ("OpenRouter docs, multimodal chat", "image/audio input parts and chat-style image output",
+         "https://openrouter.ai/docs/guides/overview/multimodal/image-understanding"),
+        ("OpenRouter docs, structured outputs and logprobs", "strict JSON Schema and per-token candidate logprobs; "
+         "missing candidate paths are not assigned zero probability", "https://openrouter.ai/docs/guides/features/structured-outputs"),
     ]),
     ("◉ LOCAL · SIGN-IN & DESKTOP APP", [
         ("Apple Technical Note TN2206: macOS Code Signing In Depth", "immutable sealed resources and scripts in "

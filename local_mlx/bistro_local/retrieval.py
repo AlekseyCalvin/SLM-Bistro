@@ -83,8 +83,13 @@ def build(name: str, documents: list[str], model: str, backend: str = "auto", si
 
         prior_row = db.execute("SELECT value FROM metadata WHERE key='config'").fetchone()
         prior_cfg = json.loads(prior_row[0]) if prior_row else {}
+        from .representations import provider_for
+        signature = {"model": model, "backend": backend, "provider": provider_for(model), "normalization": "L2"}
         full_rebuild = (
             prior_cfg.get("model") != model
+            or prior_cfg.get("backend") != backend
+            or prior_cfg.get("provider") != signature["provider"]
+            or prior_cfg.get("normalization") != "L2"
             or int(prior_cfg.get("chunk_size") or 0) != int(size)
             or int(prior_cfg.get("overlap") or -1) != int(overlap)
         )
@@ -162,7 +167,7 @@ def build(name: str, documents: list[str], model: str, backend: str = "auto", si
         if not count:
             raise ValueError("No text found to index")
         config = {
-            "model": model, "backend": backend, "dimensions": dimensions, "count": count,
+            **signature, "dimensions": dimensions, "count": count,
             "chunk_size": size, "overlap": overlap,
             "embedded_chunks": embedded_chunks, "skipped_files": skipped_files,
         }
