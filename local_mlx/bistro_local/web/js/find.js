@@ -3,6 +3,7 @@ import { S, h, prop, set, run, esc } from './core.js';
 import { UI, openDialog, toast } from './ui.js';
 import { md } from './md.js';
 import { bytes, count, request, error } from './modules/common.js';
+import { openPicker } from './picker.js';
 
 export const SIZE_BUCKETS = [
   { key: 'all', label: 'Any size', min: '', max: '' },
@@ -473,7 +474,8 @@ export function findDialog(body, sc, dlg, close) {
 }
 
 export function openFind() {
-  openDialog('nx-discovery-dialog', { title: 'Find a model', build: findDialog });
+  const chooser = domForComp('nx-model-chooser');
+  openPicker(chooser || document.getElementById('bar-model'));
 }
 
 function upgradeFindButton() {
@@ -483,8 +485,8 @@ function upgradeFindButton() {
     || [...bar.querySelectorAll('button')].find(b => /Add model/i.test(b.textContent) || b.dataset.r5FindUpgraded === '1');
   if (searchBtn && searchBtn.dataset.r5FindUpgraded !== '1') {
     searchBtn.dataset.r5FindUpgraded = '1';
-    searchBtn.textContent = 'Find model…';
-    searchBtn.title = 'Find a local or Hugging Face Hub model';
+    searchBtn.textContent = 'Browse models…';
+    searchBtn.title = 'Browse local, cached, Hub and remote models';
   }
 }
 
