@@ -19,8 +19,8 @@ from ..rpc import RpcError
 from . import compile_cache
 
 _PREFIX = "BISTRO_INFERENCE "
-_KEYS = frozenset(("load", "generate", "tokens", "vllm_measure", "vllm_parity", "vllm_cache_export",
-                   "compile_key", "compile_pack"))
+_KEYS = frozenset(("load", "unload", "generate", "tokens", "vllm_measure", "vllm_parity", "vllm_cache_export",
+                   "vllm_env_export", "compile_key", "compile_pack"))
 
 
 def _cache_archive(repo):
@@ -94,10 +94,25 @@ class Transport:
                 progress.activity("remote", "Reconnecting to the remote machine")
                 time.sleep(.25)
 
+    def session_stopped(self):
+        try:
+            current = compute_remote._get(self.sid)
+        except ValueError:
+            return False
+        if current["state"] not in ("ready", "busy"):
+            return True
+        if current["state"] == "busy" and current.get("job") not in (None, self.job):
+            return True
+        return False
+
     def remaining(self):
         if self.session.get("job") == self.job:
-            current = compute_remote._get(self.sid)
-            if current["state"] != "busy" or current.get("job") != self.job:
+            try:
+                current = compute_remote._get(self.sid)
+            except ValueError:
+                current = None
+            if current is not None and (current["state"] not in ("ready", "busy")
+                                        or (current["state"] == "busy" and current.get("job") != self.job)):
                 if self.link is not None:
                     self.link.close()
                 raise OSError("The remote session was stopped.")
@@ -311,7 +326,14 @@ print({_PREFIX!r}+json.dumps(dict(ready=(p/'ready').is_file(),exit=x.read_text()
         raise InterruptedError("Remote setup cancelled")
 
     def request(self, name, payload, stop=None):
-        if self.session.get('job') == self.job:
+        in_ledger = False
+        if self.colab:
+            try:
+                compute_remote._get(self.sid)
+                in_ledger = True
+            except ValueError:
+                in_ledger = False
+        if in_ledger:
             with compute_remote.colab_activity(self.session):
                 yield from self._request(name, payload, stop)
         else:
@@ -377,6 +399,36 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
 
+    def detach(self, *, save_caches=True):
+        """Unload the model on the remote worker and detach without stopping the Compute machine."""
+        if self.closed:
+            return
+        deadline = self.deadline
+        self.deadline = min(deadline, time.time() + 25)
+        try:
+            if save_caches:
+                try:
+                    if self.vllm_cache:
+                        self._save_vllm_cache()
+                        self.vllm_cache = None
+                    if self.compile_caches:
+                        self._save_compile_caches()
+                        self.compile_caches.clear()
+                except (RpcError, OSError, RuntimeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+                    progress.activity("remote", "The CUDA compile cache could not be saved before unload")
+            try:
+                _terminal(self.request("unload", {}))
+            except (RpcError, OSError, RuntimeError, ValueError, TimeoutError, subprocess.SubprocessError):
+                pass
+        finally:
+            self.deadline = deadline
+            try:
+                if self.link is not None:
+                    self.link.close()
+            finally:
+                compute_remote.release_job(self.sid, self.job)
+                self.closed = True
+
     def disconnect(self):
         if self.closed:
             return
@@ -411,6 +463,23 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
                 raise ValueError("The vLLM Triton cache transfer failed validation")
             stage.chmod(0o600)
             stage.replace(dest)
+
+    def save_vllm_environment(self, dest, stop):
+        row = _terminal(self.request("vllm_env_export", {}, stop))
+        if not row or not compile_cache.is_key(row["key"]):
+            raise ValueError("The worker has no vLLM environment to export")
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / f"environment-{row['key']}.tgz"
+        with tempfile.TemporaryDirectory(prefix=".vllm-env-", dir=dest) as folder:
+            stage = Path(folder) / path.name
+            self._download_cache("vllm-env-out.tgz", stage)
+            with stage.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if row["sha256"] != digest or row["archive_bytes"] != stage.stat().st_size:
+                raise ValueError("The vLLM environment transfer failed validation")
+            stage.chmod(0o600)
+            stage.replace(path)
+        return {**row, "path": str(path)}
 
 
 @dataclass
@@ -452,12 +521,20 @@ def load(settings, stop, transport=None):
                 transport.upload(archive, name="vllm-triton-in.tgz")
             except (RpcError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 progress.activity("remote", "The saved vLLM Triton cache could not be transferred")
-        result = None
+        result, relay = None, {}
         for event, value in transport.request("load", spec, stop):
             if event == "end":
                 result = value
+            elif event == "load_progress":
+                progress.relay_model_load(value, relay)
             elif event == "activity":
-                progress.activity("remote", value["text"])
+                stage = value.get("stage")
+                if not relay and stage in ("setup", "download"):
+                    progress.stage(stage, detail=value["text"])
+                else:
+                    progress.activity("remote", value["text"])
+            elif not relay and event == "stage" and value.get("stage") == "load":
+                progress.stage("weights", detail="Initialize the serving engine and run its startup checks")
         if not result or not result.get("loaded"):
             raise InterruptedError("Remote load ended before the model was ready")
         if getattr(settings, "compile", False):
@@ -480,8 +557,8 @@ def load(settings, stop, transport=None):
         result["effective"]["backend"] = settings.backend
         return RemoteBundle(settings.repo, device, result.get("context") or 0, transport, result)
     except BaseException:
-        if transport:
-            transport.disconnect()
+        if transport is not None:
+            transport.detach(save_caches=False)
         else:
-            compute_remote.stop(sid)
+            compute_remote.release_job(sid, "inference-" + sid)
         raise

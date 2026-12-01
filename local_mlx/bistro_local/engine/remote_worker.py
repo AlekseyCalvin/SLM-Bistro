@@ -265,7 +265,7 @@ def _request(row, out, cancel):
     if name == "load":
         from ..remote_env import inference_requirements, install
         from .rpc import LoadSpec, _load_model
-        from .. import dual
+        from .. import dual, progress
 
         _release_chooser()
         _close_vllm()
@@ -297,54 +297,88 @@ def _request(row, out, cancel):
             old.close()
             del previous._chat_compile
         cache_info = _configure_compile_cache(spec, compile_import)
-        receipt = _load_model(spec)
-        if vllm_fallback and receipt and receipt.get("loaded"):
-            receipt["execution"]["vllm_fallback"] = vllm_fallback
-        if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
-            if run_chooser:
-                from ..kernel_chooser import _RestoreFailure
+        last_stage, last_update = None, 0.0
 
-                try:
-                    chooser = _run_cuda_chooser(
-                        spec,
-                        receipt,
-                        install_seconds,
-                        lambda text: _write(out, "activity", {"text": text, "stage": "chooser"}),
-                        repeats=chooser_repeats,
-                        max_new_tokens=chooser_tokens,
-                    )
-                except _RestoreFailure as exc:
-                    from .. import dual
+        def send_progress(snapshot):
+            nonlocal last_stage, last_update
+            key = snapshot.get("stage"), snapshot.get("status")
+            now = time.monotonic()
+            if key != last_stage or now - last_update >= .2 or (
+                snapshot.get("total") and snapshot["total"] == snapshot.get("completed")
+            ):
+                _write(out, "load_progress", snapshot)
+                last_stage, last_update = key, now
+
+        with progress.model_load(spec.repo, spec.backend, observer=send_progress):
+            receipt = _load_model(spec, cancel)
+            if vllm_fallback and receipt and receipt.get("loaded"):
+                receipt["execution"]["vllm_fallback"] = vllm_fallback
+            if isinstance(receipt, dict) and receipt.get("loaded") and spec.backend == "torch-cuda":
+                if run_chooser:
+                    progress.stage("kernel", detail="Compare compatible kernels")
+                    from ..kernel_chooser import _RestoreFailure
+
+                    try:
+                        chooser = _run_cuda_chooser(
+                            spec,
+                            receipt,
+                            install_seconds,
+                            lambda text: _write(out, "activity", {"text": text, "stage": "chooser"}),
+                            repeats=chooser_repeats,
+                            max_new_tokens=chooser_tokens,
+                        )
+                    except _RestoreFailure as exc:
+                        from .. import dual
+                        from . import state
+
+                        dual.DUAL.unload_all()
+                        state.write(dict(loaded=False))
+                        raise RuntimeError(
+                            f"Kernel measurement could not restore the original model cleanly ({exc}); unloaded the model."
+                        ) from exc
+                    except Exception as exc:
+                        chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
+                                   "rows": [], "error": f"{type(exc).__name__}: {exc}"}
+                else:
+                    chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
+                               "rows": [], "policy": "builtin"}
+                if chooser is not None:
+                    progress.stage("kernel", detail=chooser.get("label") or "Built-in")
+                    receipt["chooser"] = chooser
+                    receipt.setdefault("execution", {})["cuda_kernel"] = {
+                        "winner": chooser.get("winner"),
+                        "label": chooser.get("label"),
+                        "version": chooser.get("version"),
+                        "cached": chooser.get("cached"),
+                    }
+                execution = receipt.setdefault("execution", {})
+                if cache_info and execution.get("compile") == "inductor":
+                    execution["compile_cache"] = cache_info
+                if getattr(spec, "compile", False) and not run_chooser and execution.get("compile") == "inductor":
                     from . import state
 
-                    dual.DUAL.unload_all()
-                    state.write(dict(loaded=False))
-                    raise RuntimeError(
-                        f"Kernel measurement could not restore the original model cleanly ({exc}); unloaded the model."
-                    ) from exc
-                except Exception as exc:
-                    chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
-                               "rows": [], "error": f"{type(exc).__name__}: {exc}"}
-            else:
-                chooser = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False,
-                           "rows": [], "policy": "builtin"}
-            if chooser is not None:
-                receipt["chooser"] = chooser
-                receipt.setdefault("execution", {})["cuda_kernel"] = {
-                    "winner": chooser.get("winner"),
-                    "label": chooser.get("label"),
-                    "version": chooser.get("version"),
-                    "cached": chooser.get("cached"),
-                }
-            execution = receipt.setdefault("execution", {})
-            if cache_info and execution.get("compile") == "inductor":
-                execution["compile_cache"] = cache_info
-            if getattr(spec, "compile", False) and not run_chooser and execution.get("compile") == "inductor":
-                from . import state
-
-                execution["compile_measurement"] = _arm_chat_compile(dual.DUAL.current, spec, receipt, cache_info)
-                state.write(receipt)
+                    execution["compile_measurement"] = _arm_chat_compile(dual.DUAL.current, spec, receipt, cache_info)
+                    state.write(receipt)
+            progress.ready(receipt.get("name") or spec.repo)
         _write(out, "end", receipt)
+    elif name == "unload":
+        from .. import dual
+        _release_chooser()
+        _close_vllm()
+        previous = dual.DUAL.current
+        if (old := getattr(previous, "_chat_compile", None)) is not None:
+            old.close()
+            del previous._chat_compile
+        dual.DUAL.unload_all()
+        try:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        _write(out, "end", {"unloaded": True})
     elif name == "compile_key":
         from .compile_cache import chat_key, worker_key
 
@@ -382,7 +416,7 @@ def _request(row, out, cancel):
         parent = paths.SETTINGS_DIR.parent
         root = parent / "s1-triton" / key
         _write(out, "end", cache.pack(root, parent / "vllm-triton-out.tgz", key))
-    elif _VLLM is not None and name in ("tokens", "generate", "vllm_measure", "vllm_parity"):
+    elif _VLLM is not None and name in ("tokens", "generate", "vllm_measure", "vllm_parity", "vllm_env_export"):
         for event, value in _VLLM.request(name, payload, cancel):
             _write(out, event, value)
     elif name == "tokens":

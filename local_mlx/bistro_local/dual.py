@@ -409,7 +409,7 @@ class DualEngine:
         previous = self.current
         self.remote = None
         if self.remote_inference is not None:
-            self.remote_inference.transport.disconnect()
+            self.remote_inference.transport.detach()
             self.remote_inference = None
         was_mps = getattr(previous, "runtime", "") == "torch · mps"
         unload_if_loaded()
