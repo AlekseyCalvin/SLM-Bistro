@@ -2594,30 +2594,40 @@ Source: huggingface/optimum-quanto; Bistro `engine/precision.py`, `bistro/engine
 
 ### bistro.quant-bitsandbytes
 
-NF4 and LLM.int8() through the bitsandbytes library, only where its backend exists.
+NF4 and LLM.int8() from bitsandbytes: weights quantized as the checkpoint loads, with no calibration data.
 
-BitsAndBytes stores 4-bit NormalFloat weights with a quantized absmax per block (double quantization) and keeps outlier columns in float for its 8-bit mode. The library is CUDA-first; a CPU or MPS backend exists only in builds that ship one, and the deck checks the installed package's `backends` folder before offering a scheme. This machine has no bitsandbytes, so the deck does not show these rows; a machine with a CUDA build sees NF4 and int8. The loader uses the transformers `BitsAndBytesConfig` path and falls back to Quanto if the config cannot be built.
+NF4 stores 4-bit NormalFloat codes, spaced to match the bell-shaped spread of trained weights, with a quantized scale per block of 64 ("double quantization"). It is the format QLoRA trains on, so an adapter trained in ATELIER on an NF4 base meets the same weights here. LLM.int8() keeps 8-bit weights and routes the few outlier columns through float, which matters for models above about 6B where those outliers appear.
 
-Typical: NF4 on a CUDA machine where the library is installed; otherwise use Quanto or a native torch format.
-Source: Dettmers et al. 2023, QLoRA / NF4; bitsandbytes; Hugging Face transformers `BitsAndBytesConfig`.
+Where each runs:
+- **NF4** loads on the CPU and moves to the Mac's GPU whole. On SmolLM2-135M it ran 98 tok/s on MPS against 182 for float16; a model that small is limited by kernel launches rather than memory, so larger models have not been measured yet.
+- **LLM.int8()** is offered on CPU and CUDA. On MPS part of its state stays on the CPU, and it measured 11 tok/s, so the deck leaves it out there.
+
+The deck reads the installed package's per-device backends before offering a row.
+
+Typical: NF4 to run a torch-only architecture in a quarter of its float memory, or to match a QLoRA adapter's base; MLX 4-bit is faster where MLX supports the model.
+Source: Dettmers et al. 2023, QLoRA / NF4; Dettmers et al. 2022, LLM.int8(); bitsandbytes; measured 2026-11-30 on an M3 (SmolLM2-135M, greedy, 32 tokens).
 
 ### bistro.quant-torchao
 
-torchao's int4 and int8 weight-only linears, when the package is installed.
+torchao's weight-only int8 and int4 linears, PyTorch's own quantized tensor types.
 
-torchao supplies PyTorch-native quantized tensor subclasses and, on x86 builds with the CPU kernels enabled, a fused int8-activation × int4-weight GEMM. The deck offers int4 and int8 only when `torchao` imports and the backend is CPU or CUDA; MPS has no matching kernel in this build. The saved checkpoint is a torchao layout, which is portable only to another environment with the same torchao version, so the deck treats it as an on-load conversion rather than a universal file.
+torchao replaces each linear's weight with a quantized tensor subclass that dequantizes inside the matrix multiply. Int8 weight-only halves memory with errors near 0.5% per layer. Int4 (groups of 128) quarters it, but recent torchao releases run int4 through the separate mslk kernel package, which has no macOS build yet, so the deck offers int4 only where mslk imports.
 
-Typical: torchao int4 on a CPU build that has the da8w4 kernel; check the saved copy's portability before sharing it.
-Source: pytorch/ao; Bistro `bistro/quant_plan.py` and `sysinfo.py` probes.
+On the Mac's GPU, torchao int8 loaded but a whole float16 model answered end-of-text at once, so the deck offers torchao on CPU and CUDA only. A saved torchao checkpoint needs the same torchao version to load, so the deck treats it as an on-load conversion rather than a portable file.
+
+Typical: torchao int8 on CPU for a half-size copy with almost no quality change; on CUDA, int4 with mslk installed.
+Source: pytorch/ao; measured 2026-11-30 on an M3 (SmolLM2-135M, float16, MPS).
 
 ### bistro.quant-hqq
 
-Half-Quadratic Quantization: per-group scales without calibration data.
+Half-Quadratic Quantization: per-group scales fitted without calibration data, in seconds.
 
-HQQ fits each group's scale and zero point by minimizing a half-quadratic objective, alternating between the codes and the scale. It needs no calibration text and no forward pass over a dataset, which makes it the cheapest calibrated-looking format to add; the quality is usually between uniform affine and GPTQ at the same width. The deck offers 4-bit and 8-bit only when the `hqq` package is installed and the backend is CPU or CUDA. This machine does not have it, so the rows are absent rather than shown as broken.
+HQQ fits each group's scale and zero point by minimizing a half-quadratic objective, alternating between the codes and the scale. It needs no calibration text and no pass over a dataset, so a large model converts in seconds to minutes; quality usually sits between plain affine rounding and GPTQ at the same width. The deck offers 4-bit and 8-bit with groups of 64.
 
-Typical: HQQ 4-bit when the package is installed and no calibration data is available.
-Source: mobiusml/hqq; Badri & Shaji 2023.
+On the Mac's GPU the float model moves first and HQQ quantizes it there. On SmolLM2-135M, 8-bit matched float16's greedy answer token for token over 48 tokens, and 4-bit departed at a near-tie after 20; speeds were 49 and 37 tok/s against 182 for float16. The quantized layers run through plain torch operations rather than a fused kernel, so HQQ saves memory more than it saves time.
+
+Typical: HQQ 8-bit for a near-lossless half-size copy of a torch-only model; HQQ 4-bit when memory is the limit and no calibration data is at hand.
+Source: mobiusml/hqq; Badri & Shaji 2023; measured 2026-11-30 on an M3 (SmolLM2-135M).
 
 ### bistro.quant-gguf
 

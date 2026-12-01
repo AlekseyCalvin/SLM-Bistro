@@ -70,6 +70,8 @@ def _quantize_on_cpu(model, quant_mode, repo_id=""):
     """The engine quantizes on the CPU before placement; 4-bit MPS layers are made after the move instead."""
     if str(quant_mode or "").startswith("mps_int4"):
         return model, str(quant_mode)
+    if quant_mode not in (None, "", "none"):
+        _load_stage("quantize", detail=str(quant_mode))
     return _space_quantize(model, quant_mode, repo_id=repo_id)
 
 
@@ -144,7 +146,15 @@ def _torch_load_and_free_mlx(*a, **k):
         kw["dtype_choice"] = "float16"   # the kernel reads half activations
     if str(kw.get("quant_choice", "")).startswith("mlx"):
         kw["quant_choice"] = "none"
-    plain = str(kw.get("quant_choice", "none") or "none") in ("none", "") or bool(mps4)
+    # Quantizers that work on the GPU (measured on MPS, SmolLM2-135M, 2026-11-30): HQQ quantizes the float model
+    # after it moves, as the 4-bit MPS kernel does; NF4 is quantized while loading and its layers move whole
+    # (101 tok/s on MPS). LLM.int8 keeps state on the CPU when moved, so it stays a CPU scheme.
+    asked = str(kw.get("quant_choice", "none") or "none")
+    after_move = asked if dev != "cpu" and asked in ("hqq_int4", "hqq_int8") else ""
+    if after_move:
+        kw["quant_choice"], kw["dtype_choice"] = "none", "float16"
+    movable = dev != "cpu" and asked == "bitsandbytes_nf4"
+    plain = str(kw.get("quant_choice", "none") or "none") in ("none", "") or bool(mps4) or movable
     if dev != "cpu" and plain and str(kw.get("dtype_choice", "auto") or "auto") == "auto":
         kw["dtype_choice"] = _ckpt_dtype(resolve_repo_id(kw.get("model_choice", ""), kw.get("custom_repo", "")),
                                          kw.get("hf_token"))
@@ -162,6 +172,7 @@ def _torch_load_and_free_mlx(*a, **k):
         return b
     b._device_note = ""
     if dev != "cpu" and plain:
+        _load_stage("placement", detail="Move checkpoint tensors to the selected device")
         if b.modality == "text":
             if _to_device(b, dev) != dev:
                 b._device_note = f"{dev.upper()} failed → CPU"
@@ -175,18 +186,33 @@ def _torch_load_and_free_mlx(*a, **k):
             except (RuntimeError, NotImplementedError) as error:
                 b.model.to("cpu")
                 b._device_note = f"{dev.upper()} placement failed → CPU ({type(error).__name__})"
+    if after_move and getattr(b, "model", None) is not None:
+        if next(b.model.parameters()).device.type != "cpu":
+            from . import torch_extras
+            _load_stage("quantize", detail=f"{after_move} on {dev.upper()}")
+            t0 = time.perf_counter()
+            b.model, _ = torch_extras.apply(b.model, after_move)
+            b.quant_mode = after_move
+            b._device_note = (b._device_note + " · " if b._device_note else "") + f"{after_move} on {dev.upper()}"
+            log_space("QUANT", f"{b.repo_id}: {after_move} on {dev} in {time.perf_counter() - t0:.1f}s")
+        else:
+            log_space("QUANT", f"{b.repo_id}: stayed on the CPU, so it keeps its float weights")
     if mps4 and getattr(b, "modality", "text") == "text" and getattr(b, "model", None) is not None:
         if next(b.model.parameters()).device.type == "mps":
             from .kernels import mps_int4
             t0 = time.perf_counter()
-            n = mps_int4.quantize_linears(b.model, mps4)
+            n = mps_int4.quantize_linears(
+                b.model, mps4, on_layer=lambda i, n: _load_stage(
+                    "quantize", completed=i, total=n, unit="linear layers", detail=f"4-bit weights · group {mps4}"))
             torch.mps.empty_cache()
             b._device_note = (b._device_note + " · " if b._device_note else "") + f"4-bit weights · group {mps4}"
             log_space("QUANT", f"{b.repo_id}: {n} Linear layers to 4-bit (group {mps4}) on MPS in "
                                f"{time.perf_counter() - t0:.1f}s")
         else:
             log_space("QUANT", f"{b.repo_id}: stayed on the CPU, so it keeps its float weights")
-    if str(kw.get("attn_impl", "auto") or "auto") == "auto" and getattr(b, "model", None) is not None:
+    requested_attention = str(kw.get("attn_impl", "auto") or "auto")
+    if requested_attention == "auto" and getattr(b, "model", None) is not None:
+        _load_stage("attention", detail="Compare supported attention paths")
         try:
             from . import attention
             n = attention.accelerate_remote(b.model)
@@ -196,18 +222,29 @@ def _torch_load_and_free_mlx(*a, **k):
                               + " · ".join(f"{k}: {v}" for k, v in rep["checked"].items()))
         except Exception as e:
             log_space("ATTN", f"{b.repo_id}: attention set-up skipped ({type(e).__name__}: {str(e)[:120]})")
-    from .progress import stage as progress_stage
-    if getattr(b,'modality','text') == 'text' and getattr(b,'model',None) is not None:
-        progress_stage('warmup',completed=0,total=1,unit='forward')
+            _load_stage("attention", detail=f"Comparison ended early: {type(e).__name__}")
+        else:
+            _load_stage("attention", detail=str(rep["chose"]))
+    elif getattr(b, "model", None) is not None:
+        selected = getattr(b.model.config, "_attn_implementation", None)
+        if selected:
+            _load_stage("attention", detail=selected)
+    if getattr(b, "modality", "text") == "text" and getattr(b, "model", None) is not None:
+        _load_stage("warmup", completed=0, total=1, unit="forward pass")
         try:
             device = next(b.model.parameters()).device
-            ids = torch.tensor([[getattr(b.tokenizer,'bos_token_id',None) or 1]],device=device)
+            ids = torch.tensor([[getattr(b.tokenizer, "bos_token_id", None) or 1]], device=device)
             with torch.inference_mode():
                 b.model(input_ids=ids)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            elif device.type == "mps":
+                torch.mps.synchronize()
         except Exception as exc:
-            progress_stage('warmup',completed=0,total=None,unit='forward',detail=f'Warm-up unavailable for this input signature: {type(exc).__name__}')
+            _load_stage("warmup", completed=0, total=None, unit="forward pass",
+                        detail=f"Warm-up unavailable for this input signature: {type(exc).__name__}")
         else:
-            progress_stage('warmup',completed=1,total=1,unit='forward')
+            _load_stage("warmup", completed=1, total=1, unit="forward pass")
     b._bistro_ready = True
     return b
 
@@ -382,6 +419,7 @@ class DualEngine:
             MLX.unload("llama.cpp model requested")
         if self.t.current is not None:
             self.t.unload_all()
+        _load_stage("weights", detail="Map the checkpoint and start the serving engine")
         b = LL.load(repo_id, quant_choice, gguf_file, rope_mode, rope_factor, hf_token)
         return _set_note(b, self.last_note)
 
@@ -463,6 +501,11 @@ class DualEngine:
             unload_peft_adapters()   # an adapter loaded as a model stays only while that adapter is the choice
             self.t.current._nx_adapter = None
         if RM.parse(repo_id):
+            if self.remote_inference is not None:
+                self.remote_inference.transport.disconnect()
+                self.remote_inference = None
+                from .engine.state import write as write_engine_state
+                write_engine_state(dict(loaded=False))
             if self.remote is None or self.remote.repo_id != repo_id.strip():
                 NT.unload()
                 if MLX is not None and MLX.current is not None:
