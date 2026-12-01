@@ -617,14 +617,14 @@ def plan(repo, spec):
                       Path(model["source_path"]).exists()), artifact=copies.get(row["value"])) for row in
                  _catalogue(repo, revision or None, backend, epoch)]
     weights = weight_projection(model, precision, backend)
-    disk_bytes = _disk_weights(model, gguf)
-    path = model["source_path"]
     if precision.startswith("mlx turbo"):
         # The codec shrinks the folder, not the model: loading decodes every matrix into float weights. Fit and the
         # memory readout must use the float size; the catalogue row keeps the smaller stored size.
         resident = weight_projection(model, "keep", backend)
         weights = dict(resident, bytes=resident["bytes"],
                        basis="TurboQuant codes rebuilt as float weights at load; RAM is the float size")
+    disk_bytes = _disk_weights(model, gguf)
+    path = model["source_path"]
     if saved:
         path = saved["path"]
         disk_bytes = saved["size_bytes"]
