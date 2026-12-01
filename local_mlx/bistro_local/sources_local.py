@@ -614,4 +614,12 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
          "https://pytorch.org/docs/stable/torch.compiler.html"),
         ("DFlash / DFlash2 · Block Diffusion Speculative Drafting", "block-parallel target-hidden speculative drafting (`Qwen3-1.7B-DFlash2` and `Qwen3.5-0.8B-DSpark`) across CUDA arms",
          HF + "rasyosef/Qwen3-1.7B-DFlash2"),
+        ("NeuroBrix: triton-ext (nbx/apple)", "AppleGPU Triton backend (`nbx_triton_apple` wheel and `metal_torch.mm` MPS stream bridge)",
+         GH + "NeuroBrix/triton-ext"),
+        ("Unsloth AI", "optional fast CUDA LoRA and 4-bit fine-tuning backend integrated in ATELIER (`cuda_train_backend='unsloth'`)",
+         GH + "unslothai/unsloth"),
+        ("bitsandbytes", "CUDA 4-bit NF4 double quantization, 8-bit matrix multiplication, and paged 8-bit AdamW for QLoRA",
+         GH + "bitsandbytes-foundation/bitsandbytes"),
+        ("Flash Linear Attention (fla-org/flash-linear-attention)", "Triton Gated DeltaNet recurrence and fused gated RMSNorm kernels (`kernels-community/fla`)",
+         GH + "fla-org/flash-linear-attention"),
     ])]
