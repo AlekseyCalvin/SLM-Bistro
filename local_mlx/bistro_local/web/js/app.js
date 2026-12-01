@@ -15,6 +15,7 @@ import { installModules } from './modules.js';
 import { atelierFrame } from './atelier_frame.js';
 import { mountCalm } from './calm.js';
 import { mountModelPanel } from './model_panel.js';
+import { mountColabStart } from './colab_start.js';
 import { installBistro } from './bistro.js';
 import { installPicker } from './picker.js';
 import { restoreValues, remember } from './remember.js';
@@ -166,6 +167,7 @@ async function boot() {
   UI.stopLoading = mountLoading();
   openModule(store('mod') || 'bistro');
   UI.modelPanel = mountModelPanel({ toast });
+  mountColabStart();
   startTimers();
   mountCalm();
   for (const d of S.schema.deps) if (d.tg.some(([, ev]) => ev === 'load')) run(d);

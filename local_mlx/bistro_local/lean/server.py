@@ -353,6 +353,12 @@ try:   # real-file library and metadata-only registration/search
     PAGE_ONLY.update(_library_api.PAGE_ONLY)
 except Exception as _exc:
     print(f"[BISTRO lean] library unavailable: {_exc}", flush=True)
+try:   # one-call remote GPU start for a chosen model (the Colab pop-up)
+    from .. import compute_launch as _compute_launch
+    ROUTES.update(_compute_launch.ROUTES)
+    PAGE_ONLY.update(_compute_launch.PAGE_ONLY)
+except Exception as _exc:
+    print(f"[BISTRO lean] remote launch unavailable: {_exc}", flush=True)
 try:   # model cards (README and config of a Hub id or a folder)
     from . import card as _card
     ROUTES.update(_card.ROUTES)

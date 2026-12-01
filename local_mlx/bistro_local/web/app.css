@@ -730,6 +730,8 @@ body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-even
 /* Calm (js/calm.js): with nothing running and no input for a while, decorative motion rests, so an idle window
    costs no GPU. Work in progress and any input wake it. */
 html.nx-calm *, html.nx-calm *::before, html.nx-calm *::after { animation-play-state: paused !important; }
+/* An entrance must finish even at rest: a dialog opened while the window is calm would otherwise stay at opacity 0. */
+html.nx-calm .nx-dlg, html.nx-calm .nx-scrim { animation-play-state: running !important; }
 
 /* ── telemetry line (2026-11-19): one line, fixed slots, nothing resizes while numbers change ───────────────────── */
 #telem .tl-line { flex-wrap: nowrap !important; white-space: nowrap; overflow: hidden; column-gap: .5rem; row-gap: 0; font-size: .9rem !important; min-height: 1.867rem; }

@@ -359,3 +359,21 @@ body .nx-mod.at4 .a-grip:hover::after, body .nx-mod.at4 .a-grip:focus-visible::a
 @media (max-width: 29rem) {
   .nx-remote-fields > .nx-remote-readings { grid-template-columns: max-content; }
 }
+
+/* Run on Colab (js/colab_start.js): one pop-up, then the normal screens. */
+.cs-body { display: grid; gap: .6rem; min-width: 0; }
+.cs-row, .cs-line, .cs-actions { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; min-width: 0; }
+.cs-account { font-family: var(--nx-ui); font-size: .98rem; color: var(--nx-ink-soft); flex: 1 1 auto; min-width: 0; }
+.cs-label { font-family: var(--nx-bars); font-size: 1.05rem; letter-spacing: .1em; color: var(--nx-sepia); text-transform: uppercase; }
+.cs-gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .45rem; }
+.cs-gpu { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; padding: .5rem .7rem; cursor: pointer; text-align: left;
+  background: transparent; border: 1px solid var(--nx-line2); color: var(--nx-ink); }
+.cs-gpu:hover { border-color: var(--nx-gilt-dim); }
+.cs-gpu.on { border-color: var(--nx-gilt); box-shadow: inset 0 0 0 1px var(--nx-gilt); }
+.cs-gpu-name { font-family: var(--nx-ui); font-size: 1.05rem; font-weight: 600; }
+.cs-gpu-facts { font-family: var(--nx-mono, 'IBM Plex Mono', monospace); font-size: .92rem; color: var(--nx-ink-soft); }
+.cs-model { width: 100%; font-family: var(--nx-mono, 'IBM Plex Mono', monospace); font-size: 1rem; }
+.cs-idle { width: 5.5rem; }
+.cs-unit { font-family: var(--nx-ui); font-size: .98rem; color: var(--nx-ink-soft); }
+.cs-status { font-family: var(--nx-ui); font-size: .98rem; color: var(--nx-ink-soft); flex: 1 1 14rem; min-width: 0; }
+.cs-empty { font-family: var(--nx-ui); font-size: .98rem; color: var(--nx-ink-soft); padding: .4rem 0; }

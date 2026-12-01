@@ -23,8 +23,19 @@ _CLOSED = threading.Event()
 _BARS = {}
 _ACTIVITY = deque(maxlen=160)
 _LOAD_UPDATES = ContextVar("bistro_load_updates", default=True)
+_MODEL_LOAD = ContextVar("bistro_model_load", default=False)
+_LOAD_OBSERVER = ContextVar("bistro_load_observer", default=None)
 SINK = None  # execution process -> host NDJSON; host publishes directly to lean.state
-STAGES = ("resolve", "download", "config", "build", "weights", "quantize", "convert", "warmup", "ready")
+STAGE_LABELS = {
+    "resolve": "Resolve", "wait": "Wait for accelerator", "download": "Download",
+    "config": "Read configuration", "build": "Build model", "weights": "Load weights",
+    "placement": "Place weights in memory", "quantize": "Quantize", "convert": "Convert",
+    "attention": "Attention", "kernel": "Kernels", "warmup": "Warm-up", "ready": "Ready",
+    "measure": "Measure", "setup": "Prepare runtime", "execution": "Configure execution",
+    "machine": "Start machine",
+}
+STAGES = tuple(STAGE_LABELS)
+_COUNTERS = ("completed", "total", "unit", "file", "speed_bps", "file_completed", "file_total")
 
 
 def file():
@@ -112,48 +123,100 @@ def update(**values):
     if not _LOAD_UPDATES.get():
         return
     with _LOCK:
-        _VALUE.update(values, updated=time.time(), pid=os.getpid())
-        _VALUE['elapsed_s'] = max(0, _VALUE['updated']-_VALUE.get('started', _VALUE['updated']))
-        key = _VALUE.get('stage')
-        stages = _VALUE.setdefault('stages', [])
+        now = time.time()
+        _VALUE.update(values, updated=now, pid=os.getpid())
+        _VALUE["elapsed_s"] = max(0, now - _VALUE.get("started", now))
+        key = _VALUE.get("stage")
+        stages = _VALUE.setdefault("stages", [])
         if key:
-            entry = next((s for s in reversed(stages) if s['id']==key), None)
+            entry = stages[-1] if stages and stages[-1]["id"] == key else None
             if entry is None:
-                entry = {'id':key,'started':time.time()}; stages.append(entry)
-            entry.update({k:_VALUE.get(k) for k in ('completed','total','unit','file','speed_bps')})
-            entry.update(status='running' if _VALUE.get('status')=='running' else _VALUE.get('status'))
+                entry = {"id": key, "started": now}
+                stages.append(entry)
+            entry.update({k: _VALUE.get(k) for k in (*_COUNTERS, "detail")})
+            entry["status"] = _VALUE.get("status")
+            if entry["status"] != "running":
+                entry.setdefault("ended", now)
         value = json.loads(json.dumps(_VALUE))
         if _THREAD is None:
             _THREAD = threading.Thread(target=_writer, daemon=True, name="bistro-progress")
             _THREAD.start()
-    publish('load', value)
-    _DIRTY.set()
+        publish("load", value)
+        observer = _LOAD_OBSERVER.get()
+        if observer is not None:
+            observer(value)
+        _DIRTY.set()
 
 
 def stage(name, **values):
+    if not _LOAD_UPDATES.get():
+        return
     with _LOCK:
-        old = _VALUE.get('stage')
-        if old != name:
-            for s in _VALUE.get('stages', []):
-                if s.get('status') == 'running':
-                    s.update(status='done',ended=time.time())
-            defaults = dict(completed=0,total=None,unit='steps',file=None,speed_bps=None)
+        old = _VALUE.get("stage")
+        changed = old != name
+        if changed:
+            for entry in _VALUE.get("stages", []):
+                if entry.get("status") == "running":
+                    entry.update(status="done", ended=time.time())
+            defaults = dict.fromkeys((*_COUNTERS, "detail"))
         else:
             defaults = {}
-    update(**{**defaults, 'stage':name, 'phase':{'resolve':'Resolve','download':'Downloading','config':'Configuration',
-           'build':'Building model','weights':'Reading weights','warmup':'Warm-up','quantize':'Quantizing',
-           'convert':'Converting','ready':'Ready'}.get(name,name), **values})
-    with _LOCK:
+        update(**(defaults | {"stage": name, "phase": STAGE_LABELS.get(name, name)} | values))
         now = time.monotonic()
-        if old != name or now - _VALUE.get('_activity_at', 0) >= .5 or (
-                values.get('total') is not None and values.get('completed') == values['total']):
-            _VALUE['_activity_at'] = now
-            info = {k: _VALUE.get(k) for k in ('model', 'file', 'completed', 'total', 'unit', 'speed_bps',
-                                              'file_completed', 'file_total')}
-            label = str(_VALUE['phase'])
+        if changed or now - _VALUE.get("_activity_at", 0) >= .5 or (
+                values.get("total") is not None and values.get("completed") == values["total"]):
+            _VALUE["_activity_at"] = now
+            info = {k: _VALUE.get(k) for k in ("model", *_COUNTERS, "detail")}
+            label = str(_VALUE["phase"])
             if name == "download" and info["file"]:
                 label += " " + info["file"]
             activity(name, label, done=name == "ready", **info)
+
+
+def managed_load():
+    return _MODEL_LOAD.get()
+
+
+@contextlib.contextmanager
+def model_load(repo, backend, *, observer=None):
+    """Keep the foreground operation open through runtime setup and receipt publication."""
+    token = _MODEL_LOAD.set(True)
+    watching = _LOAD_OBSERVER.set(observer)
+    try:
+        start("Load model", model=repo, runtime=backend, phase="Resolve")
+        yield
+    except Exception as error:
+        failure(error)
+        raise
+    finally:
+        _LOAD_OBSERVER.reset(watching)
+        _MODEL_LOAD.reset(token)
+
+
+def relay_model_load(snapshot, relay):
+    """Put the worker's observed stages into the local job's timeline."""
+    remote = [row for row in snapshot.get("stages", []) if row["id"] != "ready"]
+    if not remote or not managed_load():
+        return
+    with _LOCK:
+        if not relay:
+            boundary = time.time()
+            relay.update(offset=boundary - snapshot["updated"],
+                         prefix=[dict(row, status="done", ended=boundary) if row["status"] == "running" else row
+                                 for row in _VALUE.get("stages", [])])
+        offset = relay["offset"]
+        stages = [dict(row, started=row["started"] + offset,
+                       **({"ended": row["ended"] + offset} if row.get("ended") is not None else {}))
+                  for row in remote]
+        active = stages[-1]
+        key = active["id"]
+        update(stages=relay["prefix"] + stages, stage=key, phase=STAGE_LABELS.get(key, key),
+               **{k: active.get(k) for k in (*_COUNTERS, "detail")})
+
+
+def ready(detail=""):
+    stage("ready", detail=detail, status="done")
+    flush()
 
 
 def failure(error):
@@ -166,9 +229,28 @@ def failure(error):
               'Reconnect to the network, then retry.' if any(x in lower for x in ('connection','timeout','network')) else
               'Choose a runtime that supports this checkpoint in model settings.' if any(x in lower for x in ('architecture','model type','not supported','unsupported')) else
               'Check the checkpoint files and model settings, then retry.')
+    action = getattr(error, "action", None) or action
     update(status='error',phase='Failed',error={'message':message,'action':action},detail=message)
     activity('gpu.watchdog' if watchdog else 'error', message, action=action, level="error", done=True)
     flush()
+
+
+def carry(model):
+    """Keep the finished stages (a remote machine's start) for the next load of `model`, which may run in another
+    process, so its timeline begins with them."""
+    with _LOCK:
+        stages = [dict(row) for row in _VALUE.get("stages", [])]
+    statefiles.write(paths.SETTINGS_DIR / "operation-carry.json", {"model": model, "stages": stages, "at": time.time()})
+
+
+def _carried(model):
+    path = paths.SETTINGS_DIR / "operation-carry.json"
+    saved = statefiles.read(path)
+    if not saved:
+        return []
+    path.unlink(missing_ok=True)
+    fresh = time.time() - float(saved.get("at") or 0) < 900
+    return saved.get("stages") or [] if fresh and saved.get("model") == model else []
 
 
 def start(label, destination="", phase="Preparing", *, model="", source="", runtime="", foreground=True):
@@ -181,7 +263,8 @@ def start(label, destination="", phase="Preparing", *, model="", source="", runt
         _VALUE.clear()
         _BARS.clear()
     update(id=uuid.uuid4().hex, label=label, phase=phase, destination=str(destination),model=model,source=source,runtime=runtime,foreground=bool(foreground),
-           started=time.time(), status="running", completed=0, total=None, unit="steps", detail="", stage="resolve", stages=[], error=None)
+           started=time.time(), status="running", completed=0, total=None, unit="steps", detail="", stage="resolve",
+           stages=_carried(model) if label == "Load model" else [], error=None)
     activity('load.start', label, model=model, backend=runtime)
     return _VALUE['id']
 
@@ -281,8 +364,11 @@ def file_download_tqdm(filename, size, before, total):
         def display(self, *args, **kwargs):
             if self._bytes:
                 done = min(size, int(self.n))
+                rate = self.format_dict.get("rate")
+                if not rate and done > self.initial:
+                    rate = (done - self.initial) / max(.001, self._time() - self.start_t)
                 stage("download", file=filename, file_completed=done, file_total=size,
-                      completed=before + done, total=total, unit="bytes", detail=filename)
+                      completed=before + done, total=total, unit="bytes", detail=filename, speed_bps=rate)
 
     return FileProgress
 
@@ -391,15 +477,18 @@ def delete_original(accept=False):
 
 
 def install_transformers():
-    """Use Transformers' public tqdm hook for actual weight/tensor counts, even with terminal bars disabled."""
+    """Read actual tensor and shard counts from the Transformers progress hook."""
     from transformers.utils import logging
     if getattr(logging,'_bistro_progress',False):
         return
     previous = getattr(logging,'_tqdm_hook',None)
     def hook(factory, args, kwargs):
         desc = str(kwargs.get('desc','')).lower()
-        if 'load' not in desc or not any(x in desc for x in ('weight','checkpoint')):
-            return previous(factory,args,kwargs) if previous else factory(*args,**kwargs)
+        writing = "writing" in desc and "shard" in desc and _VALUE.get("stage") == "convert"
+        reading = "load" in desc and any(word in desc for word in ("weight", "checkpoint"))
+        if not (reading or writing):
+            return previous(factory, args, kwargs) if previous else factory(*args, **kwargs)
+        phase = "convert" if writing else "weights"
         iterable = args[0] if args else kwargs.get('iterable')
         total = kwargs.get('total')
         if total is None and hasattr(iterable,'__len__'):
@@ -408,10 +497,10 @@ def install_transformers():
         unit = 'shards' if 'shard' in desc or 'checkpoint' in desc else 'tensors'
         class Tracked:
             def __iter__(self):
-                stage('weights',completed=0,total=total,unit=unit)
+                stage(phase, completed=0, total=total, unit=unit)
                 for i,item in enumerate(bar,1):
                     yield item
-                    stage('weights',completed=i,total=total,unit=unit)
+                    stage(phase, completed=i, total=total, unit=unit)
             def __getattr__(self,key):
                 return getattr(bar,key)
             def __enter__(self):

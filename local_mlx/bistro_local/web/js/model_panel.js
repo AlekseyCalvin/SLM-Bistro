@@ -1028,5 +1028,11 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     set(chooser(), r);
     toggle(true);
   }
-  return { toggle, offer, close: () => toggle(false), load, unload, isOpen: () => open, values: () => ({ ...D.spec }), repo: () => D.repo };
+  // The Colab pop-up (colab_start.js) selects the machine it started, then calls load() as the deck's own button does.
+  async function useMachine(sid) {
+    if (!pf) await modelPrefs;
+    chooseBackend('remote:' + sid);
+    await pf.flush();
+  }
+  return { toggle, offer, close: () => toggle(false), load, unload, useMachine, isOpen: () => open, values: () => ({ ...D.spec }), repo: () => D.repo };
 }

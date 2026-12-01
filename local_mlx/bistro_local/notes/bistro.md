@@ -2664,3 +2664,48 @@ The dynamic schemes quantize activations on every call and weights in blocks; th
 
 Typical: `int4_weight_only` for the smallest native CPU copy, `dynamic_int8` for a safe default, `dynamic_int4` on Arm when KleidiAI is available.
 Source: PyTorch `torch.ao.quantization`, `torch._weight_int4pack_mm_for_cpu`, KleidiAI; Bistro `cpu_quant.py`, `bistro/cpu_kernels.py`.
+
+### bistro.colab-start
+
+Runs a model on a Google Colab GPU from this one pop-up; everything after it happens in the normal screens.
+
+Pick a GPU and a model and press **Start**. The app asks Colab for the machine, and the load panel shows each step as it happens: requested, assigned, connecting, GPU attached. Then the model loads on that machine through the same setup deck and load timeline as a local load, with the deck's choices (precision, speculative decoding, cache, adapters) carried across. From then on the model answers in the BISTRO chat, its speed and logs land in the usual places, and ATELIER can train on the same machine.
+
+On Colab Pro, 100 compute units cost $10. An L4 uses at most about $0.17 an hour, a high-RAM T4 about $0.11–0.12 an hour, an H100 well under $2, and the free-tier T4 costs nothing. A 7–9B model in 8-bit or 4-bit fits comfortably on a T4's 15 GB or an L4's 22.5 GB.
+
+Typical: free T4 for 7–9B quantized chat; L4 for FP8 and faster prefill; A100 or H100 for 30B-class models or training.
+Source: kit `bistro_local/web/js/colab_start.js`, `bistro_local/compute_launch.py`; prices from the owner, 2026-11-30 (AGENTS.md §2.7).
+
+### bistro.colab-gpu
+
+The GPUs your Colab account can start right now, each with its memory and hourly price.
+
+The list comes from Colab itself, so it follows your tier: the free tier usually offers a T4; Pro adds the L4, A100 and H100 as available. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.
+
+Typical: T4 · 15 GB for up to ~13B in 4-bit; L4 · 22.5 GB for 8B in FP8 with long context; H100 · 80 GB for 30–70B quantized.
+Source: Colab machine offers read through the colab CLI; NVIDIA T4, L4 and H100 datasheets.
+
+### bistro.colab-model
+
+The Hugging Face repository the machine will load, prefilled with the model selected in the Menu.
+
+Any Hub id works, including gated models you have access to: your Hugging Face sign-in travels to the machine without appearing in logs or on the page. Pre-quantized checkpoints (AWQ, GPTQ, FP8, bitsandbytes) load fastest because nothing is converted on the machine. Local folders don't upload; publish them to the Hub first, or pick the Hub version.
+
+Typical: `Qwen/Qwen3-8B-AWQ` on a T4; `Qwen/Qwen3-8B-FP8` on an L4.
+Source: kit `bistro_local/compute_launch.py`.
+
+### bistro.colab-idle
+
+Release the machine after this many minutes with no chat, load or training on it.
+
+A released machine stops using compute units at once; the next start takes a few minutes again. Any use of the session counts as activity, and the masthead chip shows the time left before release.
+
+Typical: 15 minutes for chat; longer while you step away during a training run.
+Source: kit `bistro_local/compute_remote.py` (idle release).
+
+### bistro.colab-account
+
+Your Colab tier, the compute units left, and the rate the current machine is using, read from Colab.
+
+Typical: "Pro · 887.6 compute units".
+Source: kit `bistro_local/compute_remote.py` (account).

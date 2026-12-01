@@ -10,6 +10,7 @@ import { bytes } from './dials.js';
 import { UI, toast } from './ui.js';
 import { openCatalogDialog, openRouterDetail, openRouterPrice, openRouterModalities } from './openrouter_catalog.js';
 import { loadOpenRouterModel } from './openrouter_actions.js';
+import { openColabStart } from './colab_start.js';
 import {
   normalizeLocalItem, normalizeHubItem, normalizeRemoteId, normalizeMachine, itemKey, recentItems,
 } from './picker_data.js';
@@ -92,7 +93,9 @@ function openManagerCompute() {
   manager?.click();
   let tries = 0;
   const timer = setInterval(() => {
-    const compute = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Compute');
+    // The Manager's rail shows a glyph per section; its title is in data-tiph.
+    const compute = document.querySelector('.nx-rail-i[data-tiph="Compute"]')
+      || [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Compute');
     if (compute) { clearInterval(timer); compute.click(); compute.scrollIntoView({ block: 'nearest' }); }
     else if (++tries > 40) clearInterval(timer);
   }, 50);
@@ -195,6 +198,8 @@ export async function openPicker(at, { focus = true } = {}) {
 
   function setScope(key) {
     state.scope = key; state.visible = 60;
+    // The details pane follows the scope: a local model's card has no place beside the list of GPUs.
+    if (key === 'remote' && selected && !selected.machine) { selected = machines[0] || null; renderDetail(selected); }
     if (key === 'hub' && !hub.length && !state.hubLoading) fetchHub();
     if (key === 'openrouter' && !hosted.length && !state.orLoading) fetchOpenRouter();
     renderFacets(); scheduleRender();
@@ -374,7 +379,9 @@ export async function openPicker(at, { focus = true } = {}) {
       kids.push(h('div', { class: 'mxp-card', 'data-note': 'frame.picker-remote', 'data-tiph': 'Remote GPUs' },
         h('h3', null, 'Remote GPUs'),
         h('p', null, 'Run what this Mac can’t: a Colab T4 or L4, or another machine you connect. The model then answers in the same chat and trains in the same ATELIER views.'),
-        h('div', { class: 'mxp-actions' }, h('button', { type: 'button', class: 'mxp-btn primary', onclick: openManagerCompute }, 'Open Compute'))));
+        h('div', { class: 'mxp-actions' },
+          h('button', { type: 'button', class: 'mxp-btn primary', 'data-note': 'bistro.colab-start', onclick: () => { close(); openColabStart(); } }, 'Run on Colab…'),
+          h('button', { type: 'button', class: 'mxp-btn', onclick: openManagerCompute }, 'Open Compute'))));
       statusText = machines.length ? `${machines.length} machines` : 'No machines connected';
     }
     list.replaceChildren(...kids);
@@ -460,7 +467,9 @@ export async function openPicker(at, { focus = true } = {}) {
         item.loaded ? h('span', { class: 'mxp-tag loaded' }, 'Loaded') : null));
     if (item.or) { detail.replaceChildren(openRouterDetail(orFull.get(item.or.id) || item.or, close)); return; }
     if (item.machine) {
-      detail.replaceChildren(head, h('div', { class: 'mxp-actions' }, btn('Open Compute', openManagerCompute, { primary: true, note: 'frame.picker-remote' })),
+      const runHere = item.offer && item.provider === 'colab' && !item.notebook_only
+        ? btn('Run a model here…', () => { close(); openColabStart({ target: item.id }); }, { primary: true, note: 'bistro.colab-start' }) : null;
+      detail.replaceChildren(head, h('div', { class: 'mxp-actions' }, runHere, btn('Open Compute', openManagerCompute, { primary: !runHere, note: 'frame.picker-remote' })),
         h('div', { class: 'mxp-facts' }, kv('Provider', item.family), kv('State', item.state), kv('Accelerator', item.format), kv('Memory', item.memory_bytes != null ? bytes(item.memory_bytes) : '')));
       return;
     }
@@ -472,6 +481,7 @@ export async function openPicker(at, { focus = true } = {}) {
       actions.push(btn('Set up', () => setupItem(item), { note: 'frame.model' }));
       if (item.local) actions.push(btn(confirmDelete ? 'Confirm: move to Trash' : 'Delete copy', () => deleteItem(item), { disabled: item.loaded, note: 'frame.picker-delete' }));
       if (confirmDelete) actions.push(btn('Keep it', () => { confirmDelete = false; renderDetail(item); }));
+      if (!item.local && REPO_RE.test(item.id)) actions.push(btn('Run on Colab…', () => { close(); openColabStart({ model: item.id }); }, { note: 'bistro.colab-start' }));
       if (!item.local && REPO_RE.test(item.id)) actions.push(h('a', { class: 'mxp-btn', href: `https://huggingface.co/${item.id}`, target: '_blank', rel: 'noreferrer' }, 'Hub page'));
     }
     const facts = h('div', { class: 'mxp-facts' },
@@ -682,7 +692,11 @@ export async function openPicker(at, { focus = true } = {}) {
   async function loadCatalog() {
     request('/api/compute/status', {}).then(compute => {
       if (dead) return;
-      machines = [...(compute.offers || []).map(row => normalizeMachine(row, true)), ...(compute.sessions || []).map(row => normalizeMachine(row, false))];
+      // Running machines first, then the GPUs that can be started; released sessions are history, not choices.
+      const live = (compute.sessions || []).filter(row => !['stopped', 'release_failed'].includes(row.state));
+      const seen = new Set();
+      const offers = (compute.offers || []).filter(row => !row.notebook_only && !seen.has(row.id) && seen.add(row.id));
+      machines = [...live.map(row => normalizeMachine(row, false)), ...offers.map(row => normalizeMachine(row, true))];
       scheduleRender();
     }).catch(() => { machines = []; });
     await refreshLocal().catch(() => { state.loading = false; });

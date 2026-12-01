@@ -1869,6 +1869,41 @@
     "source": "Kit `bistro_local/kv_tiers.py`.",
     "options": {}
   },
+  "bistro.colab-account": {
+    "core": "Your Colab tier, the compute units left, and the rate the current machine is using, read from Colab.",
+    "md": "Your Colab tier, the compute units left, and the rate the current machine is using, read from Colab.",
+    "typical": "\"Pro · 887.6 compute units\".",
+    "source": "kit `bistro_local/compute_remote.py` (account).",
+    "options": {}
+  },
+  "bistro.colab-gpu": {
+    "core": "The GPUs your Colab account can start right now, each with its memory and hourly price.",
+    "md": "The list comes from Colab itself, so it follows your tier: the free tier usually offers a T4; Pro adds the L4, A100 and H100 as available. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.",
+    "typical": "T4 · 15 GB for up to ~13B in 4-bit; L4 · 22.5 GB for 8B in FP8 with long context; H100 · 80 GB for 30–70B quantized.",
+    "source": "Colab machine offers read through the colab CLI; NVIDIA T4, L4 and H100 datasheets.",
+    "options": {}
+  },
+  "bistro.colab-idle": {
+    "core": "Release the machine after this many minutes with no chat, load or training on it.",
+    "md": "A released machine stops using compute units at once; the next start takes a few minutes again. Any use of the session counts as activity, and the masthead chip shows the time left before release.",
+    "typical": "15 minutes for chat; longer while you step away during a training run.",
+    "source": "kit `bistro_local/compute_remote.py` (idle release).",
+    "options": {}
+  },
+  "bistro.colab-model": {
+    "core": "The Hugging Face repository the machine will load, prefilled with the model selected in the Menu.",
+    "md": "Any Hub id works, including gated models you have access to: your Hugging Face sign-in travels to the machine without appearing in logs or on the page. Pre-quantized checkpoints (AWQ, GPTQ, FP8, bitsandbytes) load fastest because nothing is converted on the machine. Local folders don't upload; publish them to the Hub first, or pick the Hub version.",
+    "typical": "`Qwen/Qwen3-8B-AWQ` on a T4; `Qwen/Qwen3-8B-FP8` on an L4.",
+    "source": "kit `bistro_local/compute_launch.py`.",
+    "options": {}
+  },
+  "bistro.colab-start": {
+    "core": "Runs a model on a Google Colab GPU from this one pop-up; everything after it happens in the normal screens.",
+    "md": "Pick a GPU and a model and press **Start**. The app asks Colab for the machine, and the load panel shows each step as it happens: requested, assigned, connecting, GPU attached. Then the model loads on that machine through the same setup deck and load timeline as a local load, with the deck's choices (precision, speculative decoding, cache, adapters) carried across. From then on the model answers in the BISTRO chat, its speed and logs land in the usual places, and ATELIER can train on the same machine.\n\nOn Colab Pro, 100 compute units cost $10. An L4 uses at most about $0.17 an hour, a high-RAM T4 about $0.11–0.12 an hour, an H100 well under $2, and the free-tier T4 costs nothing. A 7–9B model in 8-bit or 4-bit fits comfortably on a T4's 15 GB or an L4's 22.5 GB.",
+    "typical": "free T4 for 7–9B quantized chat; L4 for FP8 and faster prefill; A100 or H100 for 30B-class models or training.",
+    "source": "kit `bistro_local/web/js/colab_start.js`, `bistro_local/compute_launch.py`; prices from the owner, 2026-11-30 (AGENTS.md §2.7).",
+    "options": {}
+  },
   "bistro.cold-tier-gb": {
     "core": "The cold tier stores reusable prompt-**cache** entries on disk under this budget. It can retain more prefixes across sessions without holding all of them in RAM, but restoring entries costs storage I/O and transient memory. The configured fast folder determines the default location; its name does not establish actual drive speed. This is separate from model files and training checkpoints. Inspect cache hit rate, restore latency and allocated disk bytes when choosing a size.",
     "md": "The cold tier stores reusable prompt-**cache** entries on disk under this budget. It can retain more prefixes across sessions without holding all of them in RAM, but restoring entries costs storage I/O and transient memory. The configured fast folder determines the default location; its name does not establish actual drive speed. This is separate from model files and training checkpoints. Inspect cache hit rate, restore latency and allocated disk bytes when choosing a size.",
