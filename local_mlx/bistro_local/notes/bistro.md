@@ -341,41 +341,75 @@ Source: [Transformers generation reference](https://huggingface.co/docs/transfor
 
 ### bistro.speculative-decoding
 
-A proposer drafts several tokens and the loaded target model verifies them in a larger pass. Correct accept-or-resample verification preserves the target distribution, but the drafter still costs memory and computation. Speed depends on acceptance rate, target kernels and prompt shape; more draft capacity is not automatically faster. The modes differ in how proposals are obtained. Inspect resolved support for the selected architecture and **cache**, then compare end-to-end latency and acceptance rather than assuming the method’s name establishes a gain.
+Draft several likely tokens and let the loaded model check them together.
 
-- The key distinction is **proposal versus verification**. A cheap model may propose a poor token without harming the intended distribution if the verifier rejects or resamples it correctly; the cost is wasted work. If it proposes good blocks often, the larger verification pass can amortize target computation.
-- This depends on numerical and cache compatibility too. A quantized kernel whose batched rows differ from single-token execution can complicate a claimed lossless comparison. Keep an ordinary target run, inspect acceptance and verify the supported path before using throughput alone as evidence.
+Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.
 
-Typical: Off for a baseline; a small compatible draft for a measured comparison.
-Source: [Leviathan et al.](https://arxiv.org/abs/2211.17192)
+Typical: Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.
+
+#### auto
+
+Choose among checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.
+
+Automatic can begin with lookup while a matching draft is prepared. It tracks accepted tokens and decode speed against plain generation and can step down after repeated losses. A saved result applies to the same revision, runtime and machine. Use Automatic across mixed workloads. Pin a method for a controlled experiment, or when a dedicated drafter consistently helps your own prompts.
 
 #### off
 
-Generate through the ordinary target path without speculative proposals. Keep this baseline when checking speed and distribution behaviour.
+Run the loaded model one token at a time with no proposer or draft cache.
+
+Use Off to establish the target’s decode rate, to avoid extra draft memory, or when most proposed tokens are rejected. It also makes comparisons easier when you change weight or cache precision.
+
+#### prompt lookup
+
+Propose a continuation by finding a repeated token sequence in the prompt or reply.
+
+An n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. The greedy outputs matched.
 
 #### draft model
 
-Load a smaller language model to propose continuations. It consumes additional memory; supported cross-**tokenizer** paths differ from same-tokenizer drafting. Check compatibility and actual acceptance.
+Use a smaller language model to propose tokens, then verify them against the target.
+
+The draft needs its own weights and cache. A same-tokenizer pair avoids detokenizing and aligning text between models. Cross-tokenizer drafting is viable on compatible paths but adds work and can reject more at token boundaries. Pick the smallest draft that agrees on your workload. Lower memory and higher acceptance both matter, so a larger drafter can lose even if it guesses more tokens.
 
 #### self · early exit
 
-Use an earlier exit from the target as the proposer on a model that supports the needed intermediate logits. It avoids a separate draft **checkpoint** but is not supported by every architecture.
+Draft from an intermediate exit or an early recurrent pass of the same checkpoint.
+
+The proposal reuses weights and avoids a second model. It still spends compute and may need extra transient cache. Use it for checkpoints trained with an intermediate exit, or a recurrent checkpoint with a supported short proposal pass. The exit must produce useful logits. Compare it with lookup on repeated text and with Off on original prompts.
 
 #### self · layer skip
 
-Draft using a subset of target blocks, then verify with the full target. The kit chooses a skip pattern on the prompt. A high skip fraction can make proposals cheap but poorly accepted.
+Draft with selected blocks skipped and verify with the complete target.
+
+The setup picks a skip pattern against the prompt. Skipping more work makes each proposal cheaper but gives the verifier more chances to reject. This works best when the target’s block and cache layout allow rollback and when the prompt agreement carries into generation. It saves a second weight copy but can still use extra activations and cache. Try it when you have room for verification but little room for a separate model.
 
 #### block drafter
 
-Use a dedicated block-draft **checkpoint** trained for the target’s representations. It must match target architecture and feature sites; an arbitrary small language model is not a compatible block drafter.
+Load a checkpoint trained to propose a block using the target’s intermediate states.
 
-#### block drafter (DFlash · DSpark · DFlash2 · DFlare)
+DFlash, DFlash2, DSpark and DFlare need the target revision, feature sites, and layout they were trained against. A block proposer can make more than one useful suggestion per check, especially when the verifier efficiently reads a batch. It adds weights, feature reads and cache. Pick a matched variant and compare accepted tokens per check and end-to-end rate. A small standalone language model belongs under Draft model.
 
-Use a dedicated block-draft **checkpoint** trained for the target’s representations and supported by the kit’s named loader. Match target, hidden-state sites and variant. An arbitrary small causal model is not a substitute for that trained drafter.
+#### mtp
+
+Use the checkpoint’s multi-token prediction heads to propose future tokens.
+
+MTP reuses the target’s intermediate state and runs a trained predictor, so it usually adds less resident memory than a separate draft model. Only checkpoints and runtimes that expose the matching heads can use it. Head work and rejected tokens still cost time. Compare warmed decode after enough generated tokens to see whether additional heads pay for themselves.
+
+Source: [Leviathan et al.](https://arxiv.org/abs/2211.17192)
 
 ### bistro.speed-up-status
 
 Alias: bistro.speculative-decoding
+
+### bistro.speculation-live
+
+Shows the method automatic chose for this model, its measured acceptance and speed, and why it stepped down.
+
+Automatic starts with the checkpoint's own MTP heads, a matched draft model or block drafter, self-speculation, or n-gram prompt lookup, in that order. Generation never waits for a better drafter: prompt lookup runs at once and the chosen method switches when the candidate is ready. Every reply records acceptance and decode speed against this machine's plain rate. A method that loses twice steps one rung down; lookup keeps a gate that stops drafting on stretches with no repetition. A verdict is kept per machine, runtime, repository and revision, so a later load starts where this one ended. A cache format that quantizes inside the turn runs plain decoding, because the verify pass would not quantize it the same way. Pin a method to override it; Off returns to plain decoding.
+
+Typical: Automatic; pin a method only to compare it.
+
+Source: [Leviathan et al.](https://arxiv.org/abs/2211.17192) · [Prompt lookup decoding](https://github.com/apoorvumang/prompt-lookup-decoding)
 
 ### bistro.draft-model-or-drafter-repo
 
@@ -389,7 +423,7 @@ Alias: bistro.draft-model-or-drafter-repo
 
 ### bistro.draft-tokens-per-check
 
-This controls how many proposed tokens the target may verify together. Longer drafts can amortize target work when they are accepted, but rejected suffixes waste proposer computation and verification space. Shorter drafts reduce that waste but offer less opportunity to batch work. In the torch shared control, zero delegates to the drafter’s block size or adaptive rule where supported; the MLX control uses an explicit positive count. A useful value depends on actual acceptance and target/draft relative speed.
+This controls how many proposed tokens the target may verify together. Longer drafts can amortize target work when they are accepted, but rejected suffixes waste proposer computation and verification space. Shorter drafts reduce that waste but offer less opportunity to batch work. In the torch shared control, zero delegates to the drafter’s block size or adaptive rule where supported; the MLX control uses an explicit positive count. llama.cpp n-gram mode keeps the server’s own measured lookup length, because overriding its draft length disabled drafting on the tested build. A useful value depends on actual acceptance and target/draft relative speed.
 
 Typical: 3–5 for an initial explicit draft comparison; inspect acceptance and total latency.
 
@@ -441,7 +475,7 @@ On Torch MPS with the optional Hugging Face Kernels pack, a compatible model may
 
 The **oracle** compares next-token probabilities at each position using the Built-in token history. The mean KL limit is 0.08 and each row must stay at or below 0.12, the same limits used to tune attention. Top-token agreement and elementwise error are reported for context. Kernels that promise bit-exact output must meet that promise. A candidate must also preserve the model hooks used by the app. The measurement alternates candidate and reference and checks an interval for the median paired gain after 9, 12 and 15 pairs. An interval entirely above or below parity establishes direction even when the gain is imprecise. An interval that includes parity counts as a tie when both ends are within 10% of its median. A candidate is kept only when every measured prompt clears parity. The time limit can end a trial while its result is still open.
 
-Typical: Built-in for ordinary loads. Use Measure kernels to check whether a compatible candidate helps this checkpoint and runtime.
+Typical: Built-in for ordinary loads. Try Measure kernels with speculation off, a supported cache and no adapters for a clean comparison. Confirm any gain on your usual prompts.
 Source: Bistro's shared chooser and measurement policy, [Hugging Face Kernels for Metal](https://huggingface.co/docs/kernels/en/builder/metal) and [PyTorch Helion autotuning](https://helionlang.com/deployment_autotuning.html).
 
 #### builtin
@@ -1653,10 +1687,9 @@ $$\text{bytes per token} = L \cdot H_{kv} \cdot d \cdot (b_K + b_V)/8$$
 Here $L$ counts layers, $H_{kv}$ key-value heads, $d$ is head width and $b_K$, $b_V$ are bits per element, plus one scale per group of values. **Automatic** looks for a paired decode measurement for this checkpoint, weight setup, runtime and machine. A compressed format earns the speed default when it is faster and both mean and worst-row divergence stay inside the Alignment limits. When exact fits and a compressed winner has no matching evidence, Automatic uses exact. If exact exceeds the memory budget, it chooses a smaller cache for capacity. llama.cpp chooses its storage types at load based on the space beside the weights.
 **As computed** keeps every value exact.
 
-- **Keys need more bits than values.** A key enters a dot product with every query, and its error is amplified by the softmax; a value's error is only averaged. Formats written K8 / V4 spend their bits where the error costs the most.
-- **Integer** formats (affine, Quanto, HQQ) store each group of values as small integers with one scale and offset; HQQ fits that scale and offset by optimisation rather than from the group's range. **Rotated and codebook** formats (TurboQuant, PolarQuant, Velox) first spread each vector's energy evenly with a random rotation, then quantize to a codebook, which keeps more accuracy at 2–4 bits. llama.cpp offers its own block types (`q8_0`, `q4_0` and others) for keys and values separately. **Fused** formats run attention directly on the compressed cache, so it never expands back to full width.
-- With torch on MPS, affine formats expand the history before each step's attention up to 8K tokens; from there a fused kernel reads the codes in place, so no full-width copy is made per step. On Qwen2.5-0.5B at 32K tokens, K8 / V8 decoded at 11.6 tok/s that way against 6.6 when expanding (the exact cache: 21); below 8K, expanding was about 10% faster.
-- The engine shows each format's measured quality (KL against the exact cache) and decode speed where it has a measurement, with the model, backend and context it was measured on. A number measured on another model is a hint, not a promise.
+- Keys need more bits than values: a key enters every query's dot product and its error is amplified by the softmax, while a value's error is averaged.
+- Integer formats (affine, Quanto, HQQ) store groups as small integers with a scale; rotated and codebook formats (TurboQuant, PolarQuant, Velox) spread energy before coding, which keeps more accuracy at 2–4 bits.
+- With torch on MPS, affine formats expand history up to 8K tokens; beyond that a fused kernel reads codes in place. At 32K tokens K8 / V8 decoded at 11.6 tok/s against 6.6 when expanding (exact: 21).
 
 Typical: Automatic; K8 / V4 or a rotated 4-bit format when a long talk must stay in memory.
 Source: KIVI (Liu et al. 2024, arXiv 2402.02750); TurboQuant (Zandieh et al. 2025, arXiv 2504.19874); PolarQuant (arXiv 2502.02617); QJL (arXiv 2406.03482); TheTom, turboquant_plus.
@@ -1699,17 +1732,18 @@ Source: TurboQuant, arXiv 2504.19874, and the mlx-vlm compressed attention kerne
 
 ### bistro.kv-boundary-layers
 
-How many layers at each end of the model keep an exact cache while the rest use the chosen compressed format. The first layers carry token identity and position, the last ones shape the next-token distribution directly; compressing them costs more quality per byte saved than compressing the middle. With $L$ layers and $n$ protected at each end, the compressed share of the cache is $(L - 2n)/L$, so protecting 2 + 2 layers of a 28-layer model keeps about 86% of the saving.
+How many layers at each end of the model keep an exact cache while the rest use the chosen compressed format. Some models respond unevenly to cache compression across layers. Protect the first and last layers when a compact cache changes recall or token rankings, then compare the same prompt with protection off. With $L$ layers and $n$ protected at each end, the compressed share of the cache is $(L - 2n)/L$, so protecting 2 + 2 layers of a 28-layer model keeps about 86% of the saving.
 
 Typical: 2 + 2; 0 to measure the format alone.
 Source: TheTom, turboquant_plus (higher-precision boundary layers); arXiv 2604.16957.
 
 ### bistro.kv-format
 
-The storage type llama.cpp uses for attention keys and values on its device: Float16 by default, BFloat16, or the block-quantized 8-bit (`q8_0`) and 4-bit (`q4_0`) formats. `q8_0` halves the cache with an error that is rarely visible; `q4_0` quarters it and can hurt long-range recall. A quantized value cache needs flash attention in llama.cpp. MLX and PyTorch keep their own cache types, which the KV precision and group size above control instead.
+Choose how the server stores attention keys and values.
 
-Typical: Float16; 8-bit when a long context does not fit.
-Source: llama.cpp `--cache-type-k` / `--cache-type-v` (`tools/server/README.md`).
+F16 and BF16 use two bytes per element. Q8_0 is roughly half that size once block scales are included. Q4_0 saves more, but the difference can show up in key matching and long-range recall. On Bistro’s Qwen2.5-0.5B check, q4_0 keys matched the f16 top token only 52% of the time. Keep keys wider where supported, then test whether smaller value blocks free enough memory to matter. Automatic picks a compatible pair at launch from the context limit and room beside the weights.
+
+Typical: F16 when it fits. Q8_0 to extend context. Compare recall on your longest prompts before selecting a four-bit pair.
 
 ### bistro.kv-group-size
 
@@ -1759,3 +1793,859 @@ Every weight the other rows do not name: routers, convolution or state-space pro
 
 Typical: keep as stored.
 Source: MLX `nn.quantize` (quantizes modules that provide `to_quantized`); kit `bistro_local/engine/precision.py`.
+
+### bistro.kv-scheme
+This selector chooses how the MLX path represents a quantized attention cache: uniform group quantization, or separate rotated codebooks for keys and values.
+
+The uniform scheme applies one affine quantizer with a shared group scale to both halves of the cache. The TurboQuant scheme first rotates each vector with a fixed orthogonal transform, then codes it against a learned codebook, and allows different bit widths for keys and values. Rotation spreads energy evenly, so a 3–4 bit code can retain more of the vector than plain affine quantization at the same width; decoding needs a fused kernel that reads the codes in place. The scheme only matters when KV Bits or the separate Key Bits / Value Bits controls ask for compression; with full precision both paths keep the exact cache. Check which runtime supports the chosen scheme before relying on it, since the rotated path runs through the separate multimodal worker. Source: kit `bistro_local/mlx_engine.py` (`MS.kv_scheme`) and `native_worker.py`.
+
+Typical: `uniform` for affine KV Bits; `turboquant` with Key Bits 8 and Value Bits 4 on a long talk with a compatible runtime.
+Source: Zandieh et al., TurboQuant (2025, arXiv:2504.19874); kit `bistro_local/mlx_engine.py`.
+
+#### uniform
+Store cache entries with one affine quantization scheme for keys and values, using KV Bits and the group size. This is the broadly supported path and the one that works with ordinary mlx-lm quantized caches. Source: mlx-lm `QuantizedKVCache`.
+
+#### turboquant
+Rotate each cache vector, then code it against a compact codebook with possibly different key and value widths. Keys keep more bits because softmax amplifies their error. It needs the fused decode path and is unavailable when that runtime is not loaded. Source: Zandieh et al., TurboQuant (2025).
+
+### bistro.key-bits
+This selector sets the bit width of attention keys in the separated KV scheme; zero defers to the shared KV Bits control.
+
+$$b_K \in \{0, 8, 6, 4, 3\}$$
+
+Here $b_K$ is the key width; zero means the shared KV Bits setting is used for both halves. Keys are multiplied by every query before softmax, so a small error in a key changes every attention weight, while the same error in a value only changes the averaged output. For that reason keys usually keep more bits than values: K8 with V4 is a common starting point, and a 3-bit key is reserved for cases where measured quality still holds. The width interacts with the scheme: under `uniform` it follows the affine group quantizer, under `turboquant` it selects the rotated codebook. Compare a known-answer long-context prompt against full precision before raising the compression. Source: kit `bistro_local/mlx_engine.py` (`kv_key_bits`) and `native_worker.py`.
+
+Typical: `0` to follow KV Bits; `8` when pairing with a 4-bit value cache.
+Source: KIVI (Liu et al. 2024, arXiv 2402.02750); kit `bistro_local/mlx_engine.py`.
+
+#### 0
+Use the shared KV Bits width for keys. This keeps the two halves matched and is the simplest setting; it is what a single cache-precision control does.
+
+#### 8
+Store keys at eight bits. This halves the key bytes with a small error that long-context checks usually tolerate, and is the recommended floor when values use fewer bits.
+
+#### 6
+Store keys at six bits. It saves more than eight with a modest accuracy cost; check retrieval of an early fact after the conversation grows.
+
+#### 4
+Store keys at four bits. The error reaches the attention weights directly, so compare top-token agreement against full precision on the same prompt before using it.
+
+#### 3
+Store keys at three bits. This is the most aggressive width offered and depends on a scheme that preserves accuracy at low rates. Use it only with a measured quality check.
+
+### bistro.value-bits
+This selector sets the bit width of attention values in the separated KV scheme; zero defers to the shared KV Bits control.
+
+$$b_V \in \{0, 8, 6, 4, 3, 2\}$$
+
+Here $b_V$ is the value width; zero means the shared KV Bits setting applies to both halves. A value contributes to the attention output weighted by its attention probability, so its quantization error is averaged over the retained tokens instead of steering the whole distribution. Values can therefore use fewer bits than keys: K8 / V4 is often a better trade-off than K4 / V4 at the same total bytes. A 2-bit value needs a scheme that spreads vector energy before coding, otherwise the error becomes visible in long answers. The width has no effect while the cache stays exact. Check the model's quality on a long retrieval prompt before lowering it. Source: kit `bistro_local/mlx_engine.py` (`kv_value_bits`).
+
+Typical: `0` to follow KV Bits; `4` with Key Bits 8; `2` only with a rotated codebook and a measured check.
+Source: KIVI (Liu et al. 2024, arXiv 2402.02750); kit `bistro_local/mlx_engine.py`.
+
+#### 0
+Use the shared KV Bits width for values, keeping keys and values matched. This is the default and the easiest setting to reason about.
+
+#### 8
+Store values at eight bits, halving their bytes with little visible error. Choose it when keys are already aggressive and you want to preserve the averaged output.
+
+#### 6
+Store values at six bits as a middle step between eight and four. Compare speed and quality against K8 / V4 before keeping it.
+
+#### 4
+Store values at four bits. With eight-bit keys this is the usual starting point for a compact long-context cache.
+
+#### 3
+Store values at three bits. It saves more at the cost of a larger error in the attention output; check a known-answer prompt.
+
+#### 2
+Store values at two bits. Only a rotated codebook keeps useful accuracy here, and the scheme must be available on the running path. Verify before using it on real work.
+
+### bistro.limit-chat-history
+This switch caps how many earlier conversation turns are handed to the model, instead of sending the whole visible conversation up to the context window.
+
+Off keeps the full history. On keeps the number of previous turns set beside it; zero produces single-turn prompts because earlier messages are excluded. The visible talk is unchanged: this only affects the prompt assembled for the next reply. A shorter prompt lowers prefill work and leaves more context for the answer, but removes facts the model might need from earlier turns. Retrieval, when enabled, can supply some of that context from stored passages, but it is not a substitute for the original dialogue. Changing this switch also changes any prompt-cache prefix match, so the next request may rebuild its cache. Source: kit `bistro_local/ui/bistro_controls.py` and Bistro's shared prompt builder.
+
+Typical: off when the whole conversation fits; on with a small number of turns for long, loosely connected chats.
+Source: Hugging Face Transformers chat templates; kit `bistro_local/ui/bistro_controls.py`.
+
+### bistro.previous-turns
+This number sets how many earlier turns are kept when `Limit chat history` is on.
+
+A turn is one user message and the assistant reply that follows it. Zero excludes every earlier turn, giving a single-turn prompt; one keeps the immediately preceding exchange. The count is applied when the prompt is assembled, so the visible transcript still shows the whole conversation. Larger values preserve more context but cost prefill time and context space, and can reintroduce the repetition that a shorter window avoided. The control has no effect while the limit switch is off. Choose the smallest value that still answers questions referring to earlier parts of the talk. Source: kit `bistro_local/ui/bistro_controls.py` (`history_value`).
+
+Typical: `6`; `0` for a clean single-turn comparison.
+Source: kit `bistro_local/ui/bistro_controls.py`.
+
+### bistro.top-a
+Top-a keeps tokens whose probability is at least this value times the square of the highest token's probability.
+
+$$p_i \ge a\,p_{\max}^2$$
+
+Here $p_i$ is a candidate's probability after the model's softmax, $p_{\max}$ is the largest probability and $a$ is this control. The threshold moves with the model's confidence: when one token dominates, $p_{\max}^2$ is large and the cut is strict; on a flat distribution it loosens and more tokens survive. Zero disables the filter. Unlike top-p, it does not depend on cumulative mass, and unlike top-k it does not fix a count, so it adapts to both confident and uncertain steps. It sits with the extra samplers after the penalties and before temperature, and it is one of the parameters the API cannot take on some remote providers; the status line then names it as dropped. Source: Exponential sampling literature; llama.cpp `top_a`.
+
+Typical: `0` (off); `0.1` as a starting point for more varied text.
+Source: llama.cpp sampler reference (`top_a`); kit `bistro_local/engine/sampling_math.py`.
+
+### bistro.tail-free-sampling
+Tail-free sampling cuts the ranked probability list where its cumulative curvature reaches this threshold, removing the low-probability tail without fixing a token count.
+
+$$\sum_{k \le i} \Delta_k \ge \tau_{\text{tfs}}$$
+
+Here $\Delta_k$ is the drop in probability between neighbouring ranked tokens and $\tau_{\text{tfs}}$ is this control. A sharp drop marks the edge of the plausible set, so the cut lands at a natural boundary instead of at an arbitrary k or p value. One means no cut; lower values truncate earlier. The filter runs among the optional samplers after penalties and before temperature. Because it depends on the shape of the ranked list, it behaves differently on a confident factual answer than on an open-ended continuation; check both before keeping it. Source: Hew et al., "Truncation Sampling as Language Model Desmoothing" (2024).
+
+Typical: `1` (off); `0.95` for a mild tail cut.
+Source: Hew et al., *Truncation Sampling as Language Model Desmoothing* (2024); llama.cpp `tfs`.
+
+### bistro.epsilon-cutoff
+Epsilon cutoff drops any token whose probability is below this absolute threshold, regardless of how the other probabilities are distributed.
+
+$$p_i \ge \epsilon$$
+
+Here $p_i$ is the token's probability and $\epsilon$ is this control, expressed as an absolute probability, not a fraction of the maximum. It is the simplest truncation rule: zero disables it; a small value such as `0.0003` removes only the far tail. Because the threshold is fixed, a flat distribution loses many tokens while a peaked one loses none, which is the opposite sensitivity to min-p. It applies among the optional samplers before temperature, so changing temperature afterwards does not change which tokens were removed. Use it as a gentle noise filter rather than as a way to force a shortlist. Source: llama.cpp `epsilon_cutoff`.
+
+Typical: `0` (off); `0.0003` when a small absolute tail filter is wanted.
+Source: llama.cpp sampler reference (`epsilon_cutoff`); kit `bistro_local/engine/sampling_math.py`.
+
+### bistro.eta-cutoff
+Eta cutoff drops tokens below a threshold that combines this value with the step's entropy, so the cut tightens when the model is uncertain.
+
+$$p_i \ge \min\!\left(\eta,\ \sqrt{\eta}\,e^{-H}\right)$$
+
+Here $p_i$ is a token's probability, $H$ is the entropy of the current distribution and $\eta$ is this control. When entropy is low, the exponential term is large and the absolute eta bound dominates; when entropy rises, the threshold shrinks and more low-probability tokens are kept, which avoids over-truncating an uncertain step. Zero disables the filter. It runs before temperature with the other optional samplers. Compared with epsilon cutoff, eta adapts to the model's confidence; compare both on the same prompts rather than assuming one is strictly better. Source: llama.cpp `eta_cutoff`.
+
+Typical: `0` (off); `0.002` for an entropy-aware tail filter.
+Source: llama.cpp sampler reference (`eta_cutoff`); kit `bistro_local/engine/sampling_math.py`.
+
+### bistro.dynamic-temperature-range
+This control sets how far temperature may move around its base value during a single reply, driven by the model's entropy at each step.
+
+$$T_t = T_0 + u_t\,\Delta,\qquad u_t \in [-1, 1]$$
+
+Here $T_0$ is the base temperature, $\Delta$ is this range and $u_t$ is a normalized entropy signal for step $t$. A zero range keeps temperature fixed. A positive range lets confident steps run cooler and uncertain steps run hotter, which can keep a long answer varied without raising the base temperature everywhere. The exponent control next to it shapes how entropy maps to $u_t$. The variation happens before the other samplers, so a large range can make top-p or min-p behave inconsistently across a reply. Sweep the range with a fixed base temperature before changing both. Source: llama.cpp dynamic temperature.
+
+Typical: `0` (off); `0.5` with a moderate base temperature for long creative text.
+Source: llama.cpp sampler reference (`dynatemp_range`); kit `bistro_local/engine/sampling_math.py`.
+
+### bistro.dynamic-temperature-exponent
+This control reshapes the entropy signal that dynamic temperature uses to move the temperature within its range.
+
+$$u_t = \operatorname{clip}\!\left(\frac{H_t - H_{\min}}{H_{\max} - H_{\min}}, 0, 1\right)^{1/e}$$
+
+Here $H_t$ is the current step's entropy, $u_t$ is the normalized signal and $e$ is this exponent. Values below one push the signal toward the extremes, so most steps get a temperature near one end of the range; values above one compress it toward the middle. It has no effect while `Dynamic temperature range` is zero. Use it to tune how often the sampler reaches the range limits, not to change the limits themselves. Source: llama.cpp `dynatemp_exponent`.
+
+Typical: `1` (linear); lower only when the temperature change feels too rare.
+Source: llama.cpp sampler reference (`dynatemp_exponent`).
+
+### bistro.smoothing-factor
+Smoothing reshapes each logit's distance from the leading logit with a polynomial before sampling, changing how sharply the distribution favours the top token.
+
+$$z'_i = z_i - f\cdot\left(\frac{z_{\max} - z_i}{z_{\max}}\right)^{c}$$
+
+Here $z_i$ is a logit, $z_{\max}$ is the largest one, $f$ is this factor and $c$ is the smoothing curve exponent. Zero leaves the logits untouched. Small positive values lift the middle of the distribution without changing the maximum, which can soften a model that is overconfident after fine-tuning. Large values flatten many tokens together and blur the distinction that top-p or min-p would otherwise use. The control runs with the optional samplers before temperature, so it combines with temperature scaling rather than replacing it. Compare greedy output on a short factual prompt before using it broadly. Source: llama.cpp `smoothing_factor`.
+
+Typical: `0` (off); `0.3` with the default curve for a gentler distribution.
+Source: llama.cpp sampler reference (`smoothing_factor`); kit `bistro_local/engine/sampling_math.py`.
+
+### bistro.smoothing-curve
+This control sets the polynomial exponent that shapes smoothing's rewrite of the logits, and does nothing while `Smoothing factor` is zero.
+
+Here the exponent decides which part of the logit range receives the most change: values below one act mostly near the leading token, while values above one spread the change toward the tail. It is therefore a shape control, not a strength control; raise the factor first and use this to target where the change lands. Because both controls act on the same logits, sweep one at a time and judge on held-out text rather than a single sample. Source: llama.cpp `smoothing_curve`.
+
+Typical: `1` (default curve); adjust only after the factor is set.
+Source: llama.cpp sampler reference (`smoothing_curve`).
+
+### bistro.openrouter-catalog-search
+
+Search matches a model's name, identifier, description and provider names in OpenRouter's whole catalog. It is a text filter, not a semantic model search: spelling and provider names matter, and an empty box returns every model allowed by the other filters. Search runs after the catalog is fetched and combined with the free/paid, modality, capability, price and endpoint filters, so a broad query can still produce a small, relevant list.
+
+Use a distinctive capability word when the exact model name is unknown, then narrow by input/output modality or a supported parameter. A description match says that the catalog mentions the term; it does not prove the model will perform the task well. Open the model page for the authoritative architecture, limits, pricing and endpoint measurements before selecting it.
+
+Typical: Start with a task or provider name, then add one capability filter.
+Source: OpenRouter official models API, checked 2026-11-26.
+
+### bistro.openrouter-catalog-filters
+
+These filters constrain the same whole-catalog view used by Free Models. The catalog view chooses free, paid or both; Kind separates chat, embeddings, decisions and media models; Sort chooses a deterministic order. Filters combine with **and**, so each additional condition can only remove rows. The result count reports how many models survive and how large the unfiltered catalog is.
+
+Choose the task kind before comparing price. A low price on a video or image endpoint is not comparable with a text-chat token price, and a model without the required output modality cannot be made suitable by changing a sampler. Free Models is a saved view of this explorer: it includes every free chat model and any model explicitly pinned there, with paid pins still labelled as paid.
+
+Typical: Pick the task kind first, then narrow by capability and cost.
+Source: OpenRouter official models API, checked 2026-11-26.
+
+### bistro.openrouter-catalog-refresh
+
+Refresh asks OpenRouter for a new catalog, provider and zero-retention snapshot instead of using the ten-minute local cache. It is useful after adding credit, when a newly released model is missing, or when endpoint health has changed. Refreshing metadata does not load a model, spend inference credit or change the selected model.
+
+The catalog is cached to avoid a network request on every open. A manual refresh replaces that cache only after the new responses arrive, so a failed request leaves the previous usable catalog intact. Endpoint measurements are short-window operational readings, not guarantees for the next request.
+
+Typical: Refresh when current availability matters; ordinary browsing can use the cache.
+Source: OpenRouter official models and endpoints APIs, checked 2026-11-26.
+
+### bistro.openrouter-catalog-results
+
+The result count compares the filtered list with the complete catalog, making an empty or unexpectedly small result easy to diagnose. Each row summarizes the model's kind, price tier, context, token price, modalities and providers. Selecting a row fetches that model's detailed endpoint records; it does not start inference.
+
+A model can appear under several providers with different limits, quantization and health. The row's context and provider summary describe the catalog entry, while the detail table shows the actual alternatives. Use the detail page when provider choice matters rather than assuming every row represents one endpoint.
+
+Typical: Read the count first, then open the model whose limits and provider fit the task.
+Source: OpenRouter official models API, checked 2026-11-26.
+
+### bistro.openrouter-catalog-tabs
+
+The explorer has three workspaces over one account connection: Models for discovery, Account and routing for credits and request policy, and Generations for call receipts. Switching tabs does not change the loaded chat model or send an inference request. It only chooses which server-side metadata is shown.
+
+Use Models to select a capability, Account and routing to control where requests may go, and Generations to audit what a completed call cost and which provider served it. The tabs are deliberately separate from module navigation: they are details of the OpenRouter connection, not new app modules.
+
+Typical: Models for selection; Account and routing before a privacy-sensitive job; Generations after a paid run.
+Source: OpenRouter official API reference, checked 2026-11-26.
+
+### bistro.openrouter-context-filter
+
+Minimum context keeps models whose advertised context length reaches the entered token count. This is a ceiling filter: a 32K minimum excludes a model advertising 8K even if a particular provider endpoint could handle a shorter prompt. Context is not the same as maximum output length, and a large advertised window does not imply that every endpoint or price tier offers it.
+
+Choose a minimum from the real prompt plus expected output and tool results, leaving headroom for the chat template. The model page shows per-endpoint context and completion limits, which are the values to inspect before a long run.
+
+Typical: Use the planned prompt and output size, rounded up with headroom.
+Source: OpenRouter official models and endpoints APIs, checked 2026-11-26.
+
+### bistro.openrouter-price-filter
+
+The maximum input and output prices are US dollars per **million** tokens. The page converts OpenRouter's per-token catalog strings into this readable unit before comparing them. Input covers prompt processing and output covers generated tokens; reasoning and cached tokens can have separate prices on some endpoints. A blank maximum leaves that side unbounded.
+
+Set both sides when a task has a known prompt/output ratio. Filtering only input price can select a model with expensive generation, while filtering only output can hide a costly long-context prefill. Request, image and audio prices are shown on the model page but are not token-price filters; inspect them separately for media workloads.
+
+Typical: Enter both token-price ceilings for a budgeted text task.
+Source: OpenRouter official models API pricing fields, checked 2026-11-26.
+
+### bistro.openrouter-modality-filter
+
+Input and output modality checkboxes describe what enters and leaves the model. Text input is required for an ordinary typed prompt; image and audio input enable multimodal chat; image, audio or video output selects a different API workload. All selected modalities within one side must be present, while the input and output sides are independent.
+
+A vision model is not automatically an image generator, and a model that accepts audio is not necessarily a speech-to-text endpoint. Check the model page's architecture and endpoint paths before selecting an action. The chat action appears only for models advertising a chat-completions route, while media-only models remain discoverable without being mislabelled as text chat.
+
+Typical: Require the modalities the task actually consumes and produces.
+Source: OpenRouter official model architecture fields, checked 2026-11-26.
+
+### bistro.openrouter-parameter-filter
+
+Supported-parameter filters keep models that advertise tools, structured outputs, logprobs or reasoning. These are catalog capabilities, not a promise that every provider endpoint implements the same variant. The model page lists the model-level parameters and each endpoint's own supported set, so a filtered result can still be checked against the provider that will serve it.
+
+Require **tools** for an agentic loop, **structured outputs** for a strict schema, and **logprobs** when candidate probabilities are needed. Reasoning support controls whether a request can enable, disable or budget a reasoning trace; it does not guarantee a particular quality or latency.
+
+Typical: Require only the capabilities the workflow cannot work without.
+Source: OpenRouter official model and endpoint capability fields, checked 2026-11-26.
+
+### bistro.openrouter-provider-filter
+
+Provider filtering matches the organizations or endpoint slugs reported by OpenRouter. It can describe a preferred host, a region or a contractual constraint, but it does not itself enforce routing. Use the provider priority list in Account and routing when order matters; the catalog filter is for finding models available through a provider.
+
+Endpoint names may differ from the model author's name. A model can be served by several providers with separate pricing, quantization and health, so a provider match says that an alternative exists, not that it is the top-ranked route. The detail table is the place to compare those alternatives.
+
+Typical: Filter to discover compatible providers, then set routing priority explicitly.
+Source: OpenRouter official providers and model-endpoints APIs, checked 2026-11-26.
+
+### bistro.openrouter-zdr-filter
+
+Zero-data-retention filtering distinguishes models with at least one endpoint listed by OpenRouter as ZDR from models with no such listing. It uses the exact model identifier, including a `:free` suffix, so a paid base model's ZDR endpoint is never silently attributed to its free variant. Partial means some advertised endpoints are listed and others are not.
+
+This is a discovery filter, not an enforcement guarantee. Account rules, safety-retention exceptions and provider behavior still apply. For a request that must be ZDR, also enable the routing requirement and read the provider's policy. A model absent from the ZDR list is labelled **not listed**, rather than declared to retain data.
+
+Typical: Use Has zero retention for discovery and the routing ZDR switch for requests.
+Source: OpenRouter official ZDR endpoint documentation, checked 2026-11-26.
+
+### bistro.openrouter-endpoint-metrics
+
+Endpoint uptime, TTFT and throughput are recent operational measurements. Uptime is a percentage over the stated window; TTFT is time to first token in milliseconds; throughput is generated tokens per second. The table shows the 30-minute fields returned by OpenRouter. The minimum filters keep a model when at least one active endpoint meets the threshold.
+
+These readings vary with workload, region, queueing and provider capacity. They are useful for eliminating clearly unsuitable endpoints or choosing a starting route, but they do not predict a guaranteed speed for a particular prompt. An unavailable measurement stays blank and does not pass a minimum filter. Compare several endpoints and re-check before a latency-critical run.
+
+Typical: Set a modest floor to remove poor endpoints, not a tight service-level guarantee.
+Source: OpenRouter official endpoint fields, checked 2026-11-26.
+
+### bistro.openrouter-model-page
+
+The model page combines the catalog description and architecture with token/request pricing, context and output limits, supported parameters, and one row per provider endpoint. It is the evidence needed to choose a model for a particular job rather than relying on its name. Endpoint rows include quantization, ZDR context, uptime, TTFT, throughput and implicit-cache support when OpenRouter reports them.
+
+Prices are normalized to dollars per million tokens for comparison, while request/media units remain labelled by their own key. A dash means the API did not publish a usable value; it is not zero. Actions are capability-gated, so an embeddings-only model does not offer Chat and a text model does not offer image output merely because it has a vision tower.
+
+Typical: Inspect limits and the intended endpoint before using an action.
+Source: OpenRouter official model and endpoint schemas, checked 2026-11-26.
+
+### bistro.openrouter-model-actions
+
+Model actions route the selected identifier through the app's existing selection and execution paths. **Chat** registers and loads the model in BISTRO. **Decisions** fills the existing Scored Decisions request with the OpenRouter backend. **Embeddings** opens the embedding workbench and can select the same model for Retrieval or Course vectors. An action appears only when the catalog advertises the matching route or capability.
+
+Selecting an API model does not download weights. It may replace the active local inference model, while API embeddings preserve the chat model because they need no local representation weights. Tool, privacy and cost settings still apply to the request; choosing a capable model does not grant tools or override routing policy.
+
+Typical: Choose the task action, then inspect the destination panel before running.
+Source: OpenRouter official endpoint/capability fields and the app's shared model-selection path.
+
+### bistro.openrouter-pin
+
+Pin adds a model to the Free Models view, which is a saved explorer view rather than a second hard-coded catalog. Every free chat model appears there automatically; a paid model appears only after an explicit pin and keeps its Paid label. Unpin removes only that explicit bookmark and never hides an automatically included free model.
+
+Pins are stored as model identifiers in local settings and do not alter OpenRouter's account, price or free-tier status. Use a pin for a frequently used paid model or a non-default free route that should remain easy to reach. Review pins when the catalog changes; a removed or renamed upstream model may no longer resolve.
+
+Typical: Pin models used often, not every model in a broad catalog.
+Source: App settings key `openrouter_pinned`; OpenRouter model identifiers.
+
+### bistro.openrouter-account
+
+The account readout comes from OpenRouter's `/api/v1/key` metadata endpoint. It shows credit usage and remainder, daily/weekly/monthly usage, account tier, and the documented daily free-model request counter. Values are the API's current report, not a locally invented decrement; after a response, the app rereads the endpoint because the provider counter can lag briefly.
+
+A credit remainder is not the same as the number of free requests. The free counter applies to eligible free models and has its own used/limit/remaining values. If the quota read fails transiently, the app hides stale counts rather than presenting them as current; authentication failures mark the key unverified. OpenRouter's legacy `rate_limit` field is deprecated and may be uninformative, so the daily counter is the actionable request-budget readout.
+
+Typical: Check both credit remainder and free requests before a long batch.
+Source: OpenRouter official current-key API, checked 2026-11-26.
+
+### bistro.openrouter-routing
+
+Routing preferences are real request controls saved with the OpenRouter connection. They map to the provider preference object and optional model fallback list sent with generation and embedding calls. Saving them changes future requests; it does not rerun or rewrite earlier calls. Provider preferences affect endpoint choice, while model fallbacks can switch to another model after an error.
+
+Use the narrowest policy that meets the task. Requiring ZDR or denying data collection can remove otherwise fast providers; disabling provider fallbacks makes failures visible instead of silently trying another endpoint. Model fallbacks can change the actual model used and therefore the billed price and output behavior. The generation receipt names the model and provider that actually served the call.
+
+Typical: Keep automatic balancing unless privacy, provider or cost constraints require a fixed policy.
+Source: OpenRouter official provider-selection and model-fallback guides, checked 2026-11-26.
+
+### bistro.openrouter-routing-order
+
+Provider priority is an ordered list of provider or endpoint slugs. OpenRouter tries the listed choices in order; a provider suffix can select a specific service variant. An empty list leaves provider choice to OpenRouter's balancing. Reordering the list changes priority, not the model's weights or the prompt.
+
+Order takes precedence over endpoint sorting. Keep the list short and use providers whose endpoints actually appear on the model page. If none of the ordered providers can serve the request, behavior depends on the fallback switch and account policy; inspect the resulting error rather than assuming a different provider was used.
+
+Typical: Empty for general use; list one or two approved providers for a constrained job.
+Source: OpenRouter official provider-selection guide (`provider.order`), checked 2026-11-26.
+
+### bistro.openrouter-routing-fallbacks
+
+Provider fallbacks allow OpenRouter to try another eligible endpoint when the primary route fails, is rate limited or cannot satisfy the request. Turning it off makes the primary/top-ranked provider the only ordinary choice. This is separate from **model fallbacks**, which can change the model itself.
+
+Fallbacks improve availability but make the serving provider less predictable. For reproducibility or a provider-specific evaluation, disable them and retain the generation receipt. For an interactive chat where availability matters more than a fixed host, leaving them on is usually the better trade-off. A fallback does not waive ZDR, data-collection or account restrictions.
+
+Typical: On for interactive work; off when the exact provider is part of the experiment.
+Source: OpenRouter official provider-selection guide (`allow_fallbacks`), checked 2026-11-26.
+
+### bistro.openrouter-routing-privacy
+
+The ZDR switch asks OpenRouter to restrict inference to eligible zero-data-retention endpoints, subject to account and safety-retention rules. The data-collection switch denies providers that collect or train on submitted data. They solve different problems: collection policy is not a retention guarantee, and ZDR is not a promise that no provider processes the prompt.
+
+Enable ZDR for a request that requires no prompt retention and deny collection when training use is forbidden. Both can reduce the provider set and increase latency or failures. Read the provider policy and the account's guardrail settings; a catalog badge alone is not authorization to send sensitive material.
+
+Typical: Off for public data; enable the required controls before sending sensitive content.
+Source: OpenRouter official ZDR and provider-logging documentation, checked 2026-11-26.
+
+### bistro.openrouter-routing-sort
+
+Endpoint sort chooses the main preference OpenRouter uses when several eligible providers can serve the model. **Automatic** keeps OpenRouter's default balancing across price, throughput, TTFT, reliability and tool-call quality. Price, latency and throughput each make one dimension primary. Provider order, when present, takes precedence.
+
+A price-first route can be slower, while a throughput-first route can cost more. TTFT measures the wait to the first token, not total generation time. Use the model page's endpoint table to see whether the preferred dimension differs enough to matter, and use a generation receipt to learn which route actually ran.
+
+Typical: Automatic for mixed workloads; choose one dimension for a measured, single-objective job.
+Source: OpenRouter official provider-selection guide (`provider.sort`), checked 2026-11-26.
+
+### bistro.openrouter-model-fallbacks
+
+Model fallbacks list other OpenRouter model identifiers to try after an error. Unlike provider fallbacks, they can change the model family, parameter count, context, price and output format. The response and generation receipt identify the model that actually served the request. Keep fallbacks compatible with the task's modalities, tools and structured-output needs.
+
+Use a close alternative with similar behavior when availability is the goal. Avoid a fallback that silently drops a required capability; if the workflow depends on a strict schema or a specific context length, verify the fallback explicitly. The list is stored locally and sent as OpenRouter's `models` request field.
+
+Typical: One or two compatible alternatives; none when exact model identity is required.
+Source: OpenRouter official model-fallback guide, checked 2026-11-26.
+
+### bistro.openrouter-generations
+
+Recent generations are public receipts from completed OpenRouter calls: model, provider, cost, latency, prompt/completion tokens, reasoning tokens and cached tokens. The app keeps a bounded local list and can also look up a generation by id. The activity link opens OpenRouter's record; no prompt or completion text is downloaded into this list.
+
+Billing can arrive after the streamed response, so the app performs the documented generation lookup when an id is available. A missing value means the receipt did not provide it yet. Use these records to compare actual provider and cost with the routing policy, especially after fallbacks or a model change.
+
+Typical: Review after paid batches and whenever a fallback may have changed the model.
+Source: OpenRouter official generation-metadata API, checked 2026-11-26.
+
+### bistro.openrouter-generation-lookup
+
+Generation lookup asks OpenRouter for the receipt associated with one `gen-…` identifier. The identifier is public metadata, not an API key. It returns the serving model/provider, total cost, latency, finish reason and token accounting, including separate reasoning, cached and image-token fields where reported.
+
+Use the id from a chat turn's receipt link or from the recent list. Lookup does not retrieve the prompt or completion; OpenRouter exposes stored content through a separate endpoint, which this view does not call. A receipt may be unavailable immediately after a response, so retry later rather than treating missing data as zero cost.
+
+Typical: Paste the generation id from the turn readout or recent list.
+Source: OpenRouter official generation-metadata API, checked 2026-11-26.
+
+### bistro.openrouter-turn-receipt
+
+The turn receipt links a chat response to OpenRouter's generation metadata. Alongside the app's normal token and speed readout it can show the actual provider, cost, reasoning-token count and cached-token count. This distinguishes what was requested from what was served after provider or model fallback.
+
+Reasoning tokens are part of completion usage on supporting models. Cached tokens are prompt tokens served from a provider cache and may have different pricing. A missing count is unknown, not zero. Follow the link for the full receipt, including finish reason and upstream timing; the compact chat line is only a summary.
+
+Typical: Inspect when cost, caching or provider identity matters; otherwise use it as an audit link.
+Source: OpenRouter official generation and chat-usage fields, checked 2026-11-26.
+
+### bistro.openrouter-embeddings
+
+The embedding workbench sends non-empty text lines to the selected OpenRouter embedding model. It reports vector count, width and provider token usage without printing raw vectors into the page. The same provider client powers Retrieval, Course vectors and `/v1/embeddings`, so a model selected here is not a separate embedding implementation.
+
+Embedding models map text into a vector space. Cosine similarity is meaningful only between vectors produced by the same model and compatible settings. Keep the model identifier with every index, and rebuild when the model, provider, pooling or requested dimensions change. A cheap or fast embedding model is not automatically a good retriever; compare ranking on representative questions.
+
+Typical: Use a small fixed probe set before indexing a large collection.
+Source: OpenRouter official embeddings API, checked 2026-11-26.
+
+### bistro.openrouter-embedding-batch
+
+Batch size controls how many texts are placed in one embeddings request. Larger batches reduce request overhead but increase the chance that a single provider failure wastes more work; smaller batches cost more round trips. The workbench processes batches in order and reports real token usage from each response.
+
+Start with a moderate size and adjust from observed latency and provider limits. The API returns one vector per input in order, and the app checks that count before accepting the batch. Batching does not change the model's pooling or vector dimensions, but provider-side tokenization and truncation can still affect long texts.
+
+Typical: `8` as a starting point; lower it for long documents or an unreliable route.
+Source: OpenRouter official embeddings request/response contract, checked 2026-11-26.
+
+### bistro.openrouter-embedding-dimensions
+
+Requested dimensions ask an embedding endpoint to return a shorter vector when it supports Matryoshka-style dimension selection. A blank value uses the model's default width. The response width is authoritative and is shown in the readout; the app never assumes that a requested width was honored.
+
+Shorter vectors reduce index storage and cosine-scan cost, but can lose retrieval information. Compare nearest-neighbor ranking at the default and requested widths on a fixed probe set before using a reduced width. Vectors of different widths must not share an index, and renormalization after truncation is required before cosine similarity.
+
+Typical: Keep the model default until a smaller width passes a ranking check.
+Source: OpenRouter official embeddings `dimensions` field, checked 2026-11-26.
+
+### bistro.openrouter-embedding-results
+
+The result readout summarizes the completed embedding batch: number of vectors, actual dimensions and prompt-token usage. Raw vectors are intentionally not rendered as a JSON dump. They remain available to the retrieval and Course indexing paths, which store normalized float32 vectors with their model provenance.
+
+A successful count is a wiring check, not a quality result. Verify cosine agreement and neighbor ranking against a local reference on fixed texts before trusting the model for retrieval. Token usage and latency are also useful when comparing hosted embedding models with a local model's throughput and memory cost.
+
+Typical: Check count and width first, then run the fixed ranking probe.
+Source: App representation engine and OpenRouter embeddings usage fields.
+
+### bistro.openrouter-decision-samples
+
+Structured samples controls how many independent schema-valid answers are requested when a decision endpoint does not provide covered option logprobs. One sample returns only the validated label. More than one sample records the frequency of each label as an empirical probability distribution, which can then enter the same temperature/ECE calibration path as local score vectors.
+
+These frequencies measure repeatability at the provider's sampling temperature; they are not the model's exact token probabilities. A small sample count gives coarse, unstable confidence, and repeated calls cost more time and credit. Use covered logprobs when available, then increase samples only when an empirical calibration is needed and the labels are stable enough to interpret.
+
+Typical: `1` for a single validated decision; `8–20` for an empirical distribution check.
+Source: OpenRouter structured-output and logprob APIs; app `decisions.py`.
+
+### bistro.openrouter-embedding-use
+
+Use in Retrieval / Courses selects the hosted model in the existing embedding controls rather than creating another index format. Retrieval and Course vectors call the same representation engine, which batches requests, normalizes rows and records provider/model provenance. Their Apply/Save action commits the displayed setting.
+
+The API path does not unload the active chat model because it loads no local weights. Switching back to a local embedding model follows the existing one-model lifecycle and releases the API binding. Existing indexes retain their original model and dimensions; rebuild them when changing embedding spaces.
+
+Typical: Select the model, apply the destination panel's settings, then rebuild or create its index.
+Source: App `representations.Engine`, Retrieval and Course vector call paths.
+
+### bistro.deck-model
+
+Shows the selected checkpoint and what Bistro can read from its files.
+
+Parameters approximate the amount of learned state. Layers are the repeated compute blocks. Vocabulary counts the tokenizer’s symbols. Context is the checkpoint’s advertised limit. The fit readout accounts for the smaller budget the current setup may be able to hold. Checkpoint bytes describe what the files occupy. A conversion, memory mapping or different load format changes the working footprint.
+
+### bistro.deck-capabilities
+
+Flags the input types and response features identified for this checkpoint.
+
+These flags come from model metadata, configuration and the tokenizer’s conversation template. Image and audio inputs also need a runtime that can encode them. A tool-capable template formats calls, while the tools themselves must be supplied by the chat setup. For reasoning models, keep enough generation room for both the reasoning trace and the answer.
+
+### bistro.deck-card
+
+Shows sampling and length values read from the checkpoint’s files.
+
+Model authors often set temperature, truncation and output length for a particular training setup. Bistro can use those numbers as a starting point. Low temperature favors the highest-scoring continuations. Higher values keep more alternatives in play. When reproducing a run, record both the card defaults and the values actually applied in BISTRO.
+
+### bistro.deck-fold
+
+Collapse the setup deck and return to the work area.
+
+Setup or Escape closes this panel. Per-model choices stay in Setup when you reopen it. The model in memory changes when Load completes.
+
+### bistro.deck-downloads
+
+Choose the disk for new source checkpoint downloads.
+
+The library can open model files on either disk. During a first load, the loader verifies files against the repository manifest and retains the download according to your library settings. Internal storage is useful for models you load repeatedly or stream from disk. External storage frees internal space. Its connection sets the read limit. A 1.6 GB checkpoint, such as the stored Spark shown in the setup review, needs room for the staged files and any independent conversion.
+
+#### internal
+
+Store new downloads on the internal disk. Use this if loading or reading weights is limited by a slower external connection.
+
+#### external
+
+Store new downloads on the selected external disk. Use this for a larger library or when internal space is tight. Availability follows the connected volume.
+
+### bistro.deck-quantized
+
+Choose where Bistro writes reusable weight conversions.
+
+Converting can briefly require space for both the input and the output. The saved copy is indexed by source revision and precision, so matching subsequent loads can reuse the conversion. Some formats are prepared at each load instead. Keep frequently used copies on the faster disk when weight reads dominate startup or decoding.
+
+#### internal
+
+Use internal storage for converted checkpoints you expect to open often.
+
+#### external
+
+Use external storage when capacity matters more than first-read latency.
+
+### bistro.deck-weights
+
+Choose the on-disk representation or change how many bits the model uses for its weights.
+
+Weight precision affects disk size, the bytes read in a forward pass and the model’s token probabilities. Smaller formats help most when weight bandwidth or memory is the bottleneck. Scale metadata, unconverted tensors and kernel compatibility make simple bit ratios approximate. In Bistro’s Qwen3-1.7B two-core test, Q4_K_M reached 13.2 tok/s against 5.9 at f16 on llama.cpp. The same comparison cannot predict speed on a different runtime. The setup review’s Zarya weight-only estimate was 1.4 GB in 4-bit group 64 against a 3.2 GB stored checkpoint. Review token-probability drift and task results beside size and speed.
+
+#### Stored
+
+Keep the weight representation supplied by the checkpoint. Start here for a reference run or a checkpoint already packed for the selected runtime.
+
+#### Float
+
+Use floating-point weights. FP32 uses four bytes per parameter. FP16 and BF16 use two. BF16 has more exponent range, while FP16 represents nearby numbers more finely. Compare speed on the selected compute path because arithmetic support and weight bandwidth vary.
+
+#### MLX affine
+
+Pack weights as low-bit integers with a scale and offset for each group. Four-bit group 64 is a compact starting point. Try six or eight bits if small differences in token probabilities matter.
+
+#### Dynamic
+
+Select precisions during calibration from the block’s measured effect on token probabilities. This takes extra setup and is most useful when saving a copy you plan to reuse. Check the result on prompts beyond the calibration text.
+
+#### MLX mixed
+
+Use a preset with more bits on selected projections and fewer elsewhere. Pick it when uniform low-bit loading fits but quality on sensitive layers drifts. Compare against the same average footprint rather than against bit labels alone.
+
+#### MLX floating formats
+
+Use a compact floating representation. FP4 and FP8 encode magnitude differently from affine integers and use block scales. Hardware and kernel support determine whether the smaller weights also improve speed. Start with FP8 when a compatible checkpoint is available and preserving more range is important.
+
+#### Weight-only
+
+Pack weights while keeping activations in the runtime’s chosen precision. This reduces weight traffic and often helps single-stream decode. Exact speed depends on whether a compatible packed kernel can consume the format directly.
+
+#### GGUF
+
+Use a checkpoint already stored in a llama.cpp format. Check which file and preset you chose. Two four-bit variants can use different mixes across projections, which affects footprint and quality.
+
+#### Custom
+
+Choose one format per checkpoint part. Keep sensitive parts finer while compressing the blocks accounting for most of the weight footprint. Compare task outputs and the memory estimate against a uniform recipe.
+
+### bistro.deck-weight-bits
+
+Set how many code bits represent each weight in the affine format.
+
+Lower widths shrink weight traffic and can make a previously oversized model fit. Each group still carries scale metadata and some tensors may stay at higher precision. Try four bits for a compact starting point, six or eight when rare tokens or numerical fidelity matter, and two or three only after task checks on the exact model and runtime.
+
+### bistro.deck-weight-group
+
+Set how many weights share a scale and offset.
+
+Group 32 follows local weight ranges more closely. Group 128 uses fewer scale records but gives outliers more influence over their neighbors. With two 16-bit group parameters, a four-bit format costs about 5, 4.5 or 4.25 bits per represented value at groups 32, 64 or 128 before other tensors. Group 64 is a practical first comparison.
+
+### bistro.deck-weight-experts
+
+Choose a format for the routed feed-forward experts.
+
+A mixture-of-experts model keeps many banks of weights but reads only the routed experts for each token. Smaller formats can reduce disk and resident memory substantially. Decode gains depend on which experts are resident and how much data each step reads. Keep a finer reference to check prompts that route to seldom used experts.
+
+### bistro.deck-weight-output
+
+Choose how to store the projection from the final hidden state to vocabulary logits.
+
+This matrix can be large on a checkpoint with a broad vocabulary. Coarse packing may move close token scores enough to change spelling, punctuation or less common words. Keep it stored or use a finer setting when precise token rankings matter. Compare its saving against the larger feed-forward group.
+
+### bistro.deck-weight-embeddings
+
+Choose how to store the embedding tables used at individual layers.
+
+Per-layer embeddings can account for a large share of the checkpoint even when only a few rows are read for each token. Packing them saves capacity, while a dense matrix kernel may see little speed change. Test rare tokens, multilingual prompts and exact copying before lowering them aggressively.
+
+### bistro.deck-weight-modal
+
+Choose the format for the image or audio side of a multimodal checkpoint.
+
+These tensors turn media into features for the language model. Compressing them frees space and may help media prefill if the runtime consumes the packed weights directly. Text-only prompts rarely measure that gain or the quality cost. Compare the same images or clips, with the same preprocessing and prompt.
+
+### bistro.deck-attention
+
+Choose the implementation that computes attention over the current query and its cached history.
+
+Eager attention expresses the steps separately. SDPA lets the runtime choose a suitable implementation of scaled dot-product attention. Fused attention can lower intermediate memory traffic, especially during long prefill. Each applies the same underlying operation on a supported model, though rounding, masking, layout and integration details can change outputs. A checkpoint with custom masks or unusual cache state may work best on Eager. A 2,048-token CPU probe on Bistro’s tiny Llama test took 9 ms with SDPA and 52 ms with Eager. Compare full-model prefill and decode on your own setup before changing its attention path.
+
+#### auto
+
+Let Bistro test supported implementations on the loaded checkpoint and keep an aligned choice. The kernel measurement policy uses mean KL up to 0.08 and a worst row up to 0.12 as its distribution checks.
+
+#### sdpa
+
+Use scaled dot-product attention through the runtime’s dispatch. Try this on ordinary causal attention with supported masks and compatible cache types.
+
+#### eager
+
+Use the checkpoint’s explicit operations. Use this for compatibility and as a reference when comparing a fused path or diagnosing a mask.
+
+#### bistro
+
+Use Bistro’s attention path where the chosen model and cache expose it. Check Performance breakdown and compare the same prompt against Eager or SDPA.
+
+### bistro.deck-fused-attention
+
+Metal Flash Attention groups attention work so fewer intermediate values go back to memory.
+
+The optional candidate is checked in isolation against the loaded model’s reference token probabilities and runtime hooks. It can help most when a long prompt spends much of prefill on attention. Repeated single-token decode may be limited by weight or cache bandwidth instead. A failed isolation check leaves the working implementation in place. If selected, compare warmed prefill and decode separately. The chooser uses mean KL 0.08 and worst row 0.12 as its numerical checks, then compares paired full-request timings.
+
+### bistro.deck-performance
+
+Compare measured timings and estimates for the selected execution path.
+
+Prefill processes the prompt. Decode emits new tokens. Verification checks a drafted block. A roofline estimates the best rate implied by a resource limit such as memory traffic. A timed full request includes dispatch and storage waits as well. Read the paired interval as well as the median. The chooser checks after 9, 12 and 15 pairs, and can keep Built-in when a candidate’s gain is within timing noise or an output comparison fails.
+
+### bistro.deck-compute
+
+Choose a compute session for loading and running the checkpoint.
+
+Remote execution keeps the weights and cache on that session and returns the result to Bistro. First use can spend time preparing the worker and downloading the model. Consider available memory, startup and transfer time as well as steady decode. The resolved engine and kernel appear in the load receipt.
+
+### bistro.deck-cache-growth
+
+Shows how much new attention state accumulates per 1,024 tokens.
+
+Each token adds keys and values for layers that keep its position. Wider cache formats and more key-value heads raise the cost. Sliding-window layers stop growing after their window fills. The two halves can grow at different rates with asymmetric precision. The setup review showed about 8 MB per 1K for Spark and 112 MB per 1K for Zarya under their respective displayed policies.
+
+### bistro.deck-cache-policy
+
+Shows when exact state is compressed, moved to another tier or rotated out.
+
+The engine fits the live attention cache beside weights and runtime memory. Exact values can remain in RAM until the planned conversion point. A supported disk tier retains older blocks at the cost of read traffic. A rotating window instead releases positions outside its retained window. Prompt-prefix reuse is a separate store for matching future prompts and can save prefill, even across sessions when a compatible entry remains on disk.
+
+### bistro.deck-cache-projection
+
+Estimates live cache memory, disk use and decode speed at several transcript lengths.
+
+The projection combines the architecture’s cache layout with the requested format, context and storage policy. Decode estimates use the expected bytes moved when reading historical state. They are sensitive to sharing, disk speed and which layers use a sliding window. For comparison, Bistro’s 4K Qwen2.5-0.5B cache check measured 147 tok/s exact and 115 tok/s with K8/V8.
+
+### bistro.deck-adapter
+
+Add an adapter trained for this checkpoint using its repository ID or local folder.
+
+A LoRA adapter adds low-rank updates alongside the frozen weights. Rank, scale and target modules describe how much of the model it can change. Two adapters can combine useful effects if they share a base and a compatible target layout. Their objectives can also interfere. Start with one at its trained strength and compare the same prompt with the base. The type readout comes from the adapter’s configuration.
+
+### bistro.deck-adapter-weight
+
+Scale how strongly this adapter changes the checkpoint.
+
+For LoRA, the runtime scales the learned low-rank update before adding it to the base projection. Weight 1 uses the trained strength, 0 leaves the base projection unchanged, and negative values reverse the update. The second slot starts at 0.5. Changing a weight scales a learned adjustment, so generated text can respond nonlinearly. Compare a short sweep on the same prompts.
+
+### bistro.deck-adapter-merge
+
+Fold compatible adapter updates into the model’s weights.
+
+A merged LoRA can run without the extra update operations at every projection. Merging needs room for the resulting weights and can require a fresh conversion for packed formats. Keep adapters attached separately while comparing weights or mixing. Merge when you have settled on a fixed combination and the selected runtime supports it.
+
+### bistro.deck-fit
+
+Compare the setup’s weight, cache and runtime needs with available memory.
+
+The bar includes memory already in use, weights, initial cache, runtime overhead and the reserve for the rest of the system. The cache changes as the transcript grows. The planner compares that growth with the selected context and storage route. The immediate estimate marks more than 85% of usable room as tight. A setup that streams weights or cache can fit in memory with slower decode. The review’s Zarya example planned about 5.4 GB at 32,768 tokens, although its 4-bit weights alone were about 1.4 GB.
+
+### bistro.deck-adjustments
+
+Shows differences between your choices and the setup the engine can run.
+
+An alternative precision or fallback can follow from checkpoint compatibility, cache geometry, or available memory. Compare this message with the effective kernel and weight format in the load receipt before recording a benchmark. A memory or compatibility change can alter both first-use time and steady decode.
+
+### bistro.deck-load
+
+Load the checkpoint with the current setup.
+
+Bistro resolves the source, reuses or downloads the files, and converts them when needed. It places weights, applies runtime settings and reports the result when ready. A matching converted copy can skip conversion. Time each stage separately when deciding whether keeping an extra copy saves enough work.
+
+### bistro.deck-load-progress
+
+Shows observed stages, their elapsed time and any reported work counts.
+
+Download counts come from the file transfer and verified manifest. Weight and conversion counts come from the active loader. A stage with no known total shows elapsed time and any observed count. Ready follows runtime setup and the resulting load receipt. Failed stages keep the engine’s reason in view.
+
+### bistro.deck-load-dismiss
+
+Hide this progress panel.
+
+The load continues and the Activity log retains its events. A later load opens its own progress panel.
+
+### bistro.deck-publish
+
+Upload a complete checkpoint folder to a Hub repository you can write to.
+
+Pick a repository name and visibility. Bistro checks for configuration and weight files, stages them, and commits them to the selected repository. Large transfers depend on connection speed and reusable upstream blobs. Review the chosen folder and visibility before clicking Upload.
+
+### bistro.deck-publish-private
+
+Choose who can access a newly created Hub repository.
+
+Keep Private checked while testing a checkpoint or sharing it only with authorized collaborators. Uncheck it to create a public repository. An existing repository keeps its own visibility settings.
+
+### bistro.quant-affine
+
+Integer weights with one scale and one bias for each small group along the input dimension.
+
+Affine quantization maps a float weight to a small signed integer, then reconstructs it as $w \approx s\,q + b$ with a scale $s$ and a bias $b$ shared by a group of consecutive values. The group is what makes it work: one scale for a whole row would be dominated by its largest value, while groups of 32 to 128 values follow the local range. Smaller groups are more faithful because each scale sees fewer values, and they cost more metadata: with 16-bit scale and bias, each weight carries an extra $32/g$ bits, so a 4-bit format at group 64 really costs 4.5 bits per weight and at group 32 costs 5. The format only covers a matrix whose input width is divisible by the group; the other matrices stay in float, which is why a group of 128 can look larger than group 64 on a model with a hidden width of 576.
+
+The kernel matters as much as the width. MLX's affine matmul reads packed int4/int8 codes directly on the Metal GPU, which is why it is the fastest general format on Apple silicon. 8-bit is close to lossless and still decodes quickly; 6-bit is the usual quality-first compromise; 4-bit is the default for a reason; 3-bit and below need a quality check on your own text. On SmolLM2-135M with MLX, 4-bit group 64 measured a KL of 0.396 nats per token against the float model, 6-bit 0.020 and 8-bit 0.004; group 32 improved the 4-bit KL to 0.183 for 84 MB against 76 MB, and group 128 kept many matrices at float because the hidden width did not divide.
+
+Typical: Start at 4-bit group 64; move to 6-bit or 8-bit when a small model must stay coherent, and to group 32 only when the extra scales fit.
+Source: MLX `mx.quantize`; mlx-lm affine linear; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-mxfp
+
+Microscaling float formats: a shared exponent for each small block and a very short mantissa.
+
+MXFP4 stores each value as a 4-bit mantissa with one 8-bit power-of-two exponent shared by a block of 32. MXFP8 does the same at 8 bits. A shared exponent handles a block whose values span a wide range better than an affine scale, because the scale does not need to cover the largest value; the trade is that all values in the block lose precision together. MLX has fused Metal kernels for both, so they are not a compatibility compromise: they are an alternative rounding rule at the same width. MXFP4 costs about 4.25 bits per weight including its exponent; MXFP8 about 8.25.
+
+On SmolLM2-135M, MXFP4 measured a KL of 0.944 at 71.5 MB while affine 4-bit group 64 measured 0.396 at 75.7 MB; MXFP8 measured 0.027 at 139 MB. The MXFP4 result is a reminder that a format's average error depends on the checkpoint's outliers, not only on its bit count, so compare the two on the model you intend to keep. MXFP8 is a good near-lossless choice when a 4-bit format is visibly damaging a small model.
+
+Typical: MXFP8 for near-lossless work, MXFP4 for the smallest 4-bit copy; check the model's own KL before preferring MXFP4 over affine 4-bit.
+Source: OCP Microscaling Formats; MLX `mx.quantize` (`mxfp4`, `mxfp8`); Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-nvfp4
+
+Four-bit float with 16-value blocks, an FP8 block scale and one global scale.
+
+NVFP4 sits between MXFP4 and affine int4: its blocks are twice as fine as MXFP4 (16 values instead of 32), and its block scale is a small float rather than a power of two. That lets it follow a local range more closely, at the cost of one scale byte per 16 values, about 4.5 bits per weight. MLX has a fused kernel for it, so it decodes like the affine formats.
+
+On SmolLM2-135M, NVFP4 measured a KL of 0.292 at 75.7 MB, between affine 4-bit group 64 (0.396) and group 32 (0.183). It is a sensible first try when a model has rare large weights that affine quantization rounds badly, and it keeps a wider exponent range than plain int4.
+
+Typical: A 4-bit alternative to affine when affine 4-bit shows outliers; compare the two on the same prompt.
+Source: NVIDIA NVFP4 format; MLX `mx.quantize` (`nvfp4`); Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-mixed
+
+One recipe that gives the sensitive layers and projections more bits and the rest fewer.
+
+A mixed recipe is a per-module rule, not one width. mlx-lm's builder follows llama.cpp's Q4_K_M idea: the first and last transformer blocks and the value and down projections, which a change moves most, keep 6 bits; the rest use 4, 3 or 2. The result is a checkpoint whose `quantization` map names every module, so the loader does not re-derive the rule. The average width is lower than the high width and higher than the low one, and the file size follows the actual mix.
+
+On SmolLM2-135M, mixed 4/6 measured a KL of 0.343 at 79.2 MB against 0.396 for uniform 4-bit at 75.7 MB; mixed 3/6 measured 0.991 at 64.1 MB, mixed 3/4 1.115 at 60.6 MB, and mixed 2/6 12.2 at 49.1 MB. The 4/6 recipe is the one to try first when a uniform 4-bit model loses too much; the 2/6 recipe is for fitting a tight budget and needs a task check.
+
+Typical: `mixed_4_6` for a quality-first 4-bit copy; `mixed_3_6` when the model must be smaller and a few points of KL are acceptable.
+Source: mlx-lm `mixed_quant_predicate_builder`; llama.cpp Q4_K_M recipe; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-dynamic
+
+Widths chosen per block from the model's own next-token probabilities.
+
+Dynamic quantization measures rather than guesses. It loads the float model, quantizes one block at a time at the low width, and records how much the model's next-token distribution moves on a small calibration set. Blocks are then raised to the high width in order of damage per weight until the bits-per-weight budget is spent. The kit's version measures the KL directly, so it needs one model in memory and no backward pass; mlx-lm's `dynamic_quant` uses a gradient-alignment proxy instead. The resulting `quantization` map is stored with the checkpoint, so a later load opens it without repeating the measurement.
+
+On SmolLM2-135M, `dyn4` measured a KL of 0.270 at 79.3 MB and `dyn6` 0.014 at 112.9 MB; each took about six seconds to measure and quantize. The gain over uniform 4-bit (0.396) is real but smaller than on a larger model, because a 135M model has fewer blocks to reallocate and less redundancy.
+
+Typical: `dyn4` when a uniform 4-bit model is close but not quite; `dyn6` when quality matters more than the last 20% of memory.
+Source: Bistro `dyn_quant.py`; mlx-lm `dynamic_quant`; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-gptq
+
+Calibrated rounding that compensates each layer's error in the columns still to be quantized.
+
+GPTQ computes a Hessian of the layer's output with respect to its weights on calibration text, then rounds one column at a time and updates the remaining columns to absorb the error. The result is still an affine group format at load and decode time; the calibration only chooses better codes. It needs a forward pass over the calibration text and a Hessian per layer, so it is a one-time conversion, not a per-load choice. The kit runs the installed mlx-lm implementation on the library's own calibration text (downloaded once, then cached) and stores the per-layer plan in the checkpoint.
+
+On SmolLM2-135M, GPTQ 4-bit group 64 measured a KL of 0.219 at 82.8 MB against 0.396 for uniform 4-bit, and it took 48 seconds to calibrate. That is the useful comparison: GPTQ buys accuracy at the same width, not a smaller file. It is worth the wait when a 4-bit model is the only one that fits and you want the best 4-bit copy.
+
+Typical: GPTQ 4-bit group 64 for a quality-first 4-bit conversion; group 32 if the extra scales fit and the model is small.
+Source: mlx-lm `quant/gptq.py`; Frantar et al. 2022, GPTQ; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-awq
+
+Activation-aware scaling that protects the channels a layer actually uses.
+
+AWQ looks at the calibration activations and searches a per-channel input scale so that the salient channels keep their range before the weights are rounded. It then quantizes the scaled weights and folds the scale into the preceding normalization, which is why the output is a complete checkpoint rather than a drop-in weight swap. The search is small: a grid of candidate scales per layer, one forward pass over calibration text, no Hessian. It supports the architectures mlx-lm lists (Llama, Mistral, Qwen2/3, Gemma 3 and a few others); an unknown architecture is not offered.
+
+On SmolLM2-135M, AWQ 4-bit group 64 measured a KL of 0.155 at 77.5 MB against 0.396 for uniform 4-bit, and it took 18 seconds. That was the best 4-bit result in the matrix, ahead of GPTQ 4-bit (0.219) and NVFP4 (0.292). It is the calibration to try first when a 4-bit model is the target and the architecture is supported.
+
+Typical: AWQ 4-bit group 64 when the architecture is supported; compare its KL with GPTQ on the same prompt.
+Source: mlx-lm `quant/awq.py`; Lin et al. 2023, AWQ; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-dwq
+
+Keep the quantized weights and tune their scales against the float model's distribution.
+
+Distilled Weight Quantization starts from a quantized student and a float teacher, feeds both the same calibration batches, and updates only the student's scales and biases to reduce the KL between their next-token distributions. The weights stay packed; the learnable parameters are a few percent of the model. It needs both models in memory, so the deck offers it only when the machine has room for two copies. The kit's run is deliberately short (a few steps on the library calibration text); a longer run helps a larger model more than a small one.
+
+On SmolLM2-135M, DWQ 4-bit measured a KL of 0.404 at 75.7 MB, effectively the same as uniform 4-bit (0.396) after one short run. That is not a failure of the method so much as a limit of the test: a 135M model has little redundancy for the scales to recover. On a 1B+ model the same procedure is the one to try when a 4-bit checkpoint is close but its scales are visibly wrong.
+
+Typical: DWQ 4-bit after a uniform or GPTQ 4-bit model is close; give it more steps and a larger calibration set on a larger model.
+Source: mlx-lm `quant/dwq.py`; Lee et al. 2025; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-turbo
+
+A rotated codebook for weights: small on disk, rebuilt into float weights when loaded.
+
+This applies the same transform the KV path uses. Every row of a matrix is multiplied by a fixed Hadamard rotation and by deterministic signs, which spreads a few large values over all coordinates; the rotated row is then coded against the Lloyd–Max levels for a unit Gaussian at 2, 3 or 4 bits, with one scale per row. The saved folder stores the packed codes and the row scales, not the matrix. Loading decodes the rows once into the model's float dtype, so inference runs on the ordinary float kernels: speed and memory match the float model, and the saving is on disk. That is the honest trade; a fused rotated matmul would be needed to save RAM as well, and this build does not have one.
+
+On SmolLM2-135M, TurboQuant 4-bit measured a KL of 0.182 (better than affine 4-bit at 0.396), a stored folder of 114 MB against 269 MB for the float weights, and a 0.2 s reload; decode ran at 167 tok/s against about 220 for the float model in the same harness. TurboQuant 3-bit measured 0.820 and 2-bit 5.36, so 4 bits is the usable width here. The matrix rows are padded to the next power of two for the transform; the padding is not stored.
+
+Typical: TurboQuant 4-bit when disk is the constraint and RAM is not; keep the source until you have compared the decoded model on your own prompt.
+Source: TurboQuant (Zandieh et al. 2025); Bistro `engine/kv_codebook.py`, `engine/mlx_cache.py` codec, `turbo_weight.py`; Bistro measurements on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-quanto
+
+Optimum-Quanto's portable integer weights, with per-channel scales and a small kernel surface.
+
+Quanto replaces each Linear with a module that stores int8 or int4 codes and per-channel scales. It is portable: the same checkpoint loads on CPU, CUDA and MPS, and the saved safetensors carry the codes rather than a framework-specific opaque layout. The trade is speed. On CPU, int8 and int4 have real kernels; on MPS, int8 dequantizes each call, and the 4-bit MPS extension does not build against this torch (it is compiled as C++17 and rejects `<bit>`), so the deck offers int8 there and leaves int4 to CPU and CUDA. The deck also shows the native PyTorch CPU formats separately: dynamic int8, weight-only int4 and the KleidiAI 4-bit scheme are faster than Quanto on this machine.
+
+On SmolLM2-135M, Quanto int8 measured a KL of 0.0035 at 42 tok/s on CPU and 69 tok/s on MPS; int4 measured 0.272 at 11 tok/s on CPU, and its MPS path fails to build here. The int8 MPS result is useful when a model must shrink and the native MPS int4 kernel is unsuitable; the CPU int8 kernel is slower than PyTorch's own int8 weight-only path. Treat Quanto as the portable fallback when a native kernel is missing, not as the fastest choice on a machine that has one.
+
+Typical: Quanto int8 on MPS when a smaller copy is needed and the native MPS int4 kernel is not suitable; native CPU formats on CPU.
+Source: huggingface/optimum-quanto; Bistro `engine/precision.py`, `bistro/engine.py`; measurement on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-bitsandbytes
+
+NF4 and LLM.int8() through the bitsandbytes library, only where its backend exists.
+
+BitsAndBytes stores 4-bit NormalFloat weights with a quantized absmax per block (double quantization) and keeps outlier columns in float for its 8-bit mode. The library is CUDA-first; a CPU or MPS backend exists only in builds that ship one, and the deck checks the installed package's `backends` folder before offering a scheme. This machine has no bitsandbytes, so the deck does not show these rows; a machine with a CUDA build sees NF4 and int8. The loader uses the transformers `BitsAndBytesConfig` path and falls back to Quanto if the config cannot be built.
+
+Typical: NF4 on a CUDA machine where the library is installed; otherwise use Quanto or a native torch format.
+Source: Dettmers et al. 2023, QLoRA / NF4; bitsandbytes; Hugging Face transformers `BitsAndBytesConfig`.
+
+### bistro.quant-torchao
+
+torchao's int4 and int8 weight-only linears, when the package is installed.
+
+torchao supplies PyTorch-native quantized tensor subclasses and, on x86 builds with the CPU kernels enabled, a fused int8-activation × int4-weight GEMM. The deck offers int4 and int8 only when `torchao` imports and the backend is CPU or CUDA; MPS has no matching kernel in this build. The saved checkpoint is a torchao layout, which is portable only to another environment with the same torchao version, so the deck treats it as an on-load conversion rather than a universal file.
+
+Typical: torchao int4 on a CPU build that has the da8w4 kernel; check the saved copy's portability before sharing it.
+Source: pytorch/ao; Bistro `bistro/quant_plan.py` and `sysinfo.py` probes.
+
+### bistro.quant-hqq
+
+Half-Quadratic Quantization: per-group scales without calibration data.
+
+HQQ fits each group's scale and zero point by minimizing a half-quadratic objective, alternating between the codes and the scale. It needs no calibration text and no forward pass over a dataset, which makes it the cheapest calibrated-looking format to add; the quality is usually between uniform affine and GPTQ at the same width. The deck offers 4-bit and 8-bit only when the `hqq` package is installed and the backend is CPU or CUDA. This machine does not have it, so the rows are absent rather than shown as broken.
+
+Typical: HQQ 4-bit when the package is installed and no calibration data is available.
+Source: mobiusml/hqq; Badri & Shaji 2023.
+
+### bistro.quant-gguf
+
+llama.cpp's block formats, either found in the repository or made with `llama-quantize`.
+
+GGUF is llama.cpp's container and its quantized types are block formats: Q4_K_M mixes 4-bit and 6-bit blocks, Q8_0 stores 8-bit blocks with a scale, and the K-quants add a second-level scale for better range. The deck lists a type already present in the repository as stored, and offers the convertible types when a `llama-quantize` binary is installed. Choosing a type converts the safetensors checkpoint with llama.cpp's own `convert_hf_to_gguf.py`, runs `llama-quantize`, and loads the resulting file; the next load opens it directly. The conversion is a one-time cost and the file is independent of the torch/MLX copies.
+
+On SmolLM2-135M, a Q4_K_M conversion took under a minute and produced a 105 MB file; the f16 reference was 271 MB. A `llama-perplexity --kl-divergence` pass against the f16 logits measured a mean KLD of 0.0094 (maximum 0.70) over 512-token chunks, and `llama-bench` decoded at 237 tok/s on Metal. The deck's size estimate from bits per weight is a guide, not the file size; the actual header and block layout decide it. The GGUF KL is comparable within llama.cpp but not directly with the MLX KL numbers above, which use a different prompt and tokenizer path.
+
+Typical: Q4_K_M for a general GGUF, Q8_0 when the file is small enough to keep near-lossless, and the f16/BF16 types as the reference.
+Source: ggml-org/llama.cpp `llama-quantize` and `convert_hf_to_gguf.py`; Bistro `bistro/llamacpp.py`, `llama_local.py`; measurement on SmolLM2-135M (2026-11-26).
+
+### bistro.quant-mps-int4
+
+Four-bit weights decoded by Bistro's Metal GEMV on the Apple GPU.
+
+This is the torch-MPS path's own kernel: each Linear weight is packed as signed int4 in groups along the input dimension, with a float scale and zero point per group, and a Metal kernel reads the codes in place. It is applied after the model moves to MPS, so it sees the real device layout; the conversion takes seconds and no copy is written. Group 64 is the default, group 128 trades a little accuracy for fewer scales, and group 32 does the reverse; the kernel's clipping search chooses the range per group.
+
+On Qwen2.5-0.5B-Instruct, the measured KL was 0.17 nats per token at group 64, 0.10 at group 32 and 0.20 at group 128; decode ran 1.4× fp16 at group 64, 0.84× at group 32 because the extra scales cost more than the smaller weights save. On SmolLM2-135M the same kernel measured 0.19 (group 64), 0.17 (group 32) and 0.21 (group 128), with 138–142 tok/s decode. This is the fastest 4-bit option on MPS when its quality is sufficient; otherwise use a float dtype or Quanto int8.
+
+Typical: group 64 for a balance, group 128 when memory is tight, group 32 only when the measured quality gain is worth the slower decode.
+Source: Bistro `kernels/mps_int4.py`; triton-msl int4 GEMV; `tests/gpu/claude_mps_int4.py` (2026-11-22).
+
+### bistro.quant-torch-native
+
+PyTorch's own CPU quantizers: dynamic int8/fp16, weight-only int8/int4 and the Arm 4-bit scheme.
+
+The dynamic schemes quantize activations on every call and weights in blocks; the weight-only schemes keep bf16 activations and pack the weights. `dynamic_int8` is the broad fallback, `dynamic_fp16` keeps greedy outputs closer to float, and `int4_weight_only` is the smallest native CPU format. `dynamic_int4` is the Arm KleidiAI path: int4 weights with bf16 group scales and int8 activations per row, and it is offered only on Arm CPUs where PyTorch reports the KleidiAI backend. On SmolLM2-135M CPU the measured KL was 0.353 for dynamic int8, 0.264 for dynamic int4, 0.269 for int4 weight-only and 0.004 for int8 weight-only; decode speed moved between 24 and 97 tok/s depending on load, so compare the formats on the same run rather than across runs. The labels name the kernel each one uses.
+
+Typical: `int4_weight_only` for the smallest native CPU copy, `dynamic_int8` for a safe default, `dynamic_int4` on Arm when KleidiAI is available.
+Source: PyTorch `torch.ao.quantization`, `torch._weight_int4pack_mm_for_cpu`, KleidiAI; Bistro `cpu_quant.py`, `bistro/cpu_kernels.py`.

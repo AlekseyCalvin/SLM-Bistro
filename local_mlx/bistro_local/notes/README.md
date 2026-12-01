@@ -1,6 +1,6 @@
 # Hover documentation · P6
 
-The eight module files are the authored source for `web/notes.json`. They explain the current kit’s controls, their interactions and selection criteria. They do not change a control’s behavior. The owner’s 2026-11-12 evening correction in the overhaul contract governs length and formatting.
+The nine module files are the authored source for `web/notes.json`. They explain the current kit’s controls, their interactions and selection criteria. They do not change a control’s behavior. The owner’s 2026-11-12 evening correction in the overhaul contract governs length and formatting.
 
 ## Authoring and compilation
 
@@ -38,7 +38,8 @@ The output shape stays `{key: {md, typical, source, options: {value: md}}}`. All
 | NLA | 71 | 28 | 43 |
 | SAE | 106 | 57 | 49 |
 | MANIFOLDS | 46 | 22 | 24 |
-| SALON | 52 | 21 | 31 |
+| SALON | 61 | 21 | 31 |
+| ATHANOR | 41 | 41 | 0 |
 | Frame | 138 | 59 | 79 |
 | Total | 842 | 465 | 377 |
 

@@ -24,27 +24,48 @@ Source: Kit `bistro_local/evals/engines.py`; [Hugging Face PEFT documentation (2
 
 Alias: salon.adapter
 
-### salon.add-to-compare
-
-Queues the current model, adapter, and runtime configuration as a column in the side-by-side comparison table. Each queued contender runs against the exact same task list, row cap, few-shot count, and random seed.
-
-Holding the evaluation seed (`seed * 1_000_003 + idx` in `evals/core.py`) and row slice fixed across columns cancels row-sampling variance. When two contenders score on identical items, even a 50-row slice reveals which specific questions flipped from wrong to right rather than hiding those flips inside aggregate noise.
-
-Typical: Queue the unadapted base checkpoint first, then queue one or more adapter checkpoints or quantized variants.
-Source: Kit `bistro_local/evals/core.py` and `web/js/salon.js`; [EleutherAI lm-evaluation-harness (2024)](https://github.com/EleutherAI/lm-evaluation-harness).
-
 ### salon.compare
 
-Alias: salon.add-to-compare
+Selects two or more finished evaluation runs and reads their task-by-task metrics in one table. A cell shows the run's mean, its standard error and, after the first column, the difference from that first run; a change is marked only when it exceeds twice the combined standard error.
+
+The comparison holds the task list and seed differences visible, not equal: each run keeps the rows it actually scored. A difference within the combined error is marked `≈` and is not evidence of a better model. Completed runs stay on disk and the table reads their `results.json`; ticking a different set only changes the view.
+
+Typical: Compare the unadapted base with one adapter run on the same tasks and row cap; keep the first run as the reference column.
+Source: Kit `bistro_local/evals/api.py` and `web/js/salon.js`.
+
+### salon.run-name
+
+Names the evaluation run in the result cards, the run list and a Course. A blank name is filled from the model and the first selected tasks, so two runs with different task sets remain distinguishable.
+
+The name is a record label, not a task id: renaming a run does not rename a task YAML. Use words that state the checkpoint and the change under test, such as `base-vs-lora-r16`. The name appears in the comparison table's column heading and in the job list, where several runs of one model are common.
+
+Typical: A short label naming the checkpoint and the condition being tested.
+Source: Kit `bistro_local/evals/runner.py` and `web/js/salon.js`.
+
+### salon.run-on
+
+Chooses the device the evaluation loads the model on: `Auto` picks a local target from the training registry, and an explicit MLX or PyTorch target pins the framework. The target decides the adapter kind that can run: MLX adapters need the Apple GPU, PEFT adapters need PyTorch.
+
+The device is resolved once, in the job's own process, so a run is reproducible with its record. `Auto` prefers MLX where the model has a supported architecture and falls back to PyTorch; a chosen target that is unavailable produces a warning and a fallback rather than a silent change of numbers. Quantization choices apply on MLX only, and the depth probe needs PyTorch.
+
+Typical: `Auto` for a first run; an explicit PyTorch target when comparing a PEFT adapter or using the depth probe.
+Source: Kit `bistro_local/evals/spec.py` and `train/backends.py`.
 
 ### salon.clear
 
-Empties the comparison queue so you can start a fresh side-by-side experiment without stale contenders. Completed evaluation records already saved on disk stay intact.
+There is no separate clear action: un-tick every run in the Compare pane. Completed evaluations and their files are never removed by the comparison view.
 
-Use this whenever you change the task list, few-shot count, or prompt template. Comparing a 0-shot column against a 5-shot column mixes prompt engineering with model capability; clearing the queue keeps every column in the next run locked to one experimental protocol.
+Typical: Leave one run ticked to read its cells, or tick none to return to the prompt.
+Source: Kit `web/js/salon.js`.
 
-Typical: Clear the queue whenever you switch benchmark suites or alter the evaluation protocol.
-Source: Kit `bistro_local/evals/api.py` and `web/js/salon.js`; [EleutherAI lm-evaluation-harness (2024)](https://github.com/EleutherAI/lm-evaluation-harness).
+### salon.settings
+
+Per-task settings passed as `name=value` pairs to the task's parameterized variables, for example `subject=anatomy` for an MMLU subset or `split=validation` where a task allows it. The task's own YAML supplies defaults; this column only overrides them for this run.
+
+A setting that the task does not declare is rejected by `tasks.resolve`, so a typo becomes an error before any row is scored. Settings are recorded with the run and shown in its results, which keeps two subset runs distinguishable in the comparison table.
+
+Typical: Empty for a fixed task; one pair for a parameterized task such as MMLU.
+Source: Kit `bistro_local/evals/tasks.py` and `web/js/salon.js`.
 
 ### salon.selected-tasks
 
@@ -442,3 +463,19 @@ Use this workbench to sanity-check how the `meter` scorer reads candidate poems 
 
 Typical: Paste a 4-line or 14-line stanza and click Scan to verify stress alignment and `share` scoring.
 Source: Kit `bistro_local/evals/meter.py`; [Calliope-ts (2024)](https://www.npmjs.com/package/calliope-ts); [CMU Pronouncing Dictionary](https://github.com/cmusphinx/cmudict).
+
+### salon.weights
+This selector quantizes model weights while SALON loads the subject, so an evaluation can measure a smaller checkpoint without converting it first.
+
+`none` keeps the weights as stored. The MLX choices replace float weights with a lower-bit representation at load: `dyn6` and `dyn4` measure each block's cost and give the most sensitive blocks a higher width, while `q6` and `q8` apply a uniform width. Dynamic 6-bit at a 6/8 mix works out at about 6.75 bits per weight and dynamic 4-bit at a 4/6 mix at about 4.75. Quantization changes the scores, so a task result from a quantized load belongs to that load, not to the source checkpoint. The converted copy is kept and reused; if a source was downloaded only to produce it, the app removes the source afterward. Source: kit `web/js/salon.js`, `bistro_local/evals`.
+
+Typical: `none` for a reference score; `mlx dyn6` when scoring the load you plan to serve.
+Source: kit `web/js/salon.js`; Apple MLX, mlx-lm quantization.
+
+### salon.kv-cache
+This selector compresses the attention cache used during a SALON run, which matters when a task generates long answers.
+
+The blank choice keeps full precision. `uniform:8:8:5000` stores eight-bit keys and values after the first five thousand tokens, which halves cache bytes for long generations while keeping early tokens exact. The TurboQuant choices rotate and code the cache at K8 / V4 or K8 / V3; keys keep more bits because softmax amplifies key error. `kv800:2:1:0` is an LFM3-derived rule used as a quality check, not a general recommendation. These formats run through the MLX path; other backends report the choice as unavailable rather than silently changing their cache. A compressed cache changes token probabilities, so compare a small task's score against full precision before treating a difference as a model effect. Source: kit `web/js/salon.js`.
+
+Typical: blank for a reference score; `uniform:8:8:5000` when a long task needs the memory.
+Source: KIVI (Liu et al. 2024, arXiv 2402.02750); kit `web/js/salon.js`.

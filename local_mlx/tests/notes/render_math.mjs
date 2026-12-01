@@ -4,7 +4,15 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 const local = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 const assets = path.join(local, '.venv/lib/python3.12/site-packages/gradio/templates/frontend/assets');
-const katexFile = process.env.BISTRO_NOTES_KATEX || path.join(assets, fs.readdirSync(assets).find(x => /^katex-.*\.js$/.test(x)) || '');
+// The page ships its own KaTeX in the lean vendor folder; Gradio's copy moves between
+// releases and is absent in some environments. Prefer an explicit override, then the
+// Gradio bundle when present, then the vendored page copy.
+const gradio = fs.existsSync(assets)
+  ? path.join(assets, fs.readdirSync(assets).find(x => /^katex-.*\.js$/.test(x)) || '')
+  : '';
+const katexFile = [process.env.BISTRO_NOTES_KATEX, gradio,
+  path.join(local, 'bistro_local/lean/vendor/katex.js')].find(p => p && fs.existsSync(p));
+if (!katexFile) throw new Error('No bundled KaTeX found; set BISTRO_NOTES_KATEX');
 const katex = await import(pathToFileURL(katexFile));
 const rows = JSON.parse(fs.readFileSync(path.join(local, 'bistro_local/web/notes.json'), 'utf8'));
 const formulas = new Map();

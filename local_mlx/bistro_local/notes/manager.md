@@ -1083,3 +1083,142 @@ Using `Migrate old cache…` in the Library view previews these legacy cache ent
 
 Typical: Preview and migrate legacy Hub cache folders you still use, then prune the rest.
 Source: Hugging Face Contributors, *Manage huggingface_hub Cache System* (2024), [Hugging Face cache management](https://huggingface.co/docs/huggingface_hub/guides/manage-cache).
+
+### manager.keep-free-gb
+This number reserves a floor of free space on the library's disk; downloads, conversions and saves stop before they would cross it.
+
+Here the value is gigabytes of real free space on the volume that holds the local root. The check counts allocated bytes rather than apparent size, so on an exFAT volume with large clusters a small file still consumes a full cluster and several small files can fill the budget quickly. A higher reserve leaves room for the operating system and for other work on that disk, but refuses a model download earlier; a lower one lets larger checkpoints in and leaves less headroom. The floor applies to writes made through the app's library and staging paths, not to files another program writes. When a transfer is refused, the reason names the projected size and the remaining room. Source: kit `bistro_local/paths.py` (`keep_free`).
+
+Typical: `10` on a dedicated external volume; lower only when the disk is used by this app alone.
+Source: kit `bistro_local/paths.py` (allocated-byte budgets and exFAT clusters).
+
+### manager.python-environment
+This read-only field shows the Python interpreter the page, training jobs and multimedia workers share.
+
+The path is resolved at startup from the active runtime selection, so a signed application layer and a source checkout can point at different interpreters without changing the page code. All child processes that import the model frameworks use this interpreter; that is why a component installed elsewhere is invisible to inference until it is installed into this environment. The value is informational: changing it here is not how you switch runtimes. Use the runtime update controls in MANAGER to build or select a different stack, then restart the app so the field reflects the new selection. If the path is blank or missing, report it before installing anything, because the next operation may be writing into the wrong environment. Source: kit `bistro_local/runtime_updates.py` and the app's startup interpreter resolution.
+
+Typical: leave as shown; check it before installing a component or reporting a missing package.
+Source: kit `bistro_local/native.py`, `runtime_updates.py`.
+
+
+### manager.kernels
+Inspect macOS Triton, MLX Metal, PyTorch MPS, and Hub kernel packages with persistent toggles saved across processes.
+
+No heavy frameworks load on page open. Status reads package metadata, workspace wheel audits, and worker counters while switches save straight to `settings.json`, sync immediately to the live inference worker process without restarting the app, and let read-only rows show package bounds (`kernels>=0.19.0,<0.21.0`) beside verified Metal build receipts.
+
+Typical: Keep all switches enabled unless diagnosing a regression or benchmarking fallback execution.
+Source: [Hugging Face kernels](https://github.com/huggingface/kernels) and [MLX](https://github.com/ml-explore/mlx).
+
+### manager.macos-triton-build
+Enables or disables workspace macOS Triton kernel dispatch (`triton_msl` and `triton_apple_backend`), switching cleanly to PyTorch MPS or CPU ops when disabled.
+
+Because `triton` on Apple Silicon exists across separate experimental branches (`triton-msl`, `nbx-triton-apple` on LLVM 24, and `triton-ext` AppleGPU source with simdgroup `tt.dot` and `tt.reduce`), this toggle gates `triton_apple.rms_norm` and `triton_apple.int4_gemv` at runtime while reporting workspace ABI audit results (`metal_torch.mm` symbol checks against active PyTorch). When no matching `triton` backend is installed or the switch is off, PyTorch ops compute identical results.
+
+Typical: Leave on when a matching `cp312` Triton AppleGPU wheel is loaded; turn off to force standard PyTorch paths.
+Source: [NeuroBrix triton-ext](https://github.com/NeuroBrix/triton-ext) and [bledden triton-msl](https://github.com/bledden/triton-msl).
+
+### manager.mlx-kernels
+Master toggle gating all five Metal kernels in `mlx_fast` without erasing individual kernel preferences stored on disk.
+
+Saved per-kernel preferences stay intact. Turning this master switch off forces stock MLX and `mlx-lm` graph execution across quantized verification matmul, packed GQA attention, fused add-RMSNorm, checkpoint multi-token prediction heads, and asynchronous device draft chains so you can run clean baseline benchmarks and restore your setup immediately when switching back on.
+
+Typical: Leave enabled on Apple Silicon; switch off briefly for baseline A/B benchmarks.
+Source: [MLX](https://github.com/ml-explore/mlx) and [mlx-lm](https://github.com/ml-explore/mlx-lm).
+
+### manager.verify-quantized-matmul
+Selects the Metal `gather_qmm` verification kernel (`qmm`) for affine 4-bit and 8-bit linear projections during multi-token speculative verification steps.
+
+During speculative verification with batch width $K+1$, affine quantized weights require group-wise dequantization $\hat{W} = s \cdot Q + b$ on each tile. Keeping `qmm` active batches affine decoding on Metal instead of splitting proposals across single-token kernels. In this readout, $\hat{W}$ is the dequantized weight block, $s$ is the per-group scale, $Q$ is the packed integer code, and $b$ is the zero bias. Toggle off to fall back to standard MLX layers.
+
+Typical: Enabled whenever using 4-bit or 8-bit MLX checkpoints with speculative or self-speculative decoding.
+Source: [mlx-quantization-metal-kernels](https://huggingface.co/kernels/kernels-community/mlx-quantization-metal-kernels) and [MLX](https://github.com/ml-explore/mlx).
+
+### manager.packed-gqa-verify-attention
+Use grouped-query Metal scaled dot-product attention (`gqa`) matching packed KV cache layouts during verification checks.
+
+KV heads are shared across query groups. Specifically, grouped-query models map $H_{kv}$ key/value heads across $H_q$ query heads with $g = H_q / H_{kv}$, letting Metal read KV blocks straight from packed layout without materializing expanded key and value copies across every query head during multi-token speculative verification steps or updating call counters per worker poll.
+
+Typical: Opt-in toggle (off by default in `mlx_fast`); turn on when benchmarking GQA Metal verification against stock ops.
+Source: [Universal Metal Flash Attention](https://github.com/bghira/universal-metal-flash-attention) and [Metal Flash Attention](https://github.com/philipturner/metal-flash-attention).
+
+### manager.fused-add-and-rmsnorm
+Fuses residual vector addition and RMS normalization into a single Metal dispatch (`bistro_fast_add_rms_norm`) to reduce global memory round-trips per layer.
+
+Transformer and looped recurrent blocks add a sublayer output $u$ to residual state $x$ and normalize $h = x + u$ in one pass using $\mathrm{RMS}(h) = \sqrt{\varepsilon + \frac{1}{d}\sum_{i=1}^d h_i^2}$. Combining residual addition and normalization cuts intermediate memory bandwidth traffic in half per layer boundary. When disabled, MLX executes separate elementwise addition and fast normalization calls, useful when bisecting precision differences on short hidden vectors or boundary dtypes.
+
+Typical: Opt-in toggle (off by default in `mlx_fast`); enable to benchmark fused residual-plus-norm against split Metal ops.
+Source: [mlx-rmsnorm](https://huggingface.co/kernels/kernels-community/mlx-rmsnorm) and [MLX](https://github.com/ml-explore/mlx).
+
+### manager.checkpoint-mtp-drafting
+Toggle the Metal multi-token prediction (`mtp`) path for checkpoints bundling auxiliary prediction heads with weights.
+
+No external draft checkpoint runs. Auxiliary prediction layers inside the target weights project hidden vectors on GPU arrays to propose candidate tokens for parallel verification, so disabling `mtp` routes those models cleanly through plain autoregressive decoding or an external draft model instead when comparing throughput or testing speculative mode isolation.
+
+Typical: Enabled; applies only to checkpoints exposing multi-token prediction metadata.
+Source: [mlx-lm](https://github.com/ml-explore/mlx-lm).
+
+### manager.device-draft-chains
+Keep multi-step speculative draft generation (`chain`) queued on the Metal stream without per-token Python sync.
+
+Host sync stalls between draft steps. Keeping consecutive draft steps queued inside MLX builds all $K$ candidate proposals lazily on GPU arrays and synchronizes only once before target verification checks all $K+1$ candidate positions in parallel, whereas turning this switch off evaluates every draft step eagerly when debugging per-token logits.
+
+Typical: Enabled for lower speculative latency whenever $K \ge 2$.
+Source: [Draft & Verify and LayerSkip](https://arxiv.org/abs/2404.16710) and [MLX](https://github.com/ml-explore/mlx).
+
+### manager.dory-ngpt-mlx-kernels
+Readout of build and Metal verification status for `bistro_dory_ngpt_mlx` (`[mlx-noarch]`), accelerating Dory vector operations.
+
+Dory normalizes states onto the hypersphere. Its recurrent passes call `justnorm`, `loop_inject`, and `slerp_norm` inside this portable `kernels >= 0.19` `[mlx-noarch]` package to avoid extra `float32` temporaries compared with compiled stock expressions on batched `float16` hidden rows, reporting disk verification receipts without importing MLX on the page host.
+
+Typical: Keep `kernels>=0.19.0,<0.21.0` satisfied so `[mlx-noarch]` extensions resolve cleanly.
+Source: [MLX kernel builder guide](https://huggingface.co/docs/kernels/en/builder/metal), [mlx-lm Dory PR 1988](https://github.com/ml-explore/mlx-lm/pull/1988), and [dory-mlx](https://github.com/internet-projects/dory-mlx).
+
+### manager.metal-flash-sdpa-bridge
+Compilation and accuracy readout for the Objective-C++ `bistro_metal_flash_sdpa` bridge adapting Flash Attention shaders for PyTorch 2.16 MPS.
+
+Prebuilt Hub wheels stop below PyTorch 2.16. Compiled directly against active `2.16` headers in C++20 Objective-C++, this extension encodes shaders onto `MPSStream` without `endKernelCoalescing` or forced commits, links `umfa_ffi` when present, and matches PyTorch scaled dot-product attention to zero `float16` error.
+
+Typical: Informational status; rebuild from `kernels/metal-flash-sdpa-torch216` after upgrading PyTorch.
+Source: [kernels-community/metal-flash-sdpa](https://huggingface.co/kernels/kernels-community/metal-flash-sdpa) and [Universal Metal Flash Attention](https://github.com/bghira/universal-metal-flash-attention).
+
+### manager.metal-flash-attention
+Universal Metal Flash Attention (UMFA) is PyTorch's scaled dot-product attention on Apple silicon, encoded as Metal flash-attention kernels in one command buffer on PyTorch's own MPS stream.
+
+The status follows a fingerprinted child check. It runs a small set of decode, causal prefill and left-padded cases against PyTorch's own SDPA before the extension replaces it. That check starts in the background when the app starts; the verdict is cached for the exact Torch build, macOS version and compiled binaries. A model load never waits for it, and neither does a first token. *Ready · passed the isolated check* means the next model load uses it; *Unavailable* names the failing case. Recompiling Torch, macOS or `libMFAFFI.dylib` invalidates the verdict and runs the check again.
+
+An off-queue `commitStream()` used to trap on this Torch build. The encoder now submits only through the stream's own dispatch queue, never from the caller's thread. Grouped-query attention also keeps its real K/V head count, so a decode step reads the cache in place instead of copying it. Two conventions matter there: PyTorch repeats each KV head over a contiguous block of query heads, and K/V use their own sequence length for head offsets.
+
+Typical: leave it on. The tuner still measures each implementation against eager attention, and a shape or mask outside what the kernel accepts falls back to torch's own SDPA.
+Source: [Universal Metal Flash Attention](https://github.com/bghira/universal-metal-flash-attention), [PyTorch MPS stream](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/mps/MPSStream.h), and `bistro_local/kernels/mfa.py`.
+
+### manager.hugging-face-kernels-pack
+Shows the `hf-kernels` pack constraint (`kernels>=0.19.0,<0.21.0`) and installed version without querying remote Hub indexes.
+
+Remote indexes stay untouched. Relaxing the old `0.17.2` constraint to `>=0.19.0,<0.21.0` enables Hub-resolved `[mlx-noarch]` Metal packages below `0.21.0` while package metadata checks inspect the local Python environment in memory and never import `torch` or `mlx` on page open.
+
+Typical: Open Components to review optional runtime dependencies and environment compatibility.
+Source: [Hugging Face kernels](https://github.com/huggingface/kernels).
+
+### manager.refresh-kernels
+Reload `settings.json`, package metadata, local Metal verification receipts, and live worker call counts cleanly.
+
+Loaded models stay put. Refreshing posts a status query that polls any running execution worker for up-to-date `mlx_fast` invocation counters and `triton_apple` dispatch state while re-reading workspace wheels and disk audit receipts so host toggle state and readouts match current runtime state.
+
+Typical: Click after running Metal tests or changing workspace kernel packages.
+Source: [Hugging Face kernels](https://github.com/huggingface/kernels) and [MLX](https://github.com/ml-explore/mlx).
+
+### manager.open-components
+Switch to MANAGER Components to inspect optional package requirements, licenses, and hardware compatibility checks.
+
+Audit optional packs there first. Components evaluates every package rule, from `hf-kernels` (`kernels>=0.19.0,<0.21.0`) to quantized loaders and audio or vision dependencies, against the active Python interpreter and detected platform hardware, showing exactly what is installed or missing before you flip kernel dispatch toggles back here.
+
+Typical: Open Components whenever auditing optional dependencies or missing runtime packs.
+Source: [Hugging Face kernels](https://github.com/huggingface/kernels).
+
+### manager.kernel-settings
+Opens MANAGER Kernels directly from Hardware to inspect build receipts and toggle runtime kernel switches.
+
+Hardware configures memory reserves, thread counts, and default compute devices, whereas Kernels tracks workspace Triton audits, `mlx_fast` Metal dispatches, Dory nGPT Metal packages, the Torch 2.16 Flash SDPA bridge, and the Hub kernels pin alongside persistent toggles. Switch to Kernels after changing devices or updating PyTorch and MLX versions to verify active kernel state.
+
+Typical: Visit Kernels whenever checking active Metal dispatches or macOS extension compatibility.
+Source: [MLX](https://github.com/ml-explore/mlx) and [NeuroBrix triton-ext](https://github.com/NeuroBrix/triton-ext).
