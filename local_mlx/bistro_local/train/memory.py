@@ -315,6 +315,10 @@ def torch_ready(trainer, tokenizer, emit):
     optimizer_state = copy.deepcopy(trainer.optimizer.state_dict())
     rng = torch.get_rng_state()
     mps_rng = torch.mps.get_rng_state() if backend == 'mps' else None
+    cuda_rng = torch.cuda.get_rng_state() if (backend == 'cuda' and torch.cuda.is_available()) else None
+    scaler = getattr(getattr(trainer, 'accelerator', None), 'scaler', None)
+    use_scaler = bool(scaler is not None and callable(getattr(scaler, 'is_enabled', None)) and scaler.is_enabled())
+    scaler_state = copy.deepcopy(scaler.state_dict()) if use_scaler else None
     while True:
         batch_size = trainer.args.per_device_train_batch_size
         items = [trainer.train_dataset[i] for i in indices[:batch_size]]
@@ -322,7 +326,11 @@ def torch_ready(trainer, tokenizer, emit):
         trainer.current_gradient_accumulation_steps = 1
         try:
             trainer.training_step(trainer.model, batch)
-            trainer.optimizer.step()
+            if use_scaler:
+                scaler.step(trainer.optimizer)
+                scaler.update()
+            else:
+                trainer.optimizer.step()
             sample = gov.check()
             emit('preflight', memory=sample, loader=dict(loader), longest_tokens=max((_length(x) for x in items), default=0),
                  basis='measured', text='Longest batch: forward, backward and optimizer update')
@@ -341,10 +349,15 @@ def torch_ready(trainer, tokenizer, emit):
                         p.copy_(trainables[n])
             trainer.optimizer.load_state_dict(optimizer_state)
             trainer.optimizer.zero_grad(set_to_none=True)
+            if use_scaler and scaler_state is not None:
+                scaler.load_state_dict(scaler_state)
             torch.set_rng_state(rng)
             if mps_rng is not None:
                 torch.mps.set_rng_state(mps_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state(cuda_rng)
             if backend == 'mps': torch.mps.empty_cache()
+            if backend == 'cuda' and torch.cuda.is_available(): torch.cuda.empty_cache()
     del trainables, optimizer_state
     trainer.current_gradient_accumulation_steps = trainer.args.gradient_accumulation_steps
 
@@ -393,6 +406,7 @@ def torch_ready(trainer, tokenizer, emit):
                 trainer._train_batch_size = trainer.args.per_device_train_batch_size
                 retries += 1
                 if backend == 'mps': torch.mps.empty_cache()
+                if backend == 'cuda' and torch.cuda.is_available(): torch.cuda.empty_cache()
                 a, kw = (), {'resume_from_checkpoint': ck}
                 emit('recovery', step=int(trainer.state.global_step), batch_size=trainer.args.per_device_train_batch_size,
                      grad_accum=trainer.args.gradient_accumulation_steps, text='Checkpoint saved; retrying with half the batch')

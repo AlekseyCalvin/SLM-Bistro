@@ -123,7 +123,7 @@ def _training_facts(f, s):
            'Text loader only; visual tower and auxiliary MTP checkpoint tensors are not loaded. '
 
 
-def _weight_bytes(f, s, fw, bpe):
+def _weight_bytes(f, s, fw, bpe, *, cuda=False):
     """Packing follows each backend, independently of the adapter target list."""
     if f.get('quant'):
         return f['totals']['bytes'], 'Packed checkpoint payload as loaded; no requantization. '
@@ -137,7 +137,7 @@ def _weight_bytes(f, s, fw, bpe):
         if (r['in'] is None or r['kind'] == 'norm'
                 or r['kind'] == 'conv' and (fw == 'mlx' or len(r.get('kernel', [])) != 2)):
             continue
-        # Quanto excludes these names and supports Linear, not Conv1d.
+        # Quanto and bitsandbytes exclude these names and quantize Linear layers, not Conv1d.
         # MLX nn.quantize also converts Embedding (64-value affine groups).
         if fw == 'torch' and any(x in r['name'] for x in ('lm_head', 'embed_tokens', 'wte')):
             continue
@@ -148,6 +148,13 @@ def _weight_bytes(f, s, fw, bpe):
         floating -= original
         if fw == 'mlx':
             packed += count * (bits / 8 + 4 / 64)
+        elif cuda:
+            # bitsandbytes NF4 double-quant (blocksize 64, 8-bit scale per block + fp32 scale per 256 blocks)
+            # or bitsandbytes LLM.int8() (1 byte per weight + fp16 row scale).
+            if bits == 4:
+                packed += count * (0.5 + 1 / 64 + 4 / (64 * 256))
+            else:
+                packed += count * 1.0 + r['out'] * 2
         else:
             # Quanto qint4: scale + shift per group; qint8: one row scale.
             group = 128
@@ -156,8 +163,13 @@ def _weight_bytes(f, s, fw, bpe):
             packed += count * bits / 8 + (count / group * 2 * bpe if bits == 4 else r['out'] * bpe)
     detail = (f'{bits}-bit base: {packed / GiB:.3f} GiB packed including scales; '
               f'{max(0, floating) / GiB:.3f} GiB remains floating. ')
-    detail += ('MLX quantizes Linear and Embedding with group 64. ' if fw == 'mlx' else
-               'Quanto leaves embeddings, lm_head, Conv1d and non-Linear state floating. ')
+    if fw == 'mlx':
+        detail += 'MLX quantizes Linear and Embedding with group 64. '
+    elif cuda:
+        detail += (f'bitsandbytes {"NF4 double-quant" if bits == 4 else "INT8"} on CUDA leaves '
+                   'embeddings, lm_head, Conv1d and norms floating. ')
+    else:
+        detail += 'Quanto leaves embeddings, lm_head, Conv1d and non-Linear state floating. '
     return max(0, floating) + packed, detail
 
 
@@ -287,13 +299,14 @@ def budget(raw, *, facts=None, host=None):
     if target == 'auto' and not s.get('device') and fw == 'torch':
         from .backends import quick
         cpu = not quick()['accelerator']
-    bpe = 2 if fw == 'mlx' or s.get('precision') == 'bfloat16' or (s.get('precision') == 'auto' and not cpu) else 4
+    bpe = 2 if fw == 'mlx' or s.get('precision') in ('bfloat16', 'float16') or (s.get('precision') == 'auto' and not cpu) else 4
     if fw == 'mlx' and not f.get('quant'):
         floats = [r for r in f['modules'] if r.get('weight_dtype') in ('F32', 'F16', 'BF16')]
         if sum(r['params'] for r in floats if r['weight_dtype'] == 'F32') > sum(r['params'] for r in floats) / 2:
             bpe = 4
     train_bpe = bpe if adapter == 'full' else 4  # MLX and PEFT adapters are initialized/promoted to fp32.
-    weights, weight_note = _weight_bytes(f, s, fw, bpe)
+    is_cuda = s.get('device') == 'cuda' or target == 'torch:cuda'
+    weights, weight_note = _weight_bytes(f, s, fw, bpe, cuda=is_cuda)
     op = str(s.get('optimizer') or 'adamw').lower()
     slots = state_slots(op, s.get('optimizer_params'))
     slot_bytes = (1 + 8 / 256 if op == 'adamw_8bit_cpu' else .5 + 8 / 128 if op == 'adamw_4bit_cpu' else train_bpe)

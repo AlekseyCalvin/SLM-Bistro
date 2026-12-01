@@ -149,6 +149,12 @@ def run_torch(s: dict) -> None:
     install_torch_adapter_hook(s)   # every PEFT adapter type the registry lists, not only LoRA / DoRA / IA³
     from .encoding import install_torch_policy
     install_torch_policy(s, emit)
+    dev = s["device"] if s["device"] in ("cuda", "mps", "xpu", "cpu", "xla") else "cpu"
+    T.TRAIN_DEVICE = dev if dev != "xla" else "xla"
+    cuda_opt_mod = None
+    if dev == "cuda":
+        from . import cuda_opt as cuda_opt_mod
+        cuda_opt_mod.install(s, emit)
     load_data0 = T.load_dataset_universal
     def input_data(**kw):
         src = str(kw.get('hub_dataset_id') or '')
@@ -163,16 +169,21 @@ def run_torch(s: dict) -> None:
         return load_data0(**kw)
     T.load_dataset_universal = input_data
     def ready(trainer, tok):
+        if cuda_opt_mod is not None:
+            cuda_opt_mod.attach_trainer(trainer, s, emit)
         torch_ready(trainer, tok, emit)
         from ..statefiles import write
         from .finish import trained_precision
         fmt = trained_precision(s, _OUT['dir'])
         quant = [getattr(m, 'weight_qtype', None) for m in trainer.model.modules()]
         names = [str(q) for q in quant if q is not None]
+        bnb_fmt = cuda_opt_mod.detect_bnb_quantization(trainer.model) if cuda_opt_mod is not None else None
         dtype = next((str(p.dtype).replace('torch.', '') for p in trainer.model.parameters()
                       if p.is_floating_point() and not p.requires_grad),
                      next((str(p.dtype).replace('torch.', '') for p in trainer.model.parameters() if p.is_floating_point()), 'float32'))
-        if names:
+        if bnb_fmt is not None:
+            fmt = bnb_fmt
+        elif names:
             formats = {'q4' if 'int4' in q else 'q8' if 'int8' in q else q for q in names}
             fmt = {'scheme': next(iter(formats)) if len(formats) == 1 else 'mixed',
                    'dtype': dtype, 'basis': 'live Quanto training modules'}
@@ -182,8 +193,6 @@ def run_torch(s: dict) -> None:
         from .instruments_torch import install
         install(trainer, tok, emit, s, _OUT.get('dir'))
     T.RUN_HOOKS['ready'] = ready
-    dev = s["device"] if s["device"] in ("cuda", "mps", "xpu", "cpu", "xla") else "cpu"
-    T.TRAIN_DEVICE = dev if dev != "xla" else "xla"
     orig = T._LiveStreamCallback.on_log
 
     def on_log(self, args, state, control, logs=None, **kw):   # every number the trainer logged, not only the loss
@@ -252,14 +261,18 @@ def run_torch(s: dict) -> None:
         peft.LoraConfig.__post_init__ = lpost
     seen = 0
     phase = "load"
-    for _svg, log, _zip, _tele in T.run_cpu_training(**kw):
-        lines = (log or "").splitlines()
-        for line in lines[seen:]:
-            emit("log", text=line)
-            if phase == "load" and re.search(r"Started |step \d+/", line):
-                phase = "train"
-                emit("phase", phase="train", text="Training")
-        seen = len(lines)
+    try:
+        for _svg, log, _zip, _tele in T.run_cpu_training(**kw):
+            lines = (log or "").splitlines()
+            for line in lines[seen:]:
+                emit("log", text=line)
+                if phase == "load" and re.search(r"Started |step \d+/", line):
+                    phase = "train"
+                    emit("phase", phase="train", text="Training")
+            seen = len(lines)
+    finally:
+        if cuda_opt_mod is not None:
+            cuda_opt_mod.cleanup()
     path = T.LAST_TRAINED_ADAPTER_PATH
     if path:
         emit("artifact", role="adapter", path=path, framework="torch", step=_OUT.get('last_step', 0))

@@ -202,13 +202,18 @@ def _torch_merge(s, selected, dst, precision, trained):
         else:
             cfg, _ = load_config_with_fallbacks(base, os.environ.get('HF_TOKEN'))
             base_dtype = trained.get('dtype') or (trained['scheme'] if not trained['scheme'].startswith('q') else 'bfloat16')
+            if base_dtype not in ('float16', 'bfloat16', 'float32'):
+                base_dtype = 'bfloat16'
+            is_bnb_trained = (str(trained.get('quantization') or '').startswith('bitsandbytes')
+                              or 'bitsandbytes' in str(trained.get('basis') or '').lower())
             model = cls.from_pretrained(base, config=cfg, trust_remote_code=True, dtype=getattr(torch, base_dtype))
-            if trained['scheme'] in ('q4', 'q8'):
+            if trained['scheme'] in ('q4', 'q8') and not is_bnb_trained:
                 from optimum.quanto import quantize, freeze, qint4, qint8
                 quantize(model, weights=qint4 if trained['scheme'] == 'q4' else qint8,
                          exclude=['*lm_head*', '*embed_tokens*', '*wte*'])
                 freeze(model)
-        if pre or trained['scheme'] in ('q4', 'q8'):
+        if pre or (trained['scheme'] in ('q4', 'q8') and not (str(trained.get('quantization') or '').startswith('bitsandbytes')
+                   or 'bitsandbytes' in str(trained.get('basis') or '').lower())):
             from optimum.quanto import QModuleMixin
             for name, module in list(model.named_modules()):
                 if isinstance(module, QModuleMixin) and isinstance(module, torch.nn.Linear):
@@ -247,6 +252,7 @@ def _torch_merge(s, selected, dst, precision, trained):
     del model
     gc.collect()
     if torch.backends.mps.is_available(): torch.mps.empty_cache()
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
 
 
 def upload(s, adapter, merged, emit):

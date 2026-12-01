@@ -156,6 +156,7 @@ export function installStyle() {
 .at4 .nx-insp .sl .rng { min-width:1rem; }
 .at4 .a-targets { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.2rem; }
 .at4 .a-targets .a-remote-target { grid-column:1/-1; }
+.at4 .a-target-meta { margin-top:.3rem; color:var(--nx-parch); font:1rem/1.35 var(--nx-ui); font-size-adjust:.5; }
 .at4 .a-tower-edit { display:grid; grid-template-columns:minmax(0,1.7fr) minmax(0,1fr); gap:.5rem; }
 .at4 .a-tower-edit .ins-tower { height:13rem; }
 .at4 .a-tower-edit .a-row { display:flex; flex-direction:column; gap:.2rem; align-items:stretch; }

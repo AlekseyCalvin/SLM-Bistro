@@ -18,7 +18,7 @@ import { parameter } from './atelier/params.js';
 import { requestLane } from './atelier/requests.js';
 import { runCharts, memoryChart } from './atelier/run_charts.js';
 import { machineButton, noteRestoredBackend, watchCompute } from './compute.js';
-const BASE = 900000, A = { cat: null, ids: {}, F: {}, method: 'sft', view: null, pin: '', info: null, roles: null, jobs: [], ev: [], offset: 0, job: null, jobSpec: null, check: null, components: null, facts: null, budget: null, lengths: null, optimizers: [], curves: null };
+const BASE = 900000, A = { cat: null, ids: {}, F: {}, method: 'sft', view: null, pin: '', info: null, roles: null, jobs: [], ev: [], offset: 0, job: null, jobSpec: null, jobStatus: null, check: null, components: null, facts: null, budget: null, lengths: null, optimizers: [], curves: null };
 const LIVE = new Set(['queued', 'start', 'running', 'load', 'data', 'train', 'stopping', 'provisioning', 'uploading', 'setup', 'downloading', 'preflight', 'validating']);
 const SECTIONS = [['method', 'Method', 'S'], ['model', 'Model', 'o'], ['data', 'Data', 'm'], ['steps', 'Steps', 'z'], ['optimizer', 'Optimizer', 'h'], ['output', 'Output', 'n']];
 const TYPE = { slider: 'slider', number: 'number', toggle: 'checkbox', select: 'dropdown', combo: 'dropdown', multi: 'checkboxgroup', text: 'textbox', model: 'textbox', dataset: 'textbox', path: 'textbox' };
@@ -61,6 +61,12 @@ function resolve(s) {
 function describe(t) { return t ? `${t.framework === 'mlx' ? 'MLX' : 'PyTorch'} · ${t.remote || t.kind?.toUpperCase() || t.device || ''} · ${t.name || ''}` : 'Choose a supported device'; }
 function unavailable(f, s, fw) {
     if (f.key === 'min_lr' && !['cosine', 'linear', ...(fw === 'torch' ? ['rex', 'poly', 'warmup_stable_decay', 'cosine_annealing_with_warmup', 'cosine_annealing_with_warm_restart'] : [])].includes(String(s.scheduler).split(' ')[0])) return 'This schedule has no editable decay floor; choose a decay schedule to set a minimum rate.';
+    if (f.key === 'cuda_train_backend') {
+        const t = resolve(s).t;
+        const isCuda = t?.device === 'cuda' || String(s.target || '').startsWith('colab:') || String(s.target || '').startsWith('runpod:');
+        if (!isCuda)
+            return 'CUDA training kernels apply on a CUDA GPU (local CUDA, Colab, or RunPod). Choose a Colab or RunPod GPU in Runs on to select Hub kernels or Unsloth.';
+    }
     if (f.key === 'keep_optimizer' && fw === 'mlx') return 'MLX saves optimizer state alongside its checkpoints; this switch applies to PyTorch.';
     if (f.fw && !f.fw.includes(fw))
         return `${f.label} runs with ${fw === 'mlx' ? 'PyTorch' : 'MLX'}, not ${fw === 'mlx' ? 'MLX' : 'PyTorch'}; the saved value stays for that backend.`;
@@ -263,7 +269,8 @@ export async function mountAtelier() {
     }
     // MODEL: facts, runs-on choice, actual tower and iris, ordinary exact fields.
     const modelFacts = h('div', { class: 'a-read' }), runtimeFacts = h('div', { class: 'a-read' }), targets = h('div', { class: 'a-targets' });
-    const targetUnit = unit(h('div', { class: 'a-label' }, 'Runs on'), targets);
+    const targetMeta = h('div', { class: 'a-read a-target-meta', 'data-note': 'atelier.target_cost' });
+    const targetUnit = unit(h('div', { class: 'a-label', 'data-note': 'atelier.target' }, 'Runs on'), targets, targetMeta);
     const twHost = h('div', { 'data-note': 'atelier.target_modules' }), irisHost = h('div', { 'data-note': 'atelier.lora_r' }), selectionRead = h('div', { class: 'a-values' }), selectionNotice = h('div', { class: 'a-note' });
     const tw = tower(twHost, { onInput: p => { for (const [k, v] of Object.entries(p))
             put(k, v); }, onNotice: t => toast({ kind: 'warn', text: t }) });
@@ -282,7 +289,7 @@ export async function mountAtelier() {
         toast({ kind: 'warn', text: 'Choose a valid block interval; the end is excluded.' }); };
     start.onchange = end.onchange = changeBlocks;
     exactBlocks.append(h('label', { 'data-note': 'atelier.layers' }, 'Blocks from', start), h('label', { 'data-note': 'atelier.layers' }, 'up to (excluded)', end), btn('All blocks', () => put('layers', 'all'), 'tog'), btn('Top half', () => put('layers', 'top-half'), 'tog'), btn('All modules', () => put('target_modules', 'all-linear'), 'tog'));
-    add('model', 'Loaded', unit(modelFacts, runtimeFacts), targetUnit, grid(['precision', 'grad_checkpoint', 'seed']));
+    add('model', 'Loaded', unit(modelFacts, runtimeFacts), targetUnit, grid(['precision', 'cuda_train_backend', 'grad_checkpoint', 'seed']));
     const adaptation = grid(['adapter']);
     adaptation.firstChild.classList.remove('a-grid-single');
     adaptation.firstChild.append(btn('Reset exceptions', () => put('module_mask', []), 'quiet', { 'data-note': 'atelier.target_modules' }));
@@ -423,9 +430,95 @@ export async function mountAtelier() {
     finally {
         stopB.disabled = false;
     } }
+    const formatClock = sec => {
+        const s = Math.max(0, Math.round(Number(sec) || 0));
+        const m = Math.floor(s / 60), r = s % 60;
+        if (m < 60) return `${m}:${String(r).padStart(2, '0')}`;
+        return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+    };
+    const formatMoney = n => '$' + Number(n || 0).toFixed(3);
+    const formatSpend = row => {
+        if (!row) return '';
+        if (row.units != null) return `${Number(row.units).toFixed(3)} CU · ${formatMoney(row.cost_usd)}`;
+        if (row.cost_usd != null) return Number(row.cost_usd) > 0 ? formatMoney(row.cost_usd) : 'Free quota';
+        return '';
+    };
+    const cudaBackendLabel = key => ({
+        auto: 'Auto (Hub kernels)',
+        hub_kernels: 'Hub kernels',
+        unsloth: 'Unsloth',
+        builtin: 'Built-in PyTorch',
+    })[key] || String(key || 'Auto (Hub kernels)');
+    function activeSessionFor(target) {
+        if (!target || !String(target).includes(':session/')) return null;
+        return budgetCompute?.sessions?.find(row => target === `${row.provider}:session/${row.id}` && row.state !== 'stopped') || null;
+    }
+    function formatCudaOptEvent(ev) {
+        const stage = ev.stage || 'cuda_opt';
+        if (stage === 'plan' && ev.plan) {
+            const p = ev.plan;
+            const ops = Object.entries(p.hub_ops || {}).filter(([, on]) => on).map(([k]) => k).join(', ');
+            return [
+                `CUDA plan (${p.device_name || 'CUDA'} · sm${p.sm || '?'})`,
+                `backend ${p.backend}`,
+                `precision ${p.precision}`,
+                `quant ${p.quantization}`,
+                `attention ${p.attn_implementation}`,
+                `optimizer ${p.optimizer_mode}`,
+                ops ? `ops: ${ops}` : '',
+                p.backend_note || '',
+                p.precision_note || '',
+            ].filter(Boolean).join(' · ');
+        }
+        if (stage === 'hub_kernels' && ev.patched) {
+            const counts = Object.entries(ev.patched).filter(([, n]) => n).map(([k, n]) => `${k}=${n}`).join(', ');
+            return `CUDA Hub training kernels active: ${counts || 'none'}`;
+        }
+        if (stage === 'fused_ce') return `CUDA fused cross-entropy: ${ev.mode || 'active'}`;
+        if (stage === 'unsloth_ready') return `Unsloth ready on ${ev.model || 'model'}`;
+        if (stage === 'unsloth_fallback') return `Unsloth unavailable (${ev.error || 'fallback'}); continuing on Hub kernels`;
+        return ev.text || ev.message || `CUDA ${stage}`;
+    }
+    function drawTargetMeta(s) {
+        const sess = activeSessionFor(s.target);
+        if (sess) {
+            const hw = sess.hardware || {};
+            const gpu = hw.gpu || sess.name;
+            const cap = sess.unit_cap ? `cap ${Number(sess.unit_cap).toFixed(1)} CU` : 'free mode';
+            const left = sess.seconds_left != null ? `Left ${formatClock(sess.seconds_left)}` : '';
+            const spent = formatSpend(sess);
+            const kernels = `Kernels: ${cudaBackendLabel(s.cuda_train_backend)}`;
+            targetMeta.textContent = [gpu, left, spent ? `Spent ${spent}` : '', cap, kernels].filter(Boolean).join(' · ');
+            targetMeta.dataset.tip = sess.cost_basis || 'Live session time remaining and estimated cost.';
+            return;
+        }
+        const liveAny = budgetCompute?.sessions?.find(row => row.state !== 'stopped');
+        if (liveAny) {
+            const left = liveAny.seconds_left != null ? `${formatClock(liveAny.seconds_left)} left` : '';
+            const spent = formatSpend(liveAny);
+            targetMeta.textContent = `Running remote session: ${liveAny.name}${left ? ' · ' + left : ''}${spent ? ' · ' + spent : ''} — open ${liveAny.provider === 'colab' ? 'Colab…' : 'RunPod…'} to select or stop it.`;
+            targetMeta.dataset.tip = liveAny.cost_basis || 'Active remote machine in Compute.';
+            return;
+        }
+        const colab = budgetCompute?.providers?.find(p => p.id === 'colab');
+        const caps = budgetCompute?.caps;
+        if (colab?.connected && caps) {
+            const bal = colab.paid_units ? `${Number(colab.paid_units).toFixed(2)} paid CU` :
+                colab.free_quota?.remaining_tokens != null ? `${colab.free_quota.remaining_tokens} free quota tokens` : '0 paid CU';
+            const capStr = `session cap ${caps.max_minutes} min · ${formatMoney(caps.max_usd)}`;
+            targetMeta.textContent = `Colab (${colab.tier || 'connected'} · ${bal} · ${capStr}) — open Colab… to start a T4 or L4 and train with this exact RunSpec.`;
+            targetMeta.dataset.tip = 'Colab sessions use your spending and time caps from Compute settings.';
+            return;
+        }
+        targetMeta.textContent = 'Open Colab… or RunPod… to start a budgeted remote GPU and run this exact RunSpec with live cost and time tracking.';
+        targetMeta.dataset.tip = 'Colab T4/L4 and RunPod GPUs run the same RunSpec as local training.';
+    }
     function runSentence(s) {
-        const m = byId(s.method), rows = rawRows(), bits = A.components?.quant?.bits;
-        const phrases = [['model', `${(A.cat.adapter_frameworks[s.adapter] ? A.cat.fields.find(f => f.key === 'adapter').choices.find(c => c[1] === s.adapter)?.[0] : s.adapter) || s.adapter}${s.adapter !== 'full' ? ' r' + s.lora_r : ''} on ${s.model?.split('/').at(-1) || 'choose model'}${bits ? ', ' + bits + '-bit' : ''}`], ['method', ({ cpt: 'CPT', prm: 'PRM' })[m.id] || m.label], ['data', rows ? count(rows) + ' ' + (m.data.includes('preference') ? 'pairs' : 'rows') : 'choose data'], ['steps', count(totalSteps()) + ' updates'], ['model', A.fw === 'mlx' ? 'MLX' : 'PyTorch']];
+        const m = byId(s.method), rows = rawRows(), bits = A.components?.quant?.bits, rt = resolve(s).t;
+        const machinePhrase = rt?.remote
+            ? rt.name.replace(/ · connected$/, '') + (s.cuda_train_backend && s.cuda_train_backend !== 'auto' ? ' · ' + cudaBackendLabel(s.cuda_train_backend) : '')
+            : (A.fw === 'mlx' ? 'MLX' : 'PyTorch');
+        const phrases = [['model', `${(A.cat.adapter_frameworks[s.adapter] ? A.cat.fields.find(f => f.key === 'adapter').choices.find(c => c[1] === s.adapter)?.[0] : s.adapter) || s.adapter}${s.adapter !== 'full' ? ' r' + s.lora_r : ''} on ${s.model?.split('/').at(-1) || 'choose model'}${bits ? ', ' + bits + '-bit' : ''}`], ['method', ({ cpt: 'CPT', prm: 'PRM' })[m.id] || m.label], ['data', rows ? count(rows) + ' ' + (m.data.includes('preference') ? 'pairs' : 'rows') : 'choose data'], ['steps', count(totalSteps()) + ' updates'], ['model', machinePhrase]];
         sentence.replaceChildren(...phrases.flatMap(([k, t], i) => [i ? h('span', null, '·') : null, h('button', { onclick: () => open(k) }, t)].filter(Boolean)));
     }
     function rawRows() { const sub = A.splits?.subsets?.find(x => x.name === val('data_subset')) || A.splits?.subsets?.[0]; return A.info?.num_rows ?? sub?.splits?.find(x => x.name === val('data_split'))?.rows ?? null; }
@@ -642,21 +735,38 @@ export async function mountAtelier() {
         for (const b of panel.querySelectorAll('[data-target]'))
             b.setAttribute('aria-pressed', String(b.dataset.target === s.target));
         const key = JSON.stringify([s.method, s.target, entries]);
+        drawTargetMeta(s);
         if (targets.dataset.key === key)
             return;
         targets.dataset.key = key;
         const local = entries.filter(t => !t.remote);
-        targets.replaceChildren(...local.map(t => { const why = t.framework && !m.backends[t.framework] ? `${m.label} does not run on ${t.framework}.` : ''; return btn(t.id === 'auto' ? t.name : describe(t), () => put('target', t.id), 'tog', { 'data-target': t.id, 'aria-pressed': String(s.target === t.id), disabled: !!why, 'data-tip': why || t.name }); }));
-        const selected = entries.find(t => t.remote && t.id === s.target);
-        const select = session => {
+        const remote = entries.filter(t => t.remote);
+        const selectTarget = id => {
             const previous = get(idOf('target')) || 'auto';
-            if (!previous.includes(':session/')) store('atelier.local-target', previous);
-            put('target', `${session.provider}:session/${session.id}`);
+            if (id.includes(':session/') && !previous.includes(':session/')) store('atelier.local-target', previous);
+            put('target', id);
         };
+        const targetBtn = t => {
+            const why = t.framework && !m.backends[t.framework] ? `${m.label} does not run on ${t.framework}.` : '';
+            const sess = t.remote ? activeSessionFor(t.id) : null;
+            const extra = sess ? [sess.seconds_left != null ? formatClock(sess.seconds_left) + ' left' : '', formatSpend(sess)].filter(Boolean).join(' · ') : '';
+            const label = t.id === 'auto' ? t.name : describe(t) + (extra ? ' · ' + extra : '');
+            return btn(label, () => selectTarget(t.id), 'tog', {
+                'data-target': t.id,
+                'aria-pressed': String(s.target === t.id),
+                disabled: !!why,
+                'data-note': t.remote ? 'atelier.target_cost' : 'atelier.target',
+                'data-tip': why || (sess?.cost_basis || t.name),
+            });
+        };
+        targets.replaceChildren(...local.map(targetBtn), ...remote.map(targetBtn));
+        const selected = remote.find(t => t.id === s.target);
+        const select = session => selectTarget(`${session.provider}:session/${session.id}`);
         for (const provider of ['colab', 'runpod']) {
             const current = selected?.remote === provider;
+            const running = remote.some(t => t.remote === provider);
             const choose = machineButton(select, { provider, selected: current,
-                label: current ? describe(selected) + '…' : undefined,
+                label: current ? (provider === 'colab' ? 'Colab · manage…' : 'RunPod · manage…') : running ? (provider === 'colab' ? 'Colab · switch or stop…' : 'RunPod · switch or stop…') : undefined,
                 canUse: session => Boolean(m.backends.torch && session?.state === 'ready'),
                 async estimate(offer) {
                     const s = spec();
@@ -666,6 +776,7 @@ export async function mountAtelier() {
                 },
             });
             choose.classList.add('a-remote-target');
+            choose.dataset.note = 'atelier.target';
             targets.append(choose);
         }
     }
@@ -845,7 +956,34 @@ export async function mountAtelier() {
     }
     function arenaSpec(o) { const s = spec(); return { optimizer: o.id, fw: A.fw, lr: s.learning_rate, params: s.optimizer_params, supported: o.supports?.train !== false,
         spec: { ...s, max_grad_norm: A.fw === 'torch' ? s.max_grad_norm : 0, grad_central: A.fw === 'torch' && s.grad_central, meta_wrapper: A.fw === 'torch' ? s.meta_wrapper : 'none' } }; }
-    function drawHeader() { const s = A.jobSpec || spec(), m = byId(s.method); runModel.textContent = s.model || 'Choose a model'; runMethod.textContent = (m?.label || s.method || '') + (A.job ? ' · ' + (A.jobs.find(j => j.id === A.job)?.name || A.job) : ''); runDevice.textContent = s.target_label || describe(resolve(s).t); }
+    function drawHeader() {
+        const s = A.jobSpec || spec(), m = byId(s.method);
+        runModel.textContent = s.model || 'Choose a model';
+        runMethod.textContent = (m?.label || s.method || '') + (A.job ? ' · ' + (A.jobs.find(j => j.id === A.job)?.name || A.job) : '');
+        const baseDevice = s.target_label || describe(resolve(s).t);
+        const sess = activeSessionFor(s.target);
+        const rem = A.jobStatus?.remote;
+        const extra = [];
+        if (sess) {
+            if (sess.seconds_left != null) extra.push(`Left ${formatClock(sess.seconds_left)}`);
+            const sp = formatSpend(sess);
+            if (sp) extra.push(sp);
+            if (s.cuda_train_backend) extra.push(cudaBackendLabel(s.cuda_train_backend));
+            runDevice.dataset.note = 'atelier.target_cost';
+            runDevice.dataset.tip = sess.cost_basis || 'Live remote machine time and estimated cost.';
+        } else if (rem) {
+            if (rem.elapsed_s != null) extra.push(`Elapsed ${formatClock(rem.elapsed_s)}`);
+            const sp = formatSpend(rem);
+            if (sp) extra.push(sp);
+            if (rem.cuda_train_backend) extra.push(cudaBackendLabel(rem.cuda_train_backend));
+            runDevice.dataset.note = 'atelier.target_cost';
+            runDevice.dataset.tip = rem.cost_basis || 'Recorded remote run time and estimated cost.';
+        } else {
+            runDevice.dataset.note = 'atelier.target';
+            delete runDevice.dataset.tip;
+        }
+        runDevice.textContent = [baseDevice, ...extra].filter(Boolean).join(' · ');
+    }
     function displayValue(v) { if (typeof v === 'boolean')
         return v ? 'On' : 'Off'; if (v == null || v === '')
         return '—'; if (Array.isArray(v))
@@ -879,11 +1017,14 @@ export async function mountAtelier() {
         jobsBox.append(read('No runs yet.'));
         return;
     } for (const j of A.jobs) {
-        const line = h('div', { class: 'a-job' }, h('div', { class: 'a-job-name' }, j.name || j.id), read(`${byId(j.method)?.label || j.method} · ${j.state} · ${j.target_label || j.device || ''}`), h('div', { class: 'a-row' }, btn('Open', () => { viewJob(j.id); showRun('log'); }, 'open'), btn('Delete', async () => { try {
+        const rem = j.remote || null;
+        const remMeta = rem ? [rem.elapsed_s != null ? formatClock(rem.elapsed_s) : '', formatSpend(rem)].filter(Boolean).join(' · ') : '';
+        const line = h('div', { class: 'a-job' }, h('div', { class: 'a-job-name' }, j.name || j.id), read([byId(j.method)?.label || j.method, j.state, j.target_label || j.device || '', remMeta].filter(Boolean).join(' · ')), h('div', { class: 'a-row' }, btn('Open', () => { viewJob(j.id); showRun('log'); }, 'open'), btn('Delete', async () => { try {
             await api('/api/train/forget', { id: j.id });
             if (A.job === j.id) {
                 A.job = null;
                 A.jobSpec = null;
+                A.jobStatus = null;
                 A.ev = [];
                 A.offset = 0;
                 log.textContent = 'Nothing has run with this setup yet. Earlier runs are under RUNS.';
@@ -898,7 +1039,7 @@ export async function mountAtelier() {
         jobsBox.append(line);
     } }
     let polling = false, pollAgain = false;
-    async function viewJob(id) { A.job = id; A.ev = []; A.offset = 0; A.jobSpec = null; A.checkpoints = []; A.rel = { anc: [], kids: [] }; await poll(); readRelatives(id); }
+    async function viewJob(id) { A.job = id; A.ev = []; A.offset = 0; A.jobSpec = null; A.jobStatus = null; A.checkpoints = []; A.rel = { anc: [], kids: [] }; await poll(); readRelatives(id); }
     async function readRelatives(id) { const readJob = async (jid) => { try {
         const r = await api(`/api/train/job?id=${encodeURIComponent(jid)}&since=0`);
         return { status: r.status || {}, metrics: (r.events || []).filter(e => e.kind === 'metric') };
@@ -942,16 +1083,23 @@ export async function mountAtelier() {
                     outputPath.textContent = A.outputRoot;
             }
             const st = r.status || {}, live = LIVE.has(st.state);
+            A.jobStatus = st;
             A.finish = r.finish || {};
             drawFinish(st);
             stopB.hidden = !live;
-            status.textContent = [st.state, st.phase, st.name].filter(Boolean).join(' · ');
+            const liveSess = st.remote?.session_id ? budgetCompute?.sessions?.find(row => row.id === st.remote.session_id) : null;
+            const elapsedSec = st.remote?.elapsed_s != null ? st.remote.elapsed_s : (st.remote?.started_at ? Math.max(0, Date.now() / 1000 - st.remote.started_at) : null);
+            const spendLabel = formatSpend(liveSess || st.remote);
+            const statusBits = [st.state, st.phase, st.name];
             const last = [...A.ev].reverse().find(e => e.kind === 'metric' && e.step != null);
-            if (last)
-                status.textContent += ` · update ${last.step} / ${last.max_steps || A.jobSpec?.max_steps || '?'}`;
+            if (last) statusBits.push(`update ${last.step} / ${last.max_steps || A.jobSpec?.max_steps || '?'}`);
+            if (elapsedSec != null) statusBits.push(`elapsed ${formatClock(elapsedSec)}`);
+            if (liveSess?.seconds_left != null && live) statusBits.push(`left ${formatClock(liveSess.seconds_left)}`);
+            if (spendLabel) statusBits.push(spendLabel);
+            status.textContent = statusBits.filter(Boolean).join(' · ');
             const error = [...A.ev].reverse().find(e => e.kind === 'error');
             errors.textContent = error ? [error.text, ...(error.tail || []).slice(-3)].filter(Boolean).join('\n') : '';
-            const logs = A.ev.filter(e => ['log', 'phase', 'recovery', 'warning', 'stopped', 'done'].includes(e.kind)).map(e => e.text || e.message || '').filter(Boolean);
+            const logs = A.ev.filter(e => ['log', 'phase', 'recovery', 'warning', 'stopped', 'done', 'cuda_opt'].includes(e.kind)).map(e => e.kind === 'cuda_opt' ? formatCudaOptEvent(e) : (e.text || e.message || '')).filter(Boolean);
             if (error?.tail)
                 logs.push(...error.tail);
             if (error?.text)
@@ -1146,8 +1294,18 @@ export async function mountAtelier() {
             toast({ kind: 'ok', text: 'Runs on restored to ' + label });
         }
         drawTargets();
+        syncFields(spec());
+        drawHeader();
         budgetSoon();
     }));
+    api('/api/compute/status', {}).then(c => {
+        if (disposed || !c || budgetCompute) return;
+        budgetCompute = c;
+        A.cat.targets.remote = c.targets || [];
+        drawTargets();
+        syncFields(spec());
+        drawHeader();
+    }).catch(() => {});
     // Draft changes have no state topic yet; the existing page/operator bridge remains isolated to this view.
     let followTimer, draftDelay = 250;
     async function followDraft() { if (disposed)
