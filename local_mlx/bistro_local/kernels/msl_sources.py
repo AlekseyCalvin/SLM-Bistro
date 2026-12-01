@@ -745,6 +745,7 @@ def _affine_gqa_v2_loop_body(
     heads_per_simd: int,
     *,
     is_partial: bool,
+    exact_tail: bool = False,
 ) -> str:
     """Multi-simdgroup cooperative zero-spill GQA-shared affine SDPA body (single-pass or Split-K Phase 1).
 
@@ -762,8 +763,33 @@ def _affine_gqa_v2_loop_body(
         raise ValueError(f"simds ({simds}) must be divisible by slices ({slices})")
     groups = simds // slices
     heads_per_tg = slices * heads_per_simd
-    k_unpack = _unpack_codes_v2_snippet("k", k_bits, head_dim, ept, "k_code")
-    v_unpack = _unpack_codes_v2_snippet("v", v_bits, head_dim, ept, "v_code")
+    def load(side):
+        bits = k_bits if side == "k" else v_bits
+        code = f"{side}_code"
+        unpack = _unpack_codes_v2_snippet(side, bits, head_dim, ept, code)
+        upper = side.upper()
+        setup = f"""
+        const uint32_t qi = kv_vec * {n_groups}u + uint32_t(grp_idx);
+        {side}_sc = float({upper}_scales[qi]);
+        {side}_bi = float({upper}_biases[qi]);
+        {unpack}
+        """
+        decl = f"float {side}_sc, {side}_bi, {code}[{ept}];"
+        if not exact_tail:
+            return decl + setup
+        return decl + f"""
+        if (tail_part) {{
+          {side}_sc = 1.0f;
+          {side}_bi = 0.0f;
+          const int row = (batch_idx * Hkv + kv_head) * tail_stride + int(kv_vec - kv_base);
+          BISTRO_UNROLL
+          for (int e = 0; e < {ept}; ++e)
+            {code}[e] = float({upper}_tail[row * {head_dim} + start_elem + e]);
+        }} else {{
+          {setup}
+        }}
+        """
+    k_load, v_load = load("k"), load("v")
     reduce_fn = f"bistro_score_sums4_{heads_per_simd}"
 
     if not is_partial:
@@ -854,6 +880,22 @@ def _affine_gqa_v2_loop_body(
     int part_start = kv_lo + chunk_idx * p_span;
     int part_end = metal::min(kv_hi, part_start + p_span);
         """
+        if exact_tail:
+            setup += """
+    const int prefix_parts = params[9];
+    const int tail_length = params[10];
+    const int tail_stride = params[11];
+    const bool tail_part = chunk_idx >= prefix_parts;
+    if (tail_part) {
+      const int tail_span = (tail_length + num_chunks - prefix_parts - 1) / (num_chunks - prefix_parts);
+      part_start = (chunk_idx - prefix_parts) * tail_span;
+      part_end = metal::min(part_start + tail_span, tail_length);
+    } else {
+      const int prefix_span = (Skv + prefix_parts - 1) / prefix_parts;
+      part_start = chunk_idx * prefix_span;
+      part_end = metal::min(Skv, part_start + prefix_span);
+    }
+            """
         empty_return = f"""
     if (part_start >= part_end) {{
       if (group_id == 0u) {{
@@ -1056,11 +1098,7 @@ def _affine_gqa_v2_loop_body(
       BISTRO_UNROLL
       for (uint j = 0u; j < 4u; ++j) {{
         const uint32_t kv_vec = kv_base + uint32_t(t) + j;
-        const uint32_t ks_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
-        const float k_sc = float(K_scales[ks_idx]);
-        const float k_bi = float(K_biases[ks_idx]);
-        float k_code[{ept}];
-        {k_unpack}
+        {k_load}
         BISTRO_UNROLL
         for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
           float dot = 0.0f;
@@ -1107,11 +1145,7 @@ def _affine_gqa_v2_loop_body(
         }}
         if (active_j) {{
           const uint32_t kv_vec = kv_base + uint32_t(t) + j;
-          const uint32_t vs_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
-          const float v_sc = float(V_scales[vs_idx]);
-          const float v_bi = float(V_biases[vs_idx]);
-          float v_code[{ept}];
-          {v_unpack}
+          {v_load}
           BISTRO_UNROLL
           for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
             const float p = score[h][j];
@@ -1127,11 +1161,7 @@ def _affine_gqa_v2_loop_body(
     // ── Tail loop: remaining 0..3 tokens ──
     for (int t = main_end; t < sub_end; ++t) {{
       const uint32_t kv_vec = kv_base + uint32_t(t);
-      const uint32_t ks_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
-      const float k_sc = float(K_scales[ks_idx]);
-      const float k_bi = float(K_biases[ks_idx]);
-      float k_code[{ept}];
-      {k_unpack}
+      {k_load}
 
       float prob[{heads_per_simd}];
       bool active_t = (sparse_thresh <= 0.0f);
@@ -1154,11 +1184,7 @@ def _affine_gqa_v2_loop_body(
         if (sparse_thresh > 0.0f && p >= sparse_thresh * metal::max(1.0f, sum_exp[h])) active_t = true;
       }}
       if (active_t) {{
-        const uint32_t vs_idx = kv_vec * {n_groups}u + uint32_t(grp_idx);
-        const float v_sc = float(V_scales[vs_idx]);
-        const float v_bi = float(V_biases[vs_idx]);
-        float v_code[{ept}];
-        {v_unpack}
+        {v_load}
         BISTRO_UNROLL
         for (uint h = 0u; h < {heads_per_simd}u; ++h) {{
           const float p = prob[h];
@@ -1202,6 +1228,8 @@ def affine_gqa_v2_partial_body(
     heads_per_simd: int,
     simds: int = 4,
     slices: int = 1,
+    *,
+    exact_tail: bool = False,
 ) -> tuple[str, str]:
     """Return `(header, body)` for Split-K Phase 1 cooperative multi-simdgroup GQA affine SDPA v2.
 
@@ -1211,7 +1239,8 @@ def affine_gqa_v2_partial_body(
     if not can_use_affine_gqa_v2(head_dim, k_bits, v_bits, group_size):
         raise ValueError(f"affine_gqa_v2 unsupported for D={head_dim}, k={k_bits}, v={v_bits}, g={group_size}")
     return _GQA_V2_HEADER, _affine_gqa_v2_loop_body(
-        head_dim, k_bits, v_bits, group_size, int(simds), int(slices), int(heads_per_simd), is_partial=True
+        head_dim, k_bits, v_bits, group_size, int(simds), int(slices), int(heads_per_simd), is_partial=True,
+        exact_tail=exact_tail,
     )
 
 

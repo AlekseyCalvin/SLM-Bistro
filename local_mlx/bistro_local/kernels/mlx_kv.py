@@ -31,6 +31,10 @@ from . import msl_sources as M
 SPLIT_K_THRESHOLD = 512
 SPLIT_K_CHUNK = 512
 CACHE_STEP = 256
+TAIL_TOKENS = 256       # newest tokens kept exact; older ones pack in blocks (MLX copies a buffer per write)
+TAIL_BLOCK = 512        # decoded tokens accumulated before one packed append
+LOG2E = 1.4426950408889634
+LN2 = 0.6931471805599453
 PREFILL_MIN_SQ = 16
 PREFILL_DEQUANT_BUDGET_BYTES = 128 << 20  # 128 MiB max transient per-layer FP16 K+V buffer
 
@@ -79,12 +83,14 @@ def _affine_v2_single_kernel(
 
 @lru_cache(maxsize=64)
 def _affine_v2_partial_kernel(
-    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int
+    head_dim: int, k_bits: int, v_bits: int, group_size: int, simds: int, slices: int, h_per_simd: int, exact_tail: bool = False
 ):
-    header, body = M.affine_gqa_v2_partial_body(head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices)
+    header, body = M.affine_gqa_v2_partial_body(head_dim, k_bits, v_bits, group_size, h_per_simd, simds=simds, slices=slices,
+                                               exact_tail=exact_tail)
     return mx.fast.metal_kernel(
-        name=f"bistro_sdpa_v2p_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}",
-        input_names=["Q", "K_q", "K_scales", "K_biases", "V_q", "V_scales", "V_biases", "params", "fparams"],
+        name=f"bistro_sdpa_v2p_{head_dim}_k{k_bits}_v{v_bits}_g{group_size}_s{simds}_sl{slices}_h{h_per_simd}_t{int(exact_tail)}",
+        input_names=["Q", "K_q", "K_scales", "K_biases", "V_q", "V_scales", "V_biases", "params", "fparams"]
+                    + (["K_tail", "V_tail"] if exact_tail else []),
         output_names=["partial_out", "partial_max", "partial_sum"],
         header=header,
         source=body,
@@ -717,6 +723,11 @@ def _grow_buf(buf: mx.array | None, new_part: mx.array, prev: int, step: int = C
     return buf
 
 
+def _exp2(x: mx.array) -> mx.array:
+    """2**x without a dedicated primitive in this MLX build."""
+    return mx.exp(x * LN2)
+
+
 class _FusedCacheBase:
     """Shared mlx-lm cache protocol (`state`, `meta_state`, `trim`, `is_trimmable`, `make_mask`)."""
 
@@ -771,6 +782,7 @@ class FusedAffineKVCache(_FusedCacheBase):
         sparse_v_thresh: float = 1e-6,
         kernel_version: str = "v1",
         fast_prefill: bool | None = None,
+        start: int = 0,
     ):
         super().__init__(window_size=window_size, sparse_v_thresh=sparse_v_thresh)
         self.k_bits = M._validate_affine_bits(k_bits)
@@ -788,48 +800,252 @@ class FusedAffineKVCache(_FusedCacheBase):
         self.v_scales: mx.array | None = None
         self.v_biases: mx.array | None = None
         self._head_dim: int = 0
+        # A deferred start keeps the prefix exact and packs it in one conversion at `start`; 0 packs from the
+        # first token. The measured automatic default uses the point where the fused kernel stops losing.
+        self.start = max(0, int(start))
+        self.converted = self.start <= 0
+        self.k_exact: mx.array | None = None
+        self.v_exact: mx.array | None = None
+        # MLX arrays are immutable, so writing into the packed buffer copies it. Decoded tokens wait in a small
+        # exact tail and join the packed buffer once per TAIL_TOKENS steps; attention merges the two parts.
+        self.packed = 0
+        self.pending = 0
+        self.k_tail: mx.array | None = None
+        self.v_tail: mx.array | None = None
 
-    def update_and_fetch(self, keys: mx.array, values: mx.array):
-        prev = self.offset
-        num_steps = keys.shape[2]
-        self._head_dim = keys.shape[-1]
+    def _set_group(self):
         gs = min(self.group_size, self._head_dim)
         while self._head_dim % gs != 0 and gs > 8:
             gs //= 2
         self.group_size = gs
 
+    def _pack_append(self, keys: mx.array, values: mx.array):
+        """Quantize a block and append it to the packed buffers (one whole-buffer copy per block)."""
+        prev = self.packed
         kq, ks, kb = quantize_pack_affine(keys, self.k_bits, self.group_size)
         vq, vs, vb = quantize_pack_affine(values, self.v_bits, self.group_size)
-
         self.k_q = _grow_buf(self.k_q, kq, prev, self.step)
         if self.k_bits < 16:
             self.k_scales = _grow_buf(self.k_scales, ks, prev, self.step)
             self.k_biases = _grow_buf(self.k_biases, kb, prev, self.step)
         else:
-            self.k_scales = ks
-            self.k_biases = kb
-
+            self.k_scales, self.k_biases = ks, kb
         self.v_q = _grow_buf(self.v_q, vq, prev, self.step)
         if self.v_bits < 16:
             self.v_scales = _grow_buf(self.v_scales, vs, prev, self.step)
             self.v_biases = _grow_buf(self.v_biases, vb, prev, self.step)
         else:
-            self.v_scales = vs
-            self.v_biases = vb
+            self.v_scales, self.v_biases = vs, vb
+        self.packed = prev + keys.shape[2]
 
-        self.offset = prev + num_steps
+    def _pack_oldest(self, n: int):
+        """Move the oldest `n` tail tokens into the packed main and shift the tail left."""
+        if n <= 0:
+            return
+        self._pack_append(self.k_tail[:, :, :n], self.v_tail[:, :, :n])
+        rest = self.pending - n
+        if rest:
+            capacity = max(rest, TAIL_TOKENS + TAIL_BLOCK)
+            kt = mx.zeros((*self.k_tail.shape[:2], capacity, self.k_tail.shape[3]), dtype=self.k_tail.dtype)
+            vt = mx.zeros((*self.v_tail.shape[:2], capacity, self.v_tail.shape[3]), dtype=self.v_tail.dtype)
+            kt[:, :, :rest] = self.k_tail[:, :, n:n + rest]
+            vt[:, :, :rest] = self.v_tail[:, :, n:n + rest]
+            self.k_tail, self.v_tail = kt, vt
+        else:
+            self.k_tail = self.v_tail = None
+        self.pending = rest
+
+    def _evict(self):
+        """Keep the newest TAIL_TOKENS exact, packing older ones in TAIL_BLOCK chunks."""
+        over = self.pending - TAIL_TOKENS
+        if over < TAIL_BLOCK:
+            return
+        self._pack_oldest((over // TAIL_BLOCK) * TAIL_BLOCK)
+
+    def _tail_append(self, keys: mx.array, values: mx.array):
+        need = self.pending + keys.shape[2]
+        if self.k_tail is None or need > self.k_tail.shape[2]:
+            capacity = max(need, TAIL_TOKENS + TAIL_BLOCK,
+                           self.k_tail.shape[2] * 2 if self.k_tail is not None else 0)
+            kt = mx.zeros((*keys.shape[:2], capacity, keys.shape[3]), dtype=keys.dtype)
+            vt = mx.zeros((*values.shape[:2], capacity, values.shape[3]), dtype=values.dtype)
+            if self.pending:
+                kt[:, :, : self.pending] = self.k_tail[:, :, : self.pending]
+                vt[:, :, : self.pending] = self.v_tail[:, :, : self.pending]
+            self.k_tail, self.v_tail = kt, vt
+        self.k_tail[:, :, self.pending:need] = keys
+        self.v_tail[:, :, self.pending:need] = values
+        self.pending = need
+
+    def _convert(self):
+        """Keep the exact prefix as the tail and pack it down to the newest TAIL_TOKENS."""
+        if self.converted:
+            return
+        self.converted = True
+        if self.k_exact is None or not self.offset:
+            self.packed = self.pending = 0
+            return
+        self.k_tail = mx.contiguous(self.k_exact[:, :, : self.offset])
+        self.v_tail = mx.contiguous(self.v_exact[:, :, : self.offset])
+        self.pending, self.packed = self.offset, 0
+        self._evict()
+        self.k_exact = self.v_exact = None
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
+        num_steps = keys.shape[2]
+        self._head_dim = keys.shape[-1]
+        self._set_group()
+        if not self.converted:
+            self.k_exact = _grow_buf(self.k_exact, keys, self.offset, self.step)
+            self.v_exact = _grow_buf(self.v_exact, values, self.offset, self.step)
+            self.offset += num_steps
+            if self.offset >= self.start:
+                self._convert()
+                return self.keys_and_values()
+            return self.k_exact[:, :, : self.offset], self.v_exact[:, :, : self.offset]
+        if self.k_bits == 16 and self.v_bits == 16:
+            self._pack_append(keys, values)
+            self.offset += num_steps
+            return self.keys_and_values()
+        if num_steps > 1:
+            # A prompt chunk: pack it whole; the exact tail is for decoded tokens and would only add a
+            # chunk-by-tail merge to prefill.
+            if self.pending:
+                self._pack_oldest(self.pending)
+            self._pack_append(keys, values)
+            self.offset += num_steps
+            return self.keys_and_values()
+        self._tail_append(keys, values)
+        self.offset += num_steps
+        self._evict()
         return self.keys_and_values()
 
     def keys_and_values(self):
+        if not self.converted:
+            return self.k_exact[:, :, : self.offset], self.v_exact[:, :, : self.offset]
         if self.k_bits == 16 and self.v_bits == 16:
             return self.k_q[:, :, : self.offset], self.v_q[:, :, : self.offset]
         return (self.k_q, self.k_scales, self.k_biases), (self.v_q, self.v_scales, self.v_biases)
 
+    def _assembled(self):
+        """Decode the packed main and join the exact tail; the reference path for unusual masks or geometry."""
+        parts = []
+        if self.packed:
+            k = dequantize_unpack_affine(
+                self.k_q[:, :, : self.packed],
+                self.k_scales[:, :, : self.packed] if self.k_bits < 16 else self.k_scales,
+                self.k_biases[:, :, : self.packed] if self.k_bits < 16 else self.k_biases,
+                self.k_bits, self.group_size, self._head_dim)
+            v = dequantize_unpack_affine(
+                self.v_q[:, :, : self.packed],
+                self.v_scales[:, :, : self.packed] if self.v_bits < 16 else self.v_scales,
+                self.v_biases[:, :, : self.packed] if self.v_bits < 16 else self.v_biases,
+                self.v_bits, self.group_size, self._head_dim)
+            parts.append((k, v))
+        if self.pending:
+            parts.append((self.k_tail[:, :, : self.pending].astype(mx.float32),
+                          self.v_tail[:, :, : self.pending].astype(mx.float32)))
+        k = mx.concatenate([p[0] for p in parts], axis=2) if len(parts) > 1 else parts[0][0]
+        v = mx.concatenate([p[1] for p in parts], axis=2) if len(parts) > 1 else parts[0][1]
+        return k, v
+
+    def _attend_tail(self, queries: mx.array, *, scale: float, mask: Any = None, sinks: Any = None) -> mx.array:
+        """Decode attention over the packed main plus the exact tail, merged in the log2 softmax domain."""
+        B, Hq, Sq, D = queries.shape
+        is_causal, win = _parse_causal_window(mask, Sq, self.offset, self.window_size)
+        if isinstance(mask, mx.array) or self.packed == 0 or self.k_q is None or not M.can_use_affine_gqa_v2(
+                D, self.k_bits, self.v_bits, self.group_size):
+            k, v = self._assembled()
+            return mx.fast.scaled_dot_product_attention(queries, k.astype(queries.dtype), v.astype(queries.dtype),
+                                                        scale=scale, mask=mask, sinks=sinks)
+        if Sq == 1 and not win and sinks is None:
+            return self._fused_exact_tail(queries, scale)
+        Hkv = self.k_q.shape[1]
+        gqa = Hq // Hkv
+        simds, slices, h_per_simd, head_tiles = M.gqa_v2_config(D, gqa)
+        use_split, parts, chunk = M.choose_split_k_v2(B, Hkv, head_tiles, Sq, self.packed, simds, slices,
+                                                      window_size=win)
+        parts = min(63, max(1, parts))
+        chunk = chunk if use_split else self.packed
+        params = mx.array([Hq, Hkv, Sq, self.packed, self.offset - Sq, int(is_causal), int(win),
+                           self.k_q.shape[2], parts, chunk], dtype=mx.int32)
+        fparams = mx.array([float(scale), float(self.sparse_v_thresh)], dtype=mx.float32)
+        kern = _affine_v2_partial_kernel(D, self.k_bits, self.v_bits, self.group_size, simds, slices, h_per_simd)
+        p_out, p_max, p_sum = kern(
+            inputs=[queries.astype(mx.float32), self.k_q, self.k_scales, self.k_biases,
+                    self.v_q, self.v_scales, self.v_biases, params, fparams],
+            grid=(Hkv * head_tiles * Sq * parts * simds * M.SIMD_SIZE, B, 1),
+            threadgroup=(simds * M.SIMD_SIZE, 1, 1),
+            output_shapes=[(B, Hq, Sq, parts, D), (B, Hq, Sq, parts), (B, Hq, Sq, parts)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        k_t = self.k_tail[:, :, : self.pending].astype(mx.float32)
+        v_t = self.v_tail[:, :, : self.pending].astype(mx.float32)
+        q = queries.astype(mx.float32).reshape(B, Hkv, gqa * Sq, D)
+        scores = mx.matmul(q, k_t.swapaxes(-1, -2)) * (scale * LOG2E)
+        scores = scores.reshape(B, Hq, Sq, self.pending)
+        if Sq > 1 or win:
+            qpos = mx.arange(self.offset - Sq, self.offset)[:, None]
+            kpos = mx.arange(self.packed, self.offset)[None, :]
+            keep = (kpos <= qpos) if is_causal else mx.ones((Sq, self.pending), dtype=mx.bool_)
+            if win:
+                keep = keep & (kpos > qpos - win)
+            scores = mx.where(keep[None, None], scores, -float("inf"))
+        t_max = scores.max(axis=-1, keepdims=True)
+        weights = _exp2(scores - t_max)
+        t_sum = weights.sum(axis=-1, keepdims=True)
+        weighted = mx.matmul(weights.reshape(B, Hkv, gqa * Sq, self.pending), v_t).reshape(B, Hq, Sq, D)
+        m = mx.maximum(p_max.max(axis=-1, keepdims=True), t_max)
+        p_w = _exp2(p_max - m)
+        t_w = _exp2(t_max - m)
+        out = (p_out * p_w[..., None]).sum(axis=-2) + weighted * t_w
+        total = (p_sum * p_w).sum(axis=-1, keepdims=True) + t_sum * t_w
+        if sinks is not None:
+            total = total + _exp2(sinks.astype(mx.float32).reshape(1, -1, 1, 1) * LOG2E - m)
+        return (out / mx.maximum(total, 1e-30)).astype(queries.dtype)
+
+    def _fused_exact_tail(self, queries, scale):
+        """Dispatch packed and exact partitions together, then normalize once."""
+        batch, heads, _, dim = queries.shape
+        kv_heads = self.k_q.shape[1]
+        simds, slices, per_simd, tiles = M.gqa_v2_config(dim, heads // kv_heads)
+        _, prefix_parts, _ = M.choose_split_k_v2(batch, kv_heads, tiles, 1, self.packed, simds, slices)
+        tail_parts = math.ceil(self.pending / 256)
+        prefix_parts = min(64 - tail_parts, max(1, prefix_parts))
+        parts = prefix_parts + tail_parts
+        params = mx.array([heads, kv_heads, 1, self.packed, self.offset - 1, 0, 0,
+                           self.k_q.shape[2], parts, prefix_parts, self.pending, self.k_tail.shape[2]], mx.int32)
+        fparams = mx.array([scale, self.sparse_v_thresh], mx.float32)
+        kernel = _affine_v2_partial_kernel(dim, self.k_bits, self.v_bits, self.group_size,
+                                           simds, slices, per_simd, exact_tail=True)
+        tg = simds * M.SIMD_SIZE
+        shape = (batch, heads, 1, parts)
+        partials = kernel(
+            inputs=[queries, self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases,
+                    params, fparams, self.k_tail, self.v_tail],
+            grid=(kv_heads * tiles * parts * tg, batch, 1), threadgroup=(tg, 1, 1),
+            output_shapes=[(*shape, dim), shape, shape], output_dtypes=[mx.float32] * 3,
+        )
+        (out,) = _splitk_reduce_exp2_kernel(dim)(
+            inputs=[*partials, mx.array([heads, 1, parts], mx.int32)],
+            grid=(heads * M.SIMD_SIZE, batch, 1), threadgroup=(M.SIMD_SIZE, 1, 1),
+            output_shapes=[queries.shape], output_dtypes=[mx.float32],
+        )
+        return out.astype(queries.dtype)
+
     def attend(self, queries: mx.array, keys, values, *, scale: float, mask: Any = None, sinks: Any = None) -> mx.array:
+        if not self.converted:
+            k = self.k_exact[:, :, : self.offset]
+            v = self.v_exact[:, :, : self.offset]
+            if k.dtype != queries.dtype:
+                k, v = k.astype(queries.dtype), v.astype(queries.dtype)
+            return mx.fast.scaled_dot_product_attention(queries, k, v, scale=scale, mask=mask, sinks=sinks)
         if self.k_bits == 16 and self.v_bits == 16:
             k_full = self.k_q[:, :, : self.offset].astype(queries.dtype)
             v_full = self.v_q[:, :, : self.offset].astype(queries.dtype)
             return mx.fast.scaled_dot_product_attention(queries, k_full, v_full, scale=scale, mask=mask, sinks=sinks)
+        if self.pending:
+            return self._attend_tail(queries, scale=scale, mask=mask, sinks=sinks)
         if sinks is not None or (mask is not None and not isinstance(mask, str)):
             # Non-standard array masks (e.g. arbitrary padding or sinks): dequantize to exact reference
             k_full = dequantize_unpack_affine(
@@ -897,14 +1113,25 @@ class FusedAffineKVCache(_FusedCacheBase):
 
     @property
     def nbytes(self) -> int:
-        if self.k_q is None:
+        if not self.converted:
+            return sum(a.nbytes for a in (self.k_exact, self.v_exact) if a is not None)
+        arrs = [a for a in (self.k_q, self.v_q, self.k_scales, self.k_biases,
+                            self.v_scales, self.v_biases, self.k_tail, self.v_tail) if a is not None]
+        return sum(a.nbytes for a in arrs)
+
+    def trim(self, n: int) -> int:
+        total = min(self.offset, max(0, int(n)))
+        if total == 0:
             return 0
-        arrs = [self.k_q, self.v_q]
-        if self.k_bits < 16 and self.k_scales is not None:
-            arrs.extend([self.k_scales, self.k_biases])
-        if self.v_bits < 16 and self.v_scales is not None:
-            arrs.extend([self.v_scales, self.v_biases])
-        return sum(a.nbytes for a in arrs if a is not None)
+        self.offset -= total
+        drop = total
+        if self.pending:
+            take = min(drop, self.pending)
+            self.pending -= take
+            drop -= take
+        if drop:
+            self.packed = max(0, self.packed - drop)
+        return total
 
     @property
     def meta_state(self):
@@ -913,39 +1140,76 @@ class FusedAffineKVCache(_FusedCacheBase):
             self.window_size, self._head_dim, self.sparse_v_thresh,
             getattr(self, "kernel_version", "v1"),
             int(bool(getattr(self, "fast_prefill", False))),
+            self.start, int(self.converted), self.packed, self.pending,
         )
 
     @meta_state.setter
     def meta_state(self, v):
-        if len(v) >= 9:
+        if len(v) >= 13:
+            (self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim,
+             self.sparse_v_thresh, kv_ver, fp, start, converted, packed, pending) = v[:13]
+            self.start, self.converted = int(start), bool(converted)
+            self.packed, self.pending = int(packed), int(pending)
+        elif len(v) >= 11:
+            (self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim,
+             self.sparse_v_thresh, kv_ver, fp, start, converted) = v[:11]
+            self.start, self.converted = int(start), bool(converted)
+            self.packed, self.pending = self.offset, 0
+        elif len(v) >= 9:
             self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh, kv_ver, fp = v[:9]
+            self.start, self.converted, self.packed, self.pending = 0, True, self.offset, 0
+        elif len(v) >= 8:
+            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh, kv_ver = v[:8]
+            self.start, self.converted, self.packed, self.pending = 0, True, self.offset, 0
+        else:
+            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh = v[:7]
+            self.start, self.converted, self.packed, self.pending = 0, True, self.offset, 0
+        if len(v) >= 9:
             self.kernel_version = str(kv_ver or "v1")
             self.fast_prefill = bool(fp)
         elif len(v) >= 8:
-            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh, kv_ver = v[:8]
             self.kernel_version = str(kv_ver or "v1")
             self.fast_prefill = (self.kernel_version == "v2")
         else:
-            self.offset, self.k_bits, self.v_bits, self.group_size, self.window_size, self._head_dim, self.sparse_v_thresh = v[:7]
             self.kernel_version = "v1"
             self.fast_prefill = False
 
     @property
     def state(self):
+        if not self.converted:
+            sl = slice(0, self.offset)
+            return (self.k_exact[:, :, sl], None, None, self.v_exact[:, :, sl], None, None, *self.meta_state)
         if self.k_q is None:
-            return (None, None, None, None, None, None, *self.meta_state)
-        sl = slice(0, self.offset)
+            kt = self.k_tail[:, :, : self.pending] if self.pending else None
+            vt = self.v_tail[:, :, : self.pending] if self.pending else None
+            return (None, None, None, None, None, None, kt, vt, *self.meta_state)
+        sl = slice(0, self.packed)
         ks = self.k_scales[:, :, sl] if self.k_bits < 16 else self.k_scales
         kb = self.k_biases[:, :, sl] if self.k_bits < 16 else self.k_biases
         vs = self.v_scales[:, :, sl] if self.v_bits < 16 else self.v_scales
         vb = self.v_biases[:, :, sl] if self.v_bits < 16 else self.v_biases
-        return (self.k_q[:, :, sl], ks, kb, self.v_q[:, :, sl], vs, vb, *self.meta_state)
+        kt = self.k_tail[:, :, : self.pending] if self.pending else None
+        vt = self.v_tail[:, :, : self.pending] if self.pending else None
+        return (self.k_q[:, :, sl], ks, kb, self.v_q[:, :, sl], vs, vb, kt, vt, *self.meta_state)
 
     @state.setter
     def state(self, v):
-        self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases = v[:6]
-        if len(v) >= 13:
-            self.meta_state = v[6:]
+        wide = len(v) >= 21          # 8 arrays + 13 meta fields
+        meta = v[8:] if wide else v[6:]
+        converted = bool(meta[10]) if len(meta) >= 11 else True
+        if not converted:
+            self.k_exact, self.v_exact = v[0], v[3]
+            self.k_q = self.k_scales = self.k_biases = None
+            self.v_q = self.v_scales = self.v_biases = None
+            self.k_tail = self.v_tail = None
+        elif wide:
+            (self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases,
+             self.k_tail, self.v_tail) = v[:8]
+            self.k_exact = self.v_exact = None
+        else:
+            self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases = v[:6]
+            self.k_exact = self.v_exact = self.k_tail = self.v_tail = None
+        self.meta_state = meta
 
 
 class FusedPolarKVCache(_FusedCacheBase):
@@ -1228,20 +1492,23 @@ def make_mlx_cache(fmt_id: str, model, layer_index: int, n_layers: int, settings
     group = int(s.get("group", 32) or 32)
 
     fast_prefill = s.get("fast_prefill", None)
+    start = int(s.get("start", 0) or 0)
 
     if is_boundary_layer(layer_index, n_layers, boundary) and fmt_id != "fused_k16v4":
         return FusedAffineKVCache(k_bits=16, v_bits=16, group_size=group, window_size=window, sparse_v_thresh=0.0)
 
     if fmt_id == "fused_k8v4":
-        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
+        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, start=start)
     if fmt_id == "fused_k8v4_v2":
-        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, kernel_version="v2", fast_prefill=(True if fast_prefill is None else bool(fast_prefill)))
+        return FusedAffineKVCache(k_bits=8, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, kernel_version="v2", fast_prefill=(True if fast_prefill is None else bool(fast_prefill)), start=start)
+    if fmt_id == "fused_k8v8":
+        return FusedAffineKVCache(k_bits=8, v_bits=8, group_size=group, window_size=window, sparse_v_thresh=sparse_v, kernel_version="v2", fast_prefill=(True if fast_prefill is None else bool(fast_prefill)), start=start)
     if fmt_id == "fused_k16v4":
-        return FusedAffineKVCache(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
+        return FusedAffineKVCache(k_bits=16, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, start=start)
     if fmt_id == "fused_int4":
-        return FusedAffineKVCache(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
+        return FusedAffineKVCache(k_bits=4, v_bits=4, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, start=start)
     if fmt_id == "fused_k8v2":
-        return FusedAffineKVCache(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill)
+        return FusedAffineKVCache(k_bits=8, v_bits=2, group_size=group, window_size=window, sparse_v_thresh=sparse_v, fast_prefill=fast_prefill, start=start)
     if fmt_id == "fused_polar4":
         return FusedPolarKVCache(bits=4, k_mode="polar", k_group=group, window_size=window, sparse_v_thresh=sparse_v)
     if fmt_id == "fused_k8_polar4":
