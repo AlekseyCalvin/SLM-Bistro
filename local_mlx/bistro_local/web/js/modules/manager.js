@@ -51,7 +51,7 @@ export function hardwarePanel(host, sc) {
       h('div', { class: 'p7-row' }, h('button', { class: 'b', onclick: async () => {
         try { const r = await request('/api/modules', { set: patch }); Object.assign(data, r); syncLegacy(r.values); for (const k of Object.keys(patch)) delete patch[k]; status.textContent = 'Saved · applied to idle execution, or on its next operation'; }
         catch (e) { error(e); }
-      } }, 'Save hardware'), h('button', { class: 'b quiet', onclick: () => UI.go('manager', 'Runtimes') }, 'Runtime maintenance…')), status);
+      } }, 'Save hardware'), h('button', { class: 'b quiet', 'data-note': 'manager.kernel-settings', onclick: () => UI.go('manager', 'Kernels') }, 'Kernel settings…'), h('button', { class: 'b quiet', onclick: () => UI.go('manager', 'Runtimes') }, 'Runtime maintenance…')), status);
     status.textContent = 'Capabilities measured by the layout process · settings apply to inference; training keeps its own memory governor';
   }, e => { status.textContent = e.message; error(e); });
 }
@@ -99,5 +99,103 @@ export function cachePanel(host, sc) {
     } }, 'Clear this cache'));
   } });
   host.append(controls, h('div', { class: 'p7-row' }, h('button', { class: 'b', onclick: async () => { try { await request('/api/modules', { set: patch }); toast({ text: 'Cache policy saved' }); refresh(); } catch (e) { error(e); } } }, 'Save cache policy'), h('button', { class: 'b quiet', onclick: refresh }, 'Refresh sizes')), content, status);
+  refresh();
+}
+
+const KERNEL_MASTER_NOTES = {
+  mac_triton_enabled: '**macOS Triton dispatch** turns on workspace Triton kernel dispatch when a compatible backend is active, falling back cleanly to PyTorch MPS or CPU ops otherwise. Saved immediately across host and worker processes. Source: Triton AppleGPU audit and fallback bridge.',
+  mlx_fast_enabled: '**MLX Metal kernels** is the master switch for the custom Metal kernels in mlx_fast (qmm, gqa, norm, mtp, chain). Turning it off forces standard ops across every path while preserving individual preferences. Source: bistro_local mlx_fast registry.',
+};
+
+export function kernelsPanel(host, sc) {
+  host.classList.add('p7-fill', 'p7-kernels');
+  let dead = false;
+  sc.add(() => { dead = true; });
+  const status = h('div', { class: 'p7-basis', role: 'status' });
+  const controls = h('div', { class: 'p7-grid' });
+  const content = h('div', { class: 'p7-content' });
+
+  const render = data => {
+    const info = data?.kernels;
+    if (!info) {
+      controls.replaceChildren();
+      content.replaceChildren();
+      status.textContent = 'Kernel inventory unavailable';
+      return;
+    }
+    const toggles = info.toggles || {};
+    const saveToggle = async (key, label, checked, inputEl, noteText) => {
+      inputEl.disabled = true;
+      try {
+        const res = await request('/api/modules', { set: { [key]: checked } });
+        if (dead) return;
+        render(res);
+        toast({ kind: 'ok', text: `${label} · ${checked ? 'on' : 'off'}` });
+      } catch (e) {
+        inputEl.checked = !checked;
+        inputEl.disabled = false;
+        if (noteText) status.textContent = noteText;
+        error(e);
+      }
+    };
+
+    const masterSwitch = (key, label, noteKey) => {
+      const input = h('input', { type: 'checkbox', checked: toggles[key] !== false || null, 'aria-label': label });
+      input.onchange = () => saveToggle(key, label, input.checked, input);
+      return field(label, input, KERNEL_MASTER_NOTES[key], noteKey);
+    };
+
+    controls.replaceChildren(
+      masterSwitch('mac_triton_enabled', 'macOS Triton dispatch', 'manager.macos-triton-build'),
+      masterSwitch('mlx_fast_enabled', 'MLX Metal kernels', 'manager.mlx-kernels'),
+    );
+
+    const rows = (info.rows || []).map(r => {
+      let toggleCell;
+      if (r.id === 'macos-triton') {
+        toggleCell = h('span', { class: 'p7-path' }, toggles.mac_triton_enabled !== false ? 'Above · on' : 'Above · off');
+      } else if (r.setting_key) {
+        const box = h('input', { type: 'checkbox', checked: r.enabled !== false || null, 'aria-label': `Enable ${r.name}` });
+        box.onchange = () => saveToggle(r.setting_key, r.name, box.checked, box);
+        toggleCell = box;
+      } else {
+        toggleCell = h('span', { class: 'p7-path' }, 'Readout');
+      }
+      return [
+        h('span', { class: 'f-n has-info', 'data-note': r.note_key || 'manager.kernels' }, r.name),
+        r.version || 'Unknown',
+        r.status || 'Unknown',
+        h('div', { class: 'p7-path' }, r.detail || ''),
+        toggleCell,
+      ];
+    });
+
+    content.replaceChildren(table(['Kernel', 'Version', 'Status', 'Detail', 'Toggle'], rows));
+    status.textContent = info.summary || 'Kernel status loaded';
+  };
+
+  const refresh = async () => {
+    status.textContent = 'Reading kernel status…';
+    try {
+      const data = await request('/api/modules', {});
+      if (dead) return;
+      syncLegacy(data.values || {});
+      render(data);
+    } catch (e) {
+      if (dead) return;
+      status.textContent = e.message;
+      error(e);
+    }
+  };
+
+  host.append(
+    controls,
+    h('div', { class: 'p7-row' },
+      h('button', { class: 'b quiet', 'data-note': 'manager.refresh-kernels', onclick: refresh }, 'Refresh status'),
+      h('button', { class: 'b quiet', 'data-note': 'manager.open-components', onclick: () => UI.go('manager', 'Components') }, 'Open Components…'),
+    ),
+    content,
+    status,
+  );
   refresh();
 }

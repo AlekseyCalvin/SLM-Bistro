@@ -1,0 +1,6 @@
+[general]
+name = "bistro_dory_ngpt_mlx"
+backends = ["metal"]
+
+[mlx-noarch]
+depends = ["mlx"]

@@ -17,9 +17,12 @@ from .. import paths, statefiles
 
 LOCK = threading.RLock()
 _LAST_APPLIED = None
+from ..kernels import mac_kernels
+
 DEFAULTS = dict(system_reserve_gb=2.0, mlx_memory_gb=0.0, mlx_wired='off', mlx_cache_mb=512,
                 mps_watermark=0.9, torch_threads=0, train_device='cpu', torch_device='cpu', preflight='fit',
-                kv_reuse=True, kv_persist=True, kv_hot_mb=256, kv_cold_gb=2.0)
+                kv_reuse=True, kv_persist=True, kv_hot_mb=256, kv_cold_gb=2.0,
+                **mac_kernels.TOGGLE_DEFAULTS)
 
 
 def version(name):
@@ -139,6 +142,7 @@ def apply_runtime_settings():
         reserve._p7 = floor._p7 = True
         headroom.spare_reserve, headroom.floor_bytes = reserve, floor
     headroom._CACHE['t'] = 0
+    mac_kernels.apply_settings(s)
     engine = sys.modules.get('bistro_local.mlx_engine')
     if engine is not None:
         ms = engine.MS
@@ -170,9 +174,11 @@ def runtime_command(command):
 
 def runtime_stats():
     engine = sys.modules.get('bistro_local.mlx_engine')
-    if engine is None: return {'kv_hot_bytes': 0, 'mlx_pool_bytes': 0, 'worker': True}
+    kernels = mac_kernels.worker_runtime_status()
+    if engine is None:
+        return {'kv_hot_bytes': 0, 'mlx_pool_bytes': 0, 'worker': True, 'kernels': kernels}
     from ..kv_tiers import KV
-    return dict(kv_hot_bytes=KV.hot_bytes(), mlx_pool_bytes=int(engine.mx.get_cache_memory()), worker=True)
+    return dict(kv_hot_bytes=KV.hot_bytes(), mlx_pool_bytes=int(engine.mx.get_cache_memory()), worker=True, kernels=kernels)
 
 
 def cache_paths():
@@ -205,7 +211,10 @@ def snapshot():
               'compile': ('Compile cache', 'Regenerated when compiled code is next needed'),
               'datasets': ('Dataset processing cache', 'Arrow/preprocessing scratch; original library datasets are separate')}
     caches = [dict(key=k, label=labels[k][0], path=str(p), bytes=allocated(p), policy=labels[k][1]) for k, p in cache_paths().items()]
-    return dict(values=values(), devices=devices(), runtimes=runtime_rows(), caches=caches, runtime=stats)
+    vals = values()
+    mac_kernels.apply_settings(vals)
+    kernels = mac_kernels.inventory(vals, stats.get('kernels'))
+    return dict(values=vals, devices=devices(), runtimes=runtime_rows(), caches=caches, runtime=stats, kernels=kernels)
 
 
 def clear_cache(key):
