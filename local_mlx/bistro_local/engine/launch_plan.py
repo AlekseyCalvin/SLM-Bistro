@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 from math import ceil
 from pathlib import Path
+import re
 import time
 
 from .. import headroom, kv_formats, paths, registration
@@ -69,6 +70,26 @@ def _module_bytes(module, group, value, layer_count, dtype):
         schedule = parse(value.removeprefix("mlx "))
         if schedule:
             return round(matrix * schedule[2] / 8) + extras
+    if value.startswith("mlx turbo") and group != "vision_audio" and not module.get("replicas"):
+        bits = int(value.removeprefix("mlx turbo"))
+        width = 1 << (max(1, inside) - 1).bit_length()      # the Hadamard transform pads each row
+        return (ceil(width * bits / 8) + 2) * outside + extras
+    if value.startswith(("mlx gptq", "mlx awq", "mlx dwq")) and group != "vision_audio" \
+            and not module.get("replicas"):
+        name = value.removeprefix("mlx ")
+        bits = int(re.search(r"\d", name)[0])
+        g = int((re.search(r"-g(\d+)", name) or [None, 64])[1])
+        if inside % g:
+            return stored
+        # GPTQ leaves embeddings and the head at its 6-bit fallback; AWQ/DWQ keep their own widths.
+        width = 6 if name.startswith("gptq") and group in ("embeddings", "per_layer_embeddings", "lm_head") else bits
+        return round(matrix * (width + 32 / g) / 8) + extras
+    if value in ("bnb_nf4", "bnb_fp4") and not module.get("replicas"):
+        return ceil(matrix * 0.55) + extras
+    if value in ("bnb_int8", "torchao_int8", "hqq_int8") and not module.get("replicas"):
+        return matrix + outside * 4 + extras
+    if value in ("torchao_int4", "hqq_int4") and not module.get("replicas"):
+        return ceil(matrix / 2) + ceil(matrix / 128) * 4 + extras
     if fmt and inside % fmt["group_size"] == 0:
         scales = 2 * dtype if fmt["mode"] == "affine" else 1
         return ceil(matrix * fmt["bits"] / 8) + (matrix // fmt["group_size"]) * scales + extras
@@ -121,14 +142,17 @@ def _facts(repo, revision, epoch):
 
 @lru_cache(maxsize=32)
 def _catalogue(repo, revision, backend, epoch):
-    from .host import _precision_choices
+    from ..quant_formats import choices
 
     model = _facts(repo, revision, epoch)
+    effective = "llama.cpp" if backend in kv_formats.GGUF else backend
+    project = None if backend in kv_formats.GGUF else weight_projection
     rows = []
-    for row in _precision_choices(model, "llama.cpp" if backend in kv_formats.GGUF else backend):
+    for row in choices(model, effective, project=project):
         value = row["value"]
-        estimate = weight_projection(model, value, backend) if backend not in kv_formats.GGUF and value != "custom" else {}
-        rows.append(dict(row, speed=None, size_bytes=estimate.get("bytes") or row["size_bytes"],
+        estimate = weight_projection(model, value, backend) if project and value != "custom" else {}
+        rows.append(dict(row, speed=row.get("speed") or None,
+                         size_bytes=estimate.get("bytes") or row["size_bytes"],
                          part_bytes=estimate.get("parts", {}), basis=estimate.get("basis") or row["source"]))
     return rows
 
@@ -595,13 +619,22 @@ def plan(repo, spec):
     weights = weight_projection(model, precision, backend)
     disk_bytes = _disk_weights(model, gguf)
     path = model["source_path"]
+    if precision.startswith("mlx turbo"):
+        # The codec shrinks the folder, not the model: loading decodes every matrix into float weights. Fit and the
+        # memory readout must use the float size; the catalogue row keeps the smaller stored size.
+        resident = weight_projection(model, "keep", backend)
+        weights = dict(resident, bytes=resident["bytes"],
+                       basis="TurboQuant codes rebuilt as float weights at load; RAM is the float size")
     if saved:
         path = saved["path"]
         disk_bytes = saved["size_bytes"]
-        stored = _facts(path, None, epoch)
-        weights = weight_projection(stored, "keep", backend)
-        weights["bytes"] = weights["bytes"] or disk_bytes
-        weights["basis"] = "Verified saved copy · stored tensor bytes"
+        if precision.startswith("mlx turbo"):
+            weights = dict(weights, basis=weights["basis"] + " · verified saved codebook")
+        else:
+            stored = _facts(path, None, epoch)
+            weights = weight_projection(stored, "keep", backend)
+            weights["bytes"] = weights["bytes"] or disk_bytes
+            weights["basis"] = "Verified saved copy · stored tensor bytes"
     elif backend in kv_formats.GGUF:
         entry = next((row for row in catalogue if row["value"] == precision), None)
         disk_bytes = _disk_weights(model, gguf) if gguf else entry["size_bytes"] if entry else disk_bytes

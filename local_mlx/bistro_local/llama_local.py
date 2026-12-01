@@ -483,6 +483,12 @@ def load(repo: str, quant_choice: str, gguf_file: str, rope_mode: str, rope_fact
     return b
 
 
+    # An explicit GGUF type from the deck is the type to convert to; setting it here also keeps gguf_type() from
+    # mapping it through the generic on-load names.
+    q = (quant_choice or "").upper()
+    from .quant_formats import GGUF_BPW
+    if not gguf_file and not os.path.isfile(repo) and q in GGUF_BPW:
+        L.LSET.gguf_quant = q
 def unload(why: str = "") -> str:
     running = LLAMA.running
     repo = LLAMA.repo
