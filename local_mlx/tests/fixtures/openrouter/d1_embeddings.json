@@ -1,0 +1,1 @@
+{"object":"list","model":"vendor/embed","data":[{"object":"embedding","index":0,"embedding":[3.0,4.0]},{"object":"embedding","index":1,"embedding":[0.0,2.0]}],"usage":{"prompt_tokens":7,"total_tokens":7,"cost":0.000001}}

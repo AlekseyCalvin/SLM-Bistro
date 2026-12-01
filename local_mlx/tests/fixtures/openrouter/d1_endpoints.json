@@ -1,0 +1,10 @@
+{
+  "data": {
+    "id": "vendor/chat:free",
+    "name": "Vendor Chat (Free)",
+    "endpoints": [
+      {"name":"vendor-cloud", "tag":"vendor-cloud/turbo", "provider_name":"Vendor Cloud", "context_length":131072, "max_prompt_tokens":120000, "max_completion_tokens":16384, "pricing":{"prompt":"0","completion":"0"}, "quantization":"fp16", "status":0, "uptime_last_30m":99.9, "latency_last_30m":180.5, "throughput_last_30m":85.2, "supported_parameters":["tools","structured_outputs","logprobs","reasoning"], "supports_implicit_caching":true},
+      {"name":"second-cloud", "tag":"second-cloud", "provider_name":"Second Cloud", "context_length":65536, "max_prompt_tokens":60000, "max_completion_tokens":8192, "pricing":{"prompt":"0","completion":"0"}, "quantization":"int8", "status":0, "uptime_last_30m":97.5, "latency_last_30m":240.0, "throughput_last_30m":62.0, "supported_parameters":["tools","reasoning"], "supports_implicit_caching":false}
+    ]
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "data": [
+    {
+      "id": "vendor/chat:free",
+      "name": "Vendor Chat (Free)",
+      "description": "A text and multimodal chat model for fixture tests.",
+      "created": 1795000000,
+      "context_length": 131072,
+      "max_completion_tokens": 16384,
+      "architecture": {"modality": "text+image+audio->text", "input_modalities": ["text", "image", "audio"], "output_modalities": ["text"], "tokenizer": "Other", "instruct_type": "instruct"},
+      "pricing": {"prompt": "0", "completion": "0", "input_cache_read": "0"},
+      "top_provider": {"context_length": 131072, "max_completion_tokens": 16384},
+      "per_request_limits": {"max_tokens": 16384},
+      "supported_parameters": ["tools", "structured_outputs", "logprobs", "reasoning"],
+      "default_parameters": {"temperature": 0.2},
+      "endpoints": ["/api/v1/chat/completions"]
+    },
+    {
+      "id": "vendor/embed",
+      "name": "Vendor Embed",
+      "description": "A text embedding model.",
+      "created": 1795000001,
+      "context_length": 8192,
+      "architecture": {"modality": "text->embeddings", "input_modalities": ["text"], "output_modalities": ["embeddings"]},
+      "pricing": {"prompt": "0.0000001", "completion": "0"},
+      "top_provider": {"context_length": 8192, "max_completion_tokens": 0},
+      "per_request_limits": null,
+      "supported_parameters": ["dimensions"],
+      "default_parameters": {},
+      "endpoints": ["/api/v1/embeddings"]
+    },
+    {
+      "id": "vendor/image",
+      "name": "Vendor Image",
+      "description": "A chat-style image generator.",
+      "created": 1795000002,
+      "context_length": 4096,
+      "architecture": {"modality": "text->image", "input_modalities": ["text"], "output_modalities": ["image"]},
+      "pricing": {"prompt": "0.000001", "completion": "0", "image": "0.02"},
+      "top_provider": {"context_length": 4096, "max_completion_tokens": 1024},
+      "per_request_limits": null,
+      "supported_parameters": ["modalities"],
+      "default_parameters": {},
+      "endpoints": ["/api/v1/chat/completions"]
+    },
+    {
+      "id": "vendor/video",
+      "name": "Vendor Video",
+      "description": "A request-priced video model with zero token prices.",
+      "created": 1795000003,
+      "context_length": 0,
+      "architecture": {"modality": "text->video", "input_modalities": ["text"], "output_modalities": ["video"]},
+      "pricing": {"prompt": "0", "completion": "0", "request": "0.4"},
+      "top_provider": {"context_length": 0, "max_completion_tokens": 0},
+      "per_request_limits": null,
+      "supported_parameters": [],
+      "default_parameters": {},
+      "endpoints": ["/api/v1/videos"]
+    }
+  ]
+}

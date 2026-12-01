@@ -1,0 +1,17 @@
+{
+  "data": {
+    "label": "sk-or-v1-test...abcd",
+    "is_management_key": false,
+    "is_provisioning_key": false,
+    "limit": 10.0,
+    "limit_remaining": 8.75,
+    "usage": 1.25,
+    "usage_daily": 0.25,
+    "is_free_tier": false,
+    "free_model_daily_requests": {
+      "used": 7,
+      "limit": 1000,
+      "remaining": 993
+    }
+  }
+}

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -145,7 +146,12 @@ def apply() -> None:
     for name, env in KEY_ENV.items():
         key = secret_get(name)
         if key:
-            os.environ.setdefault(env, key)
+            # An explicitly empty variable is still unset for sign-in purposes; otherwise a saved
+            # OpenRouter key would be hidden by `OPENROUTER_API_KEY=` in the launch environment.
+            if name == "openrouter" and not os.environ.get(env):
+                os.environ[env] = key
+            else:
+                os.environ.setdefault(env, key)
     threading.Thread(target=refresh_status, kwargs={"force": True}, daemon=True).start()
 
 
@@ -189,21 +195,67 @@ def set_key(name: str, value: str) -> None:
         else:
             os.environ.pop(env, None)
     if name == "openrouter":
-        OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, error=None, checked=0.0)
+        OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, free=None,
+                        free_used=None, free_limit=None, free_remaining=None, rate_limit=None, usage_daily=None, usage_weekly=None, usage_monthly=None, budgets=[], quota_error=None,
+                        error=None, checked=0.0)
         try:
-            from . import openrouter_free
+            from . import openrouter_free, progress
             openrouter_free.invalidate_cache()
+            progress.publish("openrouter", openrouter_free.status_payload())
         except Exception:
             pass
 
 
 def has_key(name: str) -> bool:
+    if name == "openrouter":
+        return bool(_openrouter_key())
     return bool(os.environ.get(KEY_ENV.get(name, ""), ""))
 
 
 # ------------------------------------------------------------------------------------------------ OpenRouter
 OR = "https://openrouter.ai"
-OR_STATE: dict = {"ok": False, "label": None, "usage": None, "limit": None, "remaining": None, "error": None, "checked": 0.0, "flow": None}
+OR_STATE: dict = {"ok": False, "label": None, "usage": None, "limit": None, "remaining": None, "free": None,
+                  "free_used": None, "free_limit": None, "free_remaining": None, "rate_limit": None,
+                  "usage_daily": None, "usage_weekly": None, "usage_monthly": None, "budgets": [], "quota_error": None,
+                  "error": None, "checked": 0.0, "flow": None}
+_OR_LOCK = threading.RLock()
+_OR_KEY_HASH = ""
+
+
+def _openrouter_key() -> str:
+    if "OPENROUTER_API_KEY" in os.environ:
+        return (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    try:
+        return (secret_get("openrouter") or "").strip()
+    except Exception:
+        return ""
+
+
+def _number(value):
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _count(value):
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def apply_openrouter_public_state(value: dict) -> None:
+    """Accept a worker's public quota receipt; never accept key material or arbitrary API fields."""
+    if not isinstance(value, dict):
+        return
+    allowed = {"ok", "label", "usage", "limit", "remaining", "free", "free_used", "free_limit",
+               "free_remaining", "rate_limit", "usage_daily", "usage_weekly", "usage_monthly", "budgets",
+               "quota_error", "error", "checked"}
+    with _OR_LOCK:
+        OR_STATE.update({k: value[k] for k in allowed if k in value})
+        if "valid" in value:
+            OR_STATE["ok"] = bool(value["valid"])
 
 
 def openrouter_redirect() -> str:
@@ -211,24 +263,69 @@ def openrouter_redirect() -> str:
     return f"http://localhost:{int(paths.settings().get('openrouter_oauth_port', 3000))}/openrouter"
 
 
-def openrouter_status(force: bool = False) -> dict:
-    """The saved key's label, usage and limit from OpenRouter (cached for 10 minutes)."""
-    key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not key:
-        OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, error=None, checked=time.time())
+def openrouter_status(force: bool = False, *, preserve_valid: bool = False) -> dict:
+    """Read `/api/v1/key`: credit usage plus the documented daily free-model request counter.
+
+    A post-generation quota refresh must not make a working key look signed out when the quota
+    endpoint has a transient failure. Authentication failures still invalidate it.
+    """
+    global _OR_KEY_HASH
+    key = _openrouter_key()
+    fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else ""
+    with _OR_LOCK:
+        if not key:
+            _OR_KEY_HASH = ""
+            OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, free=None,
+                            free_used=None, free_limit=None, free_remaining=None, rate_limit=None, usage_daily=None, usage_weekly=None, usage_monthly=None, budgets=[], quota_error=None,
+                            error=None, checked=time.time())
+            return OR_STATE
+        if fingerprint != _OR_KEY_HASH:
+            _OR_KEY_HASH = fingerprint
+            OR_STATE.update(ok=False, label=None, usage=None, limit=None, remaining=None, free=None,
+                            free_used=None, free_limit=None, free_remaining=None, rate_limit=None, usage_daily=None, usage_weekly=None, usage_monthly=None, budgets=[], quota_error=None,
+                            error=None, checked=0.0)
+        if not force and OR_STATE["checked"] and time.time() - OR_STATE["checked"] < 600:
+            return OR_STATE
+        OR_STATE.update(checked=time.time(), error=None, quota_error=None)
+        try:
+            req = urllib.request.Request(f"{OR}/api/v1/key", headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode()).get("data") or {}
+            daily = d.get("free_model_daily_requests") or {}
+            label = str(d.get("label") or "key")
+            if key and key in label:
+                label = "key"
+            OR_STATE.update(ok=True, label=label, usage=_number(d.get("usage")), limit=_number(d.get("limit")),
+                            remaining=_number(d.get("limit_remaining")), free=bool(d.get("is_free_tier")),
+                            usage_daily=_number(d.get("usage_daily")), usage_weekly=_number(d.get("usage_weekly")),
+                            usage_monthly=_number(d.get("usage_monthly")), rate_limit=d.get("rate_limit"),
+                            budgets=d.get("budgets") if isinstance(d.get("budgets"), list) else [],
+                            free_used=_count(daily.get("used")), free_limit=_count(daily.get("limit")),
+                            free_remaining=_count(daily.get("remaining")))
+        except urllib.error.HTTPError as e:
+            message = f"HTTP {e.code}: {str(e)[:120]}"
+            if e.code in (401, 403) or not preserve_valid:
+                OR_STATE.update(ok=False, label=None, error=message)
+            else:
+                OR_STATE.update(quota_error=message)
+        except Exception as e:
+            message = f"{type(e).__name__}: {str(e)[:120]}"
+            if preserve_valid and OR_STATE.get("ok"):
+                OR_STATE.update(quota_error=message)
+            else:
+                OR_STATE.update(ok=False, label=None, error=message)
         return OR_STATE
-    if not force and time.time() - OR_STATE["checked"] < 600:
-        return OR_STATE
-    OR_STATE.update(checked=time.time(), error=None, ok=False)
+
+
+def openrouter_refresh() -> dict:
+    """Refresh after one inference request and publish only the public receipt."""
+    state = openrouter_status(force=True, preserve_valid=True)
     try:
-        req = urllib.request.Request(f"{OR}/api/v1/key", headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            d = json.loads(r.read().decode()).get("data") or {}
-        OR_STATE.update(ok=True, label=d.get("label") or "key", usage=d.get("usage"), limit=d.get("limit"),
-                        remaining=d.get("limit_remaining"), free=d.get("is_free_tier"))
-    except Exception as e:
-        OR_STATE.update(ok=False, label=None, error=f"{type(e).__name__}: {str(e)[:120]}")
-    return OR_STATE
+        from . import openrouter_free, progress
+        progress.publish("openrouter", openrouter_free.status_payload())
+    except Exception:
+        pass
+    return state
 
 
 def openrouter_valid(force: bool = False) -> bool:
