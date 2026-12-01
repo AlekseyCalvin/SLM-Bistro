@@ -60,7 +60,15 @@ def validate(spec):
         rules = wsl.parse(spec['program'])
         missing = set(wsl.concepts_used(rules)) - set(defs)
         if missing: raise ValueError('Undefined concepts: ' + ', '.join(sorted(missing)))
-    if kind == 'merge' and not isinstance(spec.get('merge'), dict): raise ValueError('Choose a merge configuration')
+    if kind == 'merge':
+        merge = spec.get('merge')
+        if not isinstance(merge, dict): raise ValueError('Choose a merge configuration')
+        if merge.get('device', 'auto') not in ('auto', 'cpu', 'mps', 'cuda'):
+            raise ValueError('Device is auto, cpu, mps or cuda')
+        if merge.get('seed') is not None and type(merge['seed']) is not int:
+            raise ValueError('Seed must be a whole number')
+        if 'allow_crimes' in merge and type(merge['allow_crimes']) is not bool:
+            raise ValueError('Architecture mismatch must be true or false')
     if kind == 'agent':
         if not spec.get('goal_prompts') or not spec.get('goal') or not spec.get('llm'):
             raise ValueError('The agent needs a goal, comparison prompts and an LLM')

@@ -486,6 +486,8 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
     ("◉ ATHANOR · MERGE & WSP", [
         ("Goddard et al. 2024 · MergeKit", "merge methods, their parameters and per-layer gradients; run on local folders",
          AX + "2403.13257"),
+        ("arcee-ai/mergekit", "the method registry, per-method parameter contracts and MergeOptions used by ATHANOR",
+         "https://github.com/arcee-ai/mergekit"),
         ("Mysore · webWeightSpace", "the rule language (selectors, mix, scale, zero, noise, skip, zero-heads, steer, inject), "
          "steer as a rank-one edit of mlp.down_proj, inject as value-bias least squares", GH + "vishalmysore/webWeightSpace"),
         ("Singh et al. · interpretable weight-space programming (iWSP)", "an agent writes weights, scores them and revises; "
