@@ -18,6 +18,7 @@ import ctypes
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -78,9 +79,12 @@ def is_built() -> bool:
 
 
 # Claude, 2026-11-21, on this Mac (torch 2.16.0.dev20261109): importing the extension replaces torch's
-# scaled_dot_product_attention for the whole process, and its in-stream path calls MPSHooks::commitStream() off the MPS
-# stream's dispatch queue, which this torch asserts on (EXC_BREAKPOINT in dispatch_assert_queue). The first attention
-# call of any model then kills the process, so the extension loads only on an explicit opt-in until that is fixed.
+# scaled_dot_product_attention for the whole process. Its first in-stream version called
+# MPSHooks::commitStream() from the caller's thread, which this torch asserts on (EXC_BREAKPOINT in
+# dispatch_assert_queue) and killed the first attention call of any model, so it loaded only on an explicit
+# opt-in. The encoder now joins PyTorch's active MPS command buffer from the stream's own dispatch queue and
+# never commits off it (src/mps_utils.mm), so the default is the isolated probe: the extension loads wherever
+# that child check passes, and an update to Torch, macOS or the build re-runs it.
 OPT_IN = "BISTRO_UMFA"
 
 
@@ -121,23 +125,42 @@ def probe_safe(*, force: bool = False, timeout_s: float = 15.0, cache=None) -> d
     kc = cache if cache is not None else tuner.KernelCache()
     probe_code = (
         "import json, os, sys, torch\n"
+        "import torch.nn.functional as F\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
         "os.environ['BISTRO_UMFA'] = '1'\n"
-        "from bistro_local.kernels import mfa\n"
+        "def emit(**kw):\n"
+        "    print('__BISTRO_PROBE_JSON__:' + json.dumps(kw))\n"
         "if not (hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()):\n"
-        "    print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': False, 'reason': 'mps unavailable'}))\n"
-        "    raise SystemExit(0)\n"
+        "    emit(ok=False, reason='mps unavailable'); raise SystemExit(0)\n"
+        "torch.manual_seed(0)\n"
+        "d = torch.float16\n"
+        "def rnd(*s): return torch.randn(*s, device='mps', dtype=d)\n"
+        "q8, k2, v2 = rnd(1, 8, 1, 64), rnd(1, 2, 64, 64), rnd(1, 2, 64, 64)\n"
+        "qp, kp, vp = rnd(1, 8, 128, 64), rnd(1, 2, 128, 64), rnd(1, 2, 128, 64)\n"
+        "m = torch.zeros(1, 1, 128, 128, dtype=torch.bool, device='mps'); m[..., 112:] = True\n"
+        "cases = {\n"
+        "  'decode-gqa': (q8, k2, v2, dict(is_causal=False, enable_gqa=True)),\n"
+        "  'prefill-causal': (qp, kp, vp, dict(is_causal=True, enable_gqa=True)),\n"
+        "  'left-padded': (qp, kp, vp, dict(attn_mask=m, enable_gqa=True)),\n"
+        "}\n"
+        "ref = {name: F.scaled_dot_product_attention(*args[:3], **args[3]) for name, args in cases.items()}\n"
+        "torch.mps.synchronize()\n"
+        "from bistro_local.kernels import mfa\n"
         "ext = mfa._load_extension()\n"
         "if ext is None or not ext.is_metal_available():\n"
-        "    print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': False, 'reason': 'extension or metal unavailable'}))\n"
-        "    raise SystemExit(0)\n"
-        "q = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
-        "k = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
-        "v = torch.randn(1, 2, 16, 64, device='mps', dtype=torch.float16)\n"
-        "out = ext.metal_scaled_dot_product_attention(q, k, v, is_causal=True)\n"
-        "torch.mps.synchronize()\n"
-        "ok = bool(torch.isfinite(out).all().item())\n"
-        "print('__BISTRO_PROBE_JSON__:' + json.dumps({'ok': ok, 'reason': 'mps smoke passed' if ok else 'non-finite'}))\n"
+        "    emit(ok=False, reason='extension or metal unavailable'); raise SystemExit(0)\n"
+        "bad = {}\n"
+        "for name, (q, k, v, kw) in cases.items():\n"
+        "    out = ext.metal_scaled_dot_product_attention(q, k, v, **kw)\n"
+        "    torch.mps.synchronize()\n"
+        "    if not bool(torch.isfinite(out).all()):\n"
+        "        bad[name] = 'non-finite'; continue\n"
+        "    diff = (out.float() - ref[name].float()).abs()\n"
+        "    denom = ref[name].float().abs().mean().clamp_min(1e-6)\n"
+        "    rel, mx = float(diff.mean() / denom), float(diff.max())\n"
+        "    if rel > 0.01 or mx > 0.25:\n"
+        "        bad[name] = {'rel': round(rel, 5), 'max': round(mx, 4)}\n"
+        "emit(ok=not bad, reason='mps smoke passed' if not bad else 'parity failed', failed=bad)\n"
     )
     return tuner.run_capability_probe(
         "umfa_mps_sdpa",
@@ -149,14 +172,129 @@ def probe_safe(*, force: bool = False, timeout_s: float = 15.0, cache=None) -> d
     )
 
 
-def is_available() -> bool:
+def _cached_verdict() -> dict[str, Any] | None:
+    """The fingerprinted child-probe verdict for this Torch/OS/build, or None."""
+    if not is_built():
+        return None
+    from ..tuner import KernelCache
+
+    return KernelCache().load_probe("umfa_mps_sdpa", _probe_fingerprint())
+
+
+_PROBE_LOCK = threading.Lock()
+_PROBE_THREAD: threading.Thread | None = None
+_PROBE_STATE = "idle"        # idle | running | done
+_PROBE_LAST: dict[str, Any] | None = None
+_AVAILABLE: bool | None = None
+
+
+def probe_async(*, cache=None, delay_s: float = 1.0) -> dict[str, Any]:
+    """Start the isolated MPS check in a daemon thread, at most once per process.
+
+    The check runs in a child process (an off-queue MPS trap kills only that
+    child) and its verdict is cached under the Torch/OS/build fingerprint.
+    A model load never runs it: it reads the cached verdict and waits for the
+    next load if the check has not finished yet.
+    """
+    global _PROBE_THREAD, _PROBE_STATE
     import torch
 
-    mode = os.environ.get(OPT_IN, "")
+    if _AVAILABLE:
+        return {"state": "loaded", "verdict": _PROBE_LAST}
+    if os.environ.get(OPT_IN, "probe") not in ("probe", "1"):
+        return {"state": "disabled", "reason": f"{OPT_IN} disables Metal Flash Attention in this process"}
+    if not is_built():
+        return {"state": "missing", "reason": "UMFA extension is not built"}
+    if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        return {"state": "unavailable", "reason": "MPS is unavailable"}
+    with _PROBE_LOCK:
+        if _PROBE_THREAD is not None:
+            return {"state": "done" if _PROBE_STATE == "done" else "running", "verdict": _PROBE_LAST}
+        _PROBE_STATE = "running"
+
+        def run():
+            global _PROBE_STATE, _PROBE_LAST
+            try:
+                if delay_s:
+                    time.sleep(delay_s)
+                _PROBE_LAST = probe_safe(cache=cache)
+            except Exception as exc:   # the thread must never take the worker down
+                _PROBE_LAST = {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "cached": False}
+            finally:
+                _PROBE_STATE = "done"
+
+        _PROBE_THREAD = threading.Thread(target=run, daemon=True, name="bistro-umfa-probe")
+        _PROBE_THREAD.start()
+    return {"state": "started"}
+
+
+def probe_progress() -> dict[str, Any]:
+    """What the background check has done so far, without running anything."""
+    with _PROBE_LOCK:
+        thread, state, last = _PROBE_THREAD, _PROBE_STATE, _PROBE_LAST
+    return {"state": state, "running": bool(thread is not None and thread.is_alive()), "verdict": last}
+
+
+def probe_background_process(*, delay_s: float = 0.5) -> dict[str, Any]:
+    """Start the isolated check from the idle host, which must not import torch.
+
+    The child imports Torch, runs the same parity smoke test, and writes the
+    fingerprinted verdict; the worker reads it when it starts. A valid cached
+    verdict for this fingerprint means nothing is spawned.
+    """
+    if os.environ.get(OPT_IN, "probe") not in ("probe", "1"):
+        return {"state": "disabled", "reason": f"{OPT_IN} disables Metal Flash Attention in this process"}
+    if not is_built():
+        return {"state": "missing", "reason": "UMFA extension is not built"}
+    if _cached_verdict() is not None:
+        return {"state": "cached", "reason": "A verdict for this Torch/OS/build already exists"}
+    import subprocess
+
+    repo, local = str(REPO_ROOT), str(REPO_ROOT / "local_mlx")
+    code = (
+        "import sys, time\n"
+        f"sys.path[:0] = [{local!r}, {repo!r}]\n"
+        f"time.sleep({float(delay_s)})\n"
+        "from bistro_local.kernels import mfa\n"
+        "mfa.probe_safe()\n"
+    )
+    env = dict(os.environ)
+    parts = [p for p in (local, repo, env.get("PYTHONPATH", "")) if p]
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    subprocess.Popen([sys.executable, "-B", "-c", code], cwd=repo, env=env,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return {"state": "started"}
+
+
+def is_available() -> bool:
+    """Whether the umfa* attention implementations can run in this process.
+
+    Never runs the child probe: `probe` mode reads the cached verdict (started
+    at app start by `probe_async`), so a person's load or first token never
+    waits on it. `BISTRO_UMFA=1` is an explicit opt-in that skips the gate.
+    """
+    global _AVAILABLE
+    import torch
+
+    if _AVAILABLE is not None:
+        return _AVAILABLE
+    mode = os.environ.get(OPT_IN, "probe")
     if mode == "probe":
-        verdict = probe_safe()
+        verdict = _cached_verdict()
+        if verdict is None:
+            progress = probe_progress()
+            if progress["running"]:
+                # The background check owns the answer; do not cache a "no"
+                # that would outlive it in this process.
+                return False
+            _AVAILABLE = False
+            _note_once("probe-pending", "Metal Flash Attention is built; its isolated Metal check has not "
+                       "finished on this Torch build yet. The next model load uses it once the check passes.")
+            return False
         if not verdict.get("ok"):
-            _note_once("probe-fail", f"Metal Flash Attention disabled by isolated probe ({verdict.get('reason', 'failed')})")
+            _AVAILABLE = False
+            _note_once("probe-fail", f"Metal Flash Attention disabled by its isolated check ({verdict.get('reason', 'failed')})")
             return False
     elif mode != "1":
         if is_built():
@@ -169,9 +307,10 @@ def is_available() -> bool:
     if ext is None:
         return False
     try:
-        return bool(ext.is_metal_available())
+        _AVAILABLE = bool(ext.is_metal_available())
     except Exception:
-        return False
+        _AVAILABLE = False
+    return _AVAILABLE
 
 
 def status() -> dict[str, Any]:
@@ -190,7 +329,7 @@ def status() -> dict[str, Any]:
             metal_ok = bool(ext.is_metal_available())
         except Exception:
             metal_ok = False
-    mode = os.environ.get(OPT_IN, "")
+    mode = os.environ.get(OPT_IN, "probe")
     verdict = None
     if built and ext is None:
         from ..tuner import KernelCache
@@ -203,8 +342,22 @@ def status() -> dict[str, Any]:
         state, reason = "load_failed", load_error
     elif not built:
         state, reason = "missing", "The local Swift and PyTorch extension build is absent"
-    elif mode in ("1", "probe"):
-        state, reason = "not_loaded", "The extension is built and opt-in is set"
+    elif mode == "1":
+        state, reason = "not_loaded", "The extension is built and explicitly opted in"
+    elif mode == "probe":
+        progress = probe_progress()
+        if verdict and verdict.get("ok"):
+            state, reason = "ready", "Passed the isolated Metal check on this Torch build; it loads with the next model."
+        elif verdict and verdict.get("crashed") and verdict.get("signal") == "SIGTRAP":
+            state, reason = "unavailable", "Its attention override hit an MPS stream trap on this Torch build."
+        elif verdict and not verdict.get("timed_out"):
+            state, reason = "unavailable", "It failed its isolated Metal check on this Torch build."
+        elif verdict:
+            state, reason = "unavailable", "Its isolated Metal check timed out on this Torch build."
+        elif progress["running"]:
+            state, reason = "checking", "Its isolated Metal check is running in the background."
+        else:
+            state, reason = "pending", "Its isolated Metal check has not run yet on this Torch build."
     else:
         state, reason = "disabled", "Off by default. It hasn’t been checked on this Torch build."
         if verdict and verdict.get("ok"):
@@ -218,7 +371,10 @@ def status() -> dict[str, Any]:
     return {
         "label": "Metal Flash Attention",
         "state": state, "reason": reason,
+        "mode": mode,
+        "probe_state": probe_progress()["state"] if built and ext is None else None,
         "probe_detail": f"{verdict['fingerprint']} · {verdict.get('reason', '')}" if verdict else None,
+        "probe_ok": bool(verdict.get("ok")) if verdict else None,
         "built": built,
         "loaded": ext is not None,
         "metal_available": metal_ok,
@@ -259,7 +415,10 @@ def _call_umfa(
     ext = _load_extension()
     if ext is None:
         raise RuntimeError(f"UMFA extension not loaded: {_LOAD_ERROR}")
-    torch.mps.synchronize()
+    # No host sync on entry: the encode below joins PyTorch's active MPS
+    # command buffer, so it is ordered after every producer op already on the
+    # stream. `torch.mps.synchronize()` here made each attention call wait for
+    # the whole pipeline.
     q = query.contiguous()
     k = key.contiguous()
     v = value.contiguous()
@@ -281,7 +440,7 @@ def _call_umfa(
             q, k, v, attn_mask=mask, dropout_p=float(dropout_p),
             is_causal=bool(is_causal), scale=scale, enable_gqa=gqa,
         )
-    if not torch.isfinite(out).all():
+    if os.environ.get("BISTRO_UMFA_NAN_CHECK") == "1" and not torch.isfinite(out).all():
         raise RuntimeError("UMFA returned non-finite output")
     return out
 
