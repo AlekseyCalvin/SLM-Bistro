@@ -17,7 +17,7 @@ from pathlib import Path
 LOCAL = Path(__file__).resolve().parents[1]
 NOTES = LOCAL / 'bistro_local' / 'notes'
 OUTPUT = LOCAL / 'bistro_local' / 'web' / 'notes.json'
-MODULES = ('atelier', 'bistro', 'manager', 'nla', 'sae', 'manifolds', 'salon', 'frame')
+MODULES = ('atelier', 'bistro', 'manager', 'nla', 'sae', 'manifolds', 'salon', 'athanor', 'frame')
 
 
 def slug(label: str) -> str:
