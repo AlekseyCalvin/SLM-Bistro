@@ -1,5 +1,6 @@
 // Boot: schema → store → frame → the open module. Only the open module is in the page; switching disposes the last.
 import { S, index, indexContainers, startTimers, run, trigger, set, get, type, h, api, store, esc } from './core.js';
+import './map.js';   // 3-D maps and the data-nx-send bridge for the interpretability instruments
 import { UI, NATIVE, initTips, toast, mountFrame, selectTab, drawBars, mountModule, resultStage, openDialog, closeDialog, busy, closePop, applyView, VIEW, fitRail, attachSplitters, confirmAction } from './ui.js';
 import { chatStage, CHAT } from './chat.js';
 import { inShell, oldShell } from './native.js';

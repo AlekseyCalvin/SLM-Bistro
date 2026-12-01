@@ -71,6 +71,9 @@ from bistro.ui.trainer_tab import build_trainer_tab  # noqa: E402
 from bistro_local import cpu_quant  # noqa: E402
 from bistro_local.dual import DEFAULT_MODE, DUAL, GPU_MODE, LOAD_MODES, torch_stream_response  # noqa: E402
 from bistro_local.sources_local import LOCAL_SOURCES  # noqa: E402
+from bistro_local import interp_compat  # noqa: E402
+
+interp_compat.install()
 
 if HAS_MLX:
     from bistro_local import mlx_chat
