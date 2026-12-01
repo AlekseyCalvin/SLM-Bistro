@@ -792,7 +792,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                     row = _json.loads(line)
                     yield row["event"], row["value"]
 
-            def disconnect(self):
+            def detach(self, *, save_caches=True):
                 self.closed = True
 
         fake_bundle = type("FakeBundle", (), {"model": model, "tokenizer": None, "offload": None, "dtype_str": "float32"})()
@@ -809,7 +809,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             revision: str = ""
             kernel_policy: str = "builtin"
 
-        def fake_load_model(spec):
+        def fake_load_model(spec, cancel):
             return {"loaded": True, "backend": spec.backend, "revision": "rev-fixture", "context": 512, "effective": {"backend": spec.backend}}
 
         fake_rpc_mod = types.ModuleType("bistro_local.engine.rpc")
@@ -935,7 +935,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
 
         fake_rpc_mod = types.ModuleType("bistro_local.engine.rpc")
         fake_rpc_mod.LoadSpec = AutoLoadSpec
-        fake_rpc_mod._load_model = lambda spec: {
+        fake_rpc_mod._load_model = lambda spec, cancel: {
             "loaded": True, "backend": spec.backend, "revision": "rev-restore",
             "context": 512, "effective": {"backend": spec.backend},
         }
@@ -978,7 +978,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                         raise remote_runtime.RpcError(row["value"])
                     yield row["event"], row["value"]
 
-            def disconnect(self):
+            def detach(self, *, save_caches=True):
                 self.closed = True
 
         with (
