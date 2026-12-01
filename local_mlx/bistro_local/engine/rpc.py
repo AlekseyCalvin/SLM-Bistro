@@ -116,7 +116,8 @@ def _load_model(settings, cancelled=None):
         raise RpcError("Unknown kernel policy", "Choose Built-in or Measure kernels in Setup.")
     if settings.backend.startswith("remote:"):
         from . import remote_runtime
-        with serve.LOCK, _load_lock():
+        # Remote GPU loads do not touch the local Mac Metal GPU; only serve.LOCK is needed.
+        with serve.LOCK:
             progress.stage("setup", detail="Connect to the selected compute session")
             current = dual.DUAL.remote_inference
             if current and current.receipt["spec"] == asdict(settings):
