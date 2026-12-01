@@ -59,6 +59,13 @@ def run(s: dict, job: Path) -> None:
         except (OSError, ValueError):
             native = False
     if native:
+        from . import tasks as T
+        gen_only = [e["task"] for e in s["tasks"]
+                    if (T.all_tasks().get(e["task"], {}).get("output_type") or "generate_until") != "generate_until"]
+        if gen_only:
+            raise ValueError(
+                f"{s['model']} runs on the mlx-vlm runtime, which serves generation but not token log-likelihoods; "
+                f"{', '.join(gen_only)} needs a likelihood or multiple-choice score. Choose a generate task or a PyTorch target.")
         from .engines import NativeEngine
         eng = NativeEngine(s["model"], s.get("adapter") or "", int(s.get("seed", 1234)), s.get("quant") or "none",
                            s.get("kv"), os.environ.get("HF_TOKEN") or None, log=lambda t: emit("log", text=t))

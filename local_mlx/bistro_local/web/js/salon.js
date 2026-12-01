@@ -18,6 +18,17 @@ const NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eigh
 const f3 = v => (v == null || Number.isNaN(+v) ? '—' : (+v).toFixed(3));
 const when = id => { const m = String(id).match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/); return m ? `${m[3]}.${m[2]} ${m[4]}:${m[5]}` : ''; };
 const clean = s => String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
+const METRIC_TIP = {
+  'acc': 'Fraction of rows answered correctly',
+  'acc_norm': 'Accuracy after normalizing each option by its length (characters)',
+  'exact_match': 'Fraction of generated answers exactly matching the reference after the task filter',
+  'contains': 'Fraction whose answer contains the reference text',
+  'regex': 'Fraction whose answer matches the task pattern',
+  'number': 'Fraction whose last number equals the reference',
+  'metre': 'Fraction of scanned lines matching the asked metre and foot count',
+  'll': 'Mean continuation log-likelihood',
+};
+const metricTip = m => METRIC_TIP[m] || `The task's ${m} metric, as defined in its metric_list`;
 
 // ── shared state, kept for the life of the page ───────────────────────────────────────────────────────────────────
 export const PRE = signal(null);   // { job, model, path, step }: set by ATELIER's "Evaluate…"
@@ -68,7 +79,8 @@ const FIELDS = [
               ['TurboQuant K8 · V3', 'turboquant:8:3:0'], ['LFM3 800h rule (quality check)', 'kv800:2:1:0']],
     info: 'Attention cache compression for long answers (MLX). Keys keep more bits than values: softmax amplifies key error, values are averaged.' },
   { key: 'seed', label: 'Seed', type: 'number', default: 1234, stage: 'options', min: 0, step: 1, info: 'Fixes the sample of rows and the few-shot examples' },
-  { key: 'name', label: 'Run name', type: 'text', default: '', stage: 'options', wide: true, placeholder: 'optional', info: 'Blank names the run after the model and tasks' },
+  { key: 'name', label: 'Run name', type: 'text', default: '', stage: 'options', wide: true, placeholder: 'optional',
+    note_key: 'salon.run-name', info: 'Blank names the run after the model and tasks' },
 ];
 
 // training runs and their checkpoints (for the adapter choices)
@@ -262,15 +274,18 @@ export function mountSalon() {
   };
   const tasksPane = el('div', { class: 'at-stagebody p7-tasks' },
     el('div', { class: 'at-row' },
-      el('button', { class: 'b sm open', 'data-tip': 'Pull a task by name from the lm-evaluation-harness repository', onclick: fetchDialog }, 'Fetch…'),
+      el('button', { class: 'b sm open', 'data-tip': 'Pull a task by name from the lm-evaluation-harness repository, preview it, then add it to Mine', onclick: fetchDialog }, 'Fetch…'),
       el('button', { class: 'b sm open', 'data-tip': 'Define a task of your own: dataset, prompt, target, scorer', onclick: () => editTask('') }, 'New task…'),
       el('span', { class: 'p7-task-model' }, () => P.get('model') || menuModel() || 'Choose a model from the Menu'),
       el('button', { class: 'b sm run', '.disabled': () => starting.value || !(P.get('tasks') || []).length,
-        onclick: start }, 'Evaluate')),
+        'data-tip': 'Start this evaluation; it queues behind any running training or evaluation', onclick: start }, 'Evaluate')),
     el('div', { class: 'p7-task-split' },
       el('div', { class: 'p7-content' },
         el('table', { class: 'p7-table p7-task-table' },
-          el('thead', null, el('tr', null, ['Select', 'Task', 'Method', 'Dataset', 'Metrics', 'Shots', ''].map(x => el('th', null, x)))),
+          el('thead', null, el('tr', null, [['Select', 'Tick to add this task to the selected rows'], ['Task', 'The task id as the scorer and results record it'],
+            ['Method', 'How answers are scored: generation, multiple-choice likelihood or likelihood of a target'],
+            ['Dataset', 'The Hub dataset and configuration the rows come from'], ['Metrics', 'The task\'s metric names'], ['Shots', 'Worked examples included in each prompt'], ['', '']]
+            .map(([x, tip]) => el('th', { 'data-tip': tip || null }, x)))),
           each(groups, g => g.name, (g, i, item) => el('tbody', null,
             el('tr', { class: 'p7-task-group' }, el('th', { colspan: 7 }, () => item.value.name)),
             each(() => item.value.tasks, t => t.task, (t, j, ti) => taskRow(ti))))),
@@ -308,7 +323,7 @@ export function mountSalon() {
   }
 
   const EDIT = [
-    { key: 'task', label: 'Name', type: 'text', default: '', stage: 'e', info: 'The task id: letters, digits, `_`, `-` and `.`' },
+    { key: 'task', label: 'Name', type: 'text', default: '', stage: 'e', note_key: 'salon.task-name', info: 'The task id: letters, digits, `_`, `-` and `.`' },
     { key: 'dataset', label: 'Dataset', type: 'dataset', default: '', stage: 'e', wide: true, placeholder: 'org/dataset, or a local .jsonl / .json / .csv / .parquet file',
       info: 'A Hub dataset id, or a file on this computer (one row per line for .jsonl)' },
     { key: 'dataset_name', label: 'Config', type: 'text', default: '', stage: 'e', info: 'The dataset\'s configuration name, if it has several' },
@@ -417,7 +432,7 @@ export function mountSalon() {
     catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
   };
   const versePane = el('div', { class: 'at-stagebody' }, V.view('v'),
-    el('div', { class: 'at-row' }, el('button', { class: 'b sm', onclick: scan }, 'Scan')),
+    el('div', { class: 'at-row' }, el('button', { class: 'b sm', 'data-tip': 'Scan the lines with Calliope-ts; nothing is sent to a model', onclick: scan }, 'Scan')),
     () => scanned.value ? el('div', { class: 'sl-scan' }, scanned.value.share != null ? el('div', { class: 'at-muted' }, `${Math.round(scanned.value.share * 100)}% of lines match`) : null,
       ...scanned.value.lines.map(l => scanLine(l))) : null);
 
@@ -445,7 +460,10 @@ export function mountSalon() {
         el('span', { class: 'at-tag', 'data-tip': tr.total_rows ? `${tr.n} of ${tr.total_rows} rows of ${tr.split}` : '' }, `${tr.n}${tr.total_rows ? ' / ' + tr.total_rows : ''} rows`),
         tr.num_fewshot ? el('span', { class: 'at-tag' }, `${tr.num_fewshot}-shot`) : null, tr.stopped ? el('span', { class: 'at-tag bad' }, 'stopped') : null,
         el('span', { class: 'at-job-t' }, `${tr.seconds} s`)),
-      el('div', { class: 'sl-m' }, ...Object.entries(tr.metrics).flatMap(([m, v]) => [el('span', null, m), el('b', null, `${f3(v.value)} ± ${f3(v.stderr)}`), el('i', null, `n ${v.n}`)])),
+      el('div', { class: 'sl-m' }, ...Object.entries(tr.metrics).flatMap(([m, v]) => [
+        el('span', { 'data-tip': metricTip(m) }, m),
+        el('b', { 'data-tip': 'Mean and standard error over the scored rows' }, `${f3(v.value)} ± ${f3(v.stderr)}`),
+        el('i', { 'data-tip': 'Scored rows in this reading' }, `n ${v.n}`)])),
       cal ? el('div', { class: 'sl-m', 'data-tip': 'Calibration of the answer probabilities' },
         ...[['ECE', cal.ece, cal.ece_stderr, 'Expected calibration error: lower is better'], ['margin', cal.margin, cal.margin_stderr, 'Mean probability gap between the top two options'], ['confidence', cal.confidence, null, 'Mean probability of the chosen option']]
           .flatMap(([k, v, se, tip]) => [el('span', { 'data-tip': tip }, k), el('b', null, se != null ? `${f3(v)} ± ${f3(se)}` : f3(v)), el('i', null, `n ${cal.n}`)])) : null,
@@ -453,7 +471,8 @@ export function mountSalon() {
         el('span', { 'data-tip': 'Share of depth after which it stays ahead' }, 'depth · settled'), el('b', null, `${f3(dep.settled)} ± ${f3(dep.settled_stderr)}`), el('i', null, ''),
         el('span', { 'data-tip': 'Rows the final layer answers correctly' }, 'resolved'), el('b', null, f3(dep.resolved)), el('i', null, `n ${dep.n}`)) : null,
       dep && dep.layer_acc ? el('div', { html: depthChart(dep) }) : null,
-      el('button', { class: 'b sm ghost sl-open', type: 'button', onclick: loadItems }, () => (open.value ? 'Hide samples' : 'Samples')),
+      el('button', { class: 'b sm ghost sl-open', type: 'button', 'data-tip': 'Read the rows kept in full for this task: prompt, output, reference and score',
+        onclick: loadItems }, () => (open.value ? 'Hide samples' : 'Samples')),
       () => (open.value ? el('div', { class: 'sl-items' }, items.value ? (items.value.length ? items.value.map(it => itemView(it, scans.value[it.i])) : el('div', { class: 'at-muted' }, 'No samples kept')) : el('div', { class: 'at-muted' }, 'Reading…')) : null));
   };
   const itemView = (it, sc) => el('div', { class: 'at-sample sl-it' },
@@ -470,7 +489,8 @@ export function mountSalon() {
 
   const runView = el('div', { class: 'at-run' },
     el('div', { class: 'at-status' },
-      el('span', { class: () => 'at-state ' + (status.value?.state || '') }, () => status.value?.state || ''), el('b', null, () => status.value?.name || ''),
+      el('span', { class: () => 'at-state ' + (status.value?.state || ''), 'data-tip': 'State from the evaluation job\'s own event stream' }, () => status.value?.state || ''),
+      el('b', null, () => status.value?.name || ''),
       () => (progress().ph && live() ? el('span', { class: 'at-muted' }, clean(progress().ph.text)) : null),
       () => (progress().err ? el('div', { class: 'at-err at-wide' }, clean(progress().err.text)) : null)),
     () => (cur.value && (live() || progress().end) ? el('div', { class: 'sl-bar', 'data-tip': () => `${progress().done} of ${total()} tasks` }, el('i', { style: () => ({ width: Math.round(frac() * 100) + '%' }) })) : null),
@@ -478,7 +498,8 @@ export function mountSalon() {
     el('div', { class: 'sl-cards' }, each(() => Object.values(res.value?.tasks || {}), t => t.key, (t, i, item) => el('div', { class: 'sl-slot' }, () => taskCard(item.value, cur.value))),
       () => (!cur.value ? el('div', { class: 'at-muted' }, 'No evaluation run yet') : null)),
     el('div', { class: 'nx-pane-t' }, 'Runs'),
-    el('div', { class: 'at-jobs' }, each(evalRuns, r => r.id, (r, i, item) => el('button', { type: 'button', class: () => 'at-job sl-job' + (item.value.id === cur.value ? ' on' : ''), onclick: () => { cur.value = item.value.id; } },
+    el('div', { class: 'at-jobs' }, each(evalRuns, r => r.id, (r, i, item) => el('button', { type: 'button', class: () => 'at-job sl-job' + (item.value.id === cur.value ? ' on' : ''),
+      'data-tip': () => `Evaluation job ${item.value.id} · ${item.value.state}${item.value.name ? ' · ' + item.value.name : ''}`, onclick: () => { cur.value = item.value.id; } },
       el('span', { class: () => 'at-state ' + (item.value.state || '') }, () => item.value.state || '?'), el('span', { class: 'at-job-n' }, () => item.value.name || item.value.id), el('span', { class: 'at-job-t' }, () => when(item.value.id)))),
       () => (evalRuns().length ? null : el('div', { class: 'at-muted' }, 'No runs yet'))));
   const cell = (c, base) => {
