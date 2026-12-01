@@ -54,12 +54,37 @@ class Unsupported(ValueError):
     """An explicit mismatch between the request and vLLM's load contract."""
 
 
+def _parse_adapters(raw):
+    """Return (rows, merge) for remote/vLLM adapter specs without importing torch."""
+    if not raw:
+        return [], False
+    if isinstance(raw, dict):
+        merge = bool(raw.get("merge"))
+        items = ([raw] if "path" in raw or "repo" in raw else
+                 [raw[k] for k in sorted(raw) if isinstance(raw[k], dict)])
+    else:
+        merge = any(isinstance(item, dict) and item.get("merge") for item in raw)
+        items = list(raw)
+    rows = []
+    for item in items:
+        row = item if isinstance(item, dict) else {"path": item}
+        path = str(row.get("path") or row.get("repo") or "").strip()
+        if path:
+            rows.append(dict(path=path, w=float(row.get("weight", row.get("w", 1.0))),
+                             label=str(row.get("label") or path)))
+    return rows, merge
+
+
 def eligible(spec):
     kv = spec.kv
     spec_mode = str((spec.speculative or {}).get("mode") or "off").strip().lower()
+    adapters, merge = _parse_adapters(spec.adapters)
+    # vLLM natively runs a single positive-weight LoRA adapter (with exact alpha scaling);
+    # multi-adapter mixing, negative weights, and weight merging route cleanly to Transformers PEFT.
+    adapters_ok = (len(adapters) == 0) or (len(adapters) == 1 and not merge and adapters[0]["w"] > 0)
     return (spec.backend == "torch-cuda"
             and spec.precision in ("keep", "auto", "bf16", "fp16", "float16", "bfloat16", "fp8")
-            and not spec.compile and not spec.adapters and not spec.gguf_file and spec.kernel_policy == "builtin"
+            and not spec.compile and adapters_ok and not spec.gguf_file and spec.kernel_policy == "builtin"
             and spec.attention in ("auto", "sdpa", "faturing", "triton", "flash_attention_2", "flash_attention_3")
             and spec_mode in _VLLM_SPEC_MODES
             and not any(spec.offload.get(k) for k in ("enabled", "expert", "resident_layers"))
@@ -699,6 +724,45 @@ def _ornith_mtp(root):
 PUBLISHED_TRITON = ("AlekseyCalvin/bistro-vllm-triton", "b6e1b4907761cbacdd200feab45d6b4871f22c0e")
 
 
+def _prepare_vllm_lora(root, rows, out=None):
+    """Resolve a single Hub or uploaded local LoRA adapter for vLLM, applying exact alpha scaling if weight != 1."""
+    row = rows[0]
+    source, weight, label = row["path"], float(row["w"]), row["label"]
+    local_dir = Path(source)
+    if not local_dir.is_dir():
+        if out is not None:
+            _write(out, "activity", {"text": f"Downloading LoRA adapter {label} on the Compute machine", "stage": "download"})
+        from huggingface_hub import snapshot_download
+        local_dir = Path(snapshot_download(
+            source, allow_patterns=["*.json", "*.safetensors", "*.bin", "*.txt", "*.model"]))
+    cfg_path = local_dir / "adapter_config.json"
+    if not cfg_path.is_file():
+        raise Unsupported(f"Adapter {label} has no adapter_config.json")
+    acfg = json.loads(cfg_path.read_text())
+    peft_type = str(acfg.get("peft_type") or "LORA").upper()
+    if peft_type != "LORA" or acfg.get("use_dora"):
+        raise Unsupported(f"Adapter type {peft_type} uses the Transformers route")
+    rank = int(acfg.get("r") or 16)
+    max_rank = next((k for k in (8, 16, 32, 64, 128, 256) if k >= rank), 256)
+    lora_dir = local_dir
+    if abs(weight - 1.0) > 1e-4:
+        key = hashlib.sha256(f"{local_dir}:{weight:.6f}".encode()).hexdigest()[:16]
+        scaled_dir = root / "lora-scaled" / key
+        scaled_dir.mkdir(parents=True, exist_ok=True)
+        for item in local_dir.iterdir():
+            if item.name == "adapter_config.json":
+                continue
+            dst = scaled_dir / item.name
+            if not dst.exists():
+                dst.symlink_to(item.resolve())
+        scaled_cfg = dict(acfg)
+        base_alpha = float(acfg.get("lora_alpha", rank))
+        scaled_cfg["lora_alpha"] = base_alpha * weight
+        (scaled_dir / "adapter_config.json").write_text(json.dumps(scaled_cfg, indent=2))
+        lora_dir = scaled_dir
+    return dict(dir=str(lora_dir), rank=rank, max_rank=max_rank, weight=weight, label=label)
+
+
 def _triton_group_paths(group):
     children = json.loads(group.read_text())["child_paths"]
     if not isinstance(children, dict) or not children:
@@ -1077,6 +1141,13 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         os.environ["NUMBA_DEBUG_CACHE"] = "1"
     if any(os.environ.get(flag) for flag in (*_PLUGIN_FLAGS, _TRITON_AUDIT, _NGRAM_CACHE)):
         _plugin_entry(root)
+    lora_info = None
+    adapter_rows, _ = _parse_adapters(spec.adapters)
+    if adapter_rows:
+        lora_info = _prepare_vllm_lora(root, adapter_rows, out)
+        options["enable_lora"] = True
+        options["max_loras"] = 1
+        options["max_lora_rank"] = lora_info["max_rank"]
     frontend_started = time.monotonic()
     try:
         from vllm import ModelRegistry
@@ -1087,8 +1158,19 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
 
     if not set(cfg.get("architectures") or ()) & set(ModelRegistry.get_supported_archs()):
         raise Unsupported("vLLM does not register this checkpoint architecture")
-    args = AsyncEngineArgs(**options)
-    config = args.create_engine_config()
+    try:
+        args = AsyncEngineArgs(**options)
+        config = args.create_engine_config()
+    except ValueError as exc:
+        if lora_info and options.get("speculative_config"):
+            _write(out, "activity", {"text": f"Disabling speculative decoding with LoRA ({exc})", "stage": "setup"})
+            options.pop("speculative_config", None)
+            if not options.get("enforce_eager"):
+                options["compilation_config"]["cudagraph_capture_sizes"] = _batch_sizes(options.get("max_num_seqs", 8))
+            args = AsyncEngineArgs(**options)
+            config = args.create_engine_config()
+        else:
+            raise
     if config.model_config.runner_type != "generate":
         raise Unsupported("This vLLM model does not implement text generation")
     frontend_s = time.monotonic() - frontend_started
@@ -1134,12 +1216,21 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
                           rung=spec_rung, tokens=spec_opt.get("num_speculative_tokens"),
                           auto=str((spec.speculative or {}).get("mode") or "").strip().lower() == "auto")
                      if spec_opt else {"mode": "off", "rung": "off"})
+    lora_request = None
+    if lora_info:
+        from vllm.lora.request import LoRARequest
+        lora_request = LoRARequest("bistro-lora", 1, lora_info["dir"])
+    adapters_list = [lora_info["label"]] if lora_info else []
+    adapter_details = (dict(merged=False, method="vllm enable_lora",
+                            rows=[dict(path=lora_info["label"], w=lora_info["weight"], rank=lora_info["rank"])])
+                       if lora_info else {})
     execution = dict(engine="vllm", compile="off", attention=attn_label,
                      cuda_graph=graph_label, max_batch=options["max_num_seqs"],
                      quantization=quant, kv_cache_dtype=kv_scheme, prefix_cache=kv["reuse"],
                      speculative=spec_reported,
-                     adapters=[], unavailable=({"media": "This route loads the text decoder for chat."}
-                                               if options.get("language_model_only") else {}),
+                     adapters=adapters_list, adapter_details=adapter_details,
+                     unavailable=({"media": "This route loads the text decoder for chat."}
+                                  if options.get("language_model_only") else {}),
                      vllm=dict(revision=runtime, quantization=quant, download_done_s=transfer["end"] - started,
                                linear_backend_per_quant=kernel_routes, faturing=faturing_active,
                                setup_s=setup_s, engine_start_s=time.perf_counter() - ready,
@@ -1151,13 +1242,15 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
                                prefix_cache=kv["reuse"], chunked_prefill=True, triton_cache=cache,
                                environment=environment))
     dtype = str(activation).removeprefix("torch.")
-    return engine, tokenizer, dict(loaded=True, backend="vllm-cuda", name=spec.repo.split("/")[-1],
-                                   repo=spec.repo, path=spec.repo, precision=dtype, dtype=dtype, quantization=quant,
-                                   context=context, kv=kv, memory={}, spec=row, execution=execution,
-                                   effective=dict(row, backend="vllm-cuda", context=context, precision=dtype,
-                                                  dtype=dtype, quantization=quant, kv=kv, compile=False,
-                                                  attention=attn_label, cuda_graphs=graph_label,
-                                                  max_batch=options["max_num_seqs"], speculative=spec_reported))
+    return engine, tokenizer, lora_request, dict(
+        loaded=True, backend="vllm-cuda", name=spec.repo.split("/")[-1],
+        repo=spec.repo, path=spec.repo, precision=dtype, dtype=dtype, quantization=quant,
+        context=context, kv=kv, memory={}, spec=row, execution=execution,
+        effective=dict(row, backend="vllm-cuda", context=context, precision=dtype,
+                       dtype=dtype, quantization=quant, kv=kv, compile=False,
+                       attention=attn_label, cuda_graphs=graph_label,
+                       max_batch=options["max_num_seqs"], speculative=spec_reported,
+                       adapters=adapters_list))
 
 
 def _settings_skipped(settings):
@@ -1165,12 +1258,32 @@ def _settings_skipped(settings):
 
     supported = {"max_new_tokens", "min_new_tokens", "temperature", "top_p", "top_k", "min_p",
                  "repetition_penalty", "presence_penalty", "frequency_penalty", "ignore_eos", "seed",
-                 "stop", "logit_bias", "banned_strings", "reasoning", "template_kwargs"}
+                 "stop", "logit_bias", "banned_strings", "reasoning", "template_kwargs", "constraint"}
     return {name: "This setting is unavailable on vLLM" for name, prior in asdict(GenSettings()).items()
             if name not in supported and getattr(settings, name) != prior}
 
 
-async def _generate(engine, tokenizer, context, data, cancel, out):
+def _structured_outputs(constraint):
+    if not constraint:
+        return None
+    try:
+        from vllm.sampling_params import StructuredOutputsParams
+        from ..structured import Spec
+        parsed = Spec.parse(constraint)
+        if parsed.kind == "json_schema" and parsed.schema:
+            return StructuredOutputsParams(json=parsed.schema)
+        if parsed.kind == "json":
+            return StructuredOutputsParams(json={"type": "object"})
+        if parsed.kind == "regex" and parsed.pattern:
+            return StructuredOutputsParams(regex=parsed.pattern)
+        if parsed.kind == "choices" and parsed.choices:
+            return StructuredOutputsParams(choice=list(parsed.choices))
+    except Exception:
+        return None
+    return None
+
+
+async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=None):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
     from .settings import GenSettings, normalize
@@ -1186,11 +1299,19 @@ async def _generate(engine, tokenizer, context, data, cancel, out):
     split = Splitter(fmt, data.get("tools"), prefill)
     _write(out, "prefill", {"tokens": len(ids)})
     kwargs = sampling_kwargs(settings, max_new, tokenizer)
+    constraint_skipped = None
+    if settings.constraint:
+        so = _structured_outputs(settings.constraint)
+        if so is not None:
+            kwargs["structured_outputs"] = so
+        else:
+            constraint_skipped = "This constraint type is unavailable on vLLM"
     params = SamplingParams(**kwargs, output_kind=RequestOutputKind.DELTA)
     request_id = uuid4().hex
     finished, finish, ttft, count = False, "stop", 0., 0
     stop_sequence = None
-    async with aclosing(engine.generate({"prompt_token_ids": ids}, params, request_id)) as stream:
+    gen_kwargs = {"lora_request": lora_request} if lora_request is not None else {}
+    async with aclosing(engine.generate({"prompt_token_ids": ids}, params, request_id, **gen_kwargs)) as stream:
         next_output = asyncio.create_task(anext(stream, None))
         try:
             while not finished and not cancel.exists():
@@ -1224,6 +1345,8 @@ async def _generate(engine, tokenizer, context, data, cancel, out):
     elapsed = time.perf_counter() - start
     finish = "cancelled" if cancel.exists() else "tool_calls" if split.calls else finish
     skipped = _settings_skipped(settings)
+    if constraint_skipped:
+        skipped["constraint"] = constraint_skipped
     effective = dict(asdict(settings), max_new_tokens=max_new)
     effective.update(temperature=kwargs["temperature"], top_p=kwargs["top_p"])
     effective.update(dict.fromkeys(skipped))
@@ -1417,7 +1540,7 @@ def main(root):
 
     with os.fdopen(os.dup(1), "w", encoding="utf-8") as out, asyncio.Runner() as runner:
         os.dup2(2, 1)
-        engine = tokenizer = receipt = study = None
+        engine = tokenizer = lora_request = receipt = study = None
         try:
             for line in sys.stdin:
                 row = json.loads(line)
@@ -1426,7 +1549,7 @@ def main(root):
                     result = None
                     if action == "load":
                         study = data.get("study")
-                        engine, tokenizer, receipt = runner.run(_load(data["spec"], study, root, out))
+                        engine, tokenizer, lora_request, receipt = runner.run(_load(data["spec"], study, root, out))
                         result = receipt
                     elif action == "tokens":
                         value = data["value"]
@@ -1435,7 +1558,7 @@ def main(root):
                     elif action == "generate":
                         if study and study.get("audit"):
                             _audit_mark(root, "chat_start")
-                        runner.run(_generate(engine, tokenizer, receipt["context"], data, cancel, out))
+                        runner.run(_generate(engine, tokenizer, receipt["context"], data, cancel, out, lora_request=lora_request))
                         if study and study.get("audit"):
                             _audit_mark(root, "chat_end")
                     elif action == "vllm_measure" and study:

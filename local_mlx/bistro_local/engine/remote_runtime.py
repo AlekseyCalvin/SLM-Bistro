@@ -5,7 +5,9 @@ from dataclasses import asdict, dataclass
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tarfile
@@ -19,8 +21,18 @@ from ..rpc import RpcError
 from . import compile_cache
 
 _PREFIX = "BISTRO_INFERENCE "
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _KEYS = frozenset(("load", "unload", "generate", "tokens", "vllm_measure", "vllm_parity", "vllm_cache_export",
                    "vllm_env_export", "compile_key", "compile_pack"))
+
+
+def _hf_token() -> str:
+    """Resolve the person's Hugging Face token in memory; never log, write to disk, or send to the page."""
+    try:
+        from .. import account
+        return (account.token_in_memory() or "").strip()
+    except Exception:
+        return os.environ.get("HF_TOKEN", "").strip()
 
 
 def _cache_archive(repo):
@@ -86,6 +98,8 @@ class Transport:
         self.compile_caches = {}
         self.compile_cache_exports = {}
         self.vllm_cache = None
+        self._log_cursor = 0
+        self._log_pending = b""
         self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
             from ..train.remote import _ssh_target
@@ -223,12 +237,26 @@ class Transport:
         finally:
             self.deadline = deadline
 
+    def _emit_worker_log(self, raw: bytes) -> None:
+        if not raw:
+            return
+        self._log_cursor += len(raw)
+        rows = (self._log_pending + raw).replace(b"\r", b"\n").split(b"\n")
+        self._log_pending = rows.pop()
+        for line in rows:
+            text = _ANSI.sub("", line.decode("utf-8", "replace")).strip()
+            if text:
+                progress.activity("remote", text[:240])
+
     def _events(self, prefix, cursor, watch):
-        # Short windows stream flushed batches via IOPub and leave a regular
-        # opportunity to deliver cancellation to the detached worker.
+        # Short windows stream flushed batches via IOPub and piggyback new worker log lines
+        # with zero extra round trips, leaving regular opportunities to deliver cancellation.
+        log_path = str(self.root / "log.txt")
         snippet = prefix + f"""import base64,json,time
 f=p/'events.jsonl'
+lf=Path({log_path!r})
 cursor={cursor}
+lcursor={self._log_cursor}
 end=time.monotonic()+{1.0 if watch else 0}
 while True:
     text=b''
@@ -237,9 +265,15 @@ while True:
             r.seek(cursor)
             text=r.read(64<<10)
     cursor+=len(text)
+    ltext=b''
+    if lf.is_file():
+        with lf.open('rb') as r:
+            r.seek(lcursor)
+            ltext=r.read(16<<10)
+    lcursor+=len(ltext)
     finished=(p/'finished').is_file() and (not f.is_file() or cursor>=f.stat().st_size)
-    if text or finished or not {watch!r}:
-        print({_PREFIX!r}+json.dumps([base64.b64encode(text).decode(),finished]),flush=True)
+    if text or ltext or finished or not {watch!r}:
+        print({_PREFIX!r}+json.dumps([base64.b64encode(text).decode(),finished,base64.b64encode(ltext).decode()]),flush=True)
     if finished or time.monotonic()>=end:
         break
     time.sleep(.04)
@@ -257,26 +291,34 @@ while True:
             while "\n" in pending:
                 line, pending = pending.split("\n", 1)
                 if line.startswith(_PREFIX):
-                    encoded, ended = json.loads(line[len(_PREFIX):])
-                    yield base64.b64decode(encoded), ended
+                    decoded = json.loads(line[len(_PREFIX):])
+                    encoded, ended = decoded[0], decoded[1]
+                    log_chunk = base64.b64decode(decoded[2]) if len(decoded) > 2 and decoded[2] else b""
+                    yield base64.b64decode(encoded), ended, log_chunk
 
     def boot(self, stop):
         prefix = f"from pathlib import Path\np=Path({str(self.root)!r})\n"
+        token = _hf_token()
+        want_token = bool(token)
         with tempfile.TemporaryDirectory(prefix="bistro-inference-package-") as temp:
             file = Path(temp) / "code.tgz"
             bundle_sha = _bundle(file)
             probe = self.poll(prefix + f"""import json, os
 ready = (p/'ready').is_file()
 sha = (p/'bundle.sha').read_text().strip() if (p/'bundle.sha').is_file() else ''
+has_token = (p/'has_token').is_file()
+log_size = (p/'log.txt').stat().st_size if (p/'log.txt').is_file() else 0
 alive = False
 try:
     os.kill(int((p/'launched').read_text()), 0); alive = True
 except (OSError, ValueError):
     alive = False
-print({_PREFIX!r} + json.dumps(dict(ready=ready, sha=sha, alive=alive)))
+print({_PREFIX!r} + json.dumps(dict(ready=ready, sha=sha, alive=alive, has_token=has_token, log_size=log_size)))
 """)
             state_row = next((json.loads(x[len(_PREFIX):]) for x in probe.splitlines() if x.startswith(_PREFIX)), {})
-            if state_row.get("ready") and state_row.get("alive") and state_row.get("sha") == bundle_sha:
+            token_ok = (not want_token) or bool(state_row.get("has_token"))
+            if state_row.get("ready") and state_row.get("alive") and state_row.get("sha") == bundle_sha and token_ok:
+                self._log_cursor = int(state_row.get("log_size") or 0)
                 return
             if state_row.get("alive") or state_row.get("ready"):
                 progress.activity("remote", "Updating the inference worker on the Compute machine")
@@ -287,7 +329,7 @@ try:
     time.sleep(.4)
 except (OSError, ValueError):
     pass
-for name in ('launched', 'ready', 'exit_status', 'bundle.sha'):
+for name in ('launched', 'ready', 'exit_status', 'bundle.sha', 'has_token'):
     (p/name).unlink(missing_ok=True)
 """)
             else:
@@ -309,20 +351,25 @@ exec python -B -m bistro_local.engine.remote_worker "$PWD" "$1"
 """
         # The wrapper records the setup's exit status, so a failed install or a worker that dies at import is
         # reported with its log at once instead of being waited on until the session deadline.
-        boot = prefix + f"""import subprocess
+        # HF_TOKEN is passed only via the detached worker's process env (never written to start.sh or logs).
+        token_env = f"env = dict(os.environ, HF_TOKEN={token!r})\n" if token else "env = dict(os.environ)\n"
+        token_mark = "(p/'has_token').write_text('1')\n" if token else "(p/'has_token').unlink(missing_ok=True)\n"
+        boot = prefix + f"""import os, subprocess
 if not (p/'launched').exists():
     (p/'start.sh').write_text({setup!r})
-    proc=subprocess.Popen(['bash','-c','bash start.sh "$0"; echo $? > exit_status',{str(self.deadline)!r}],
-                          cwd=p,stdin=subprocess.DEVNULL,stdout=(p/'log.txt').open('a'),
+    {token_env}    proc=subprocess.Popen(['bash','-c','bash start.sh "$0"; echo $? > exit_status',{str(self.deadline)!r}],
+                          cwd=p,env=env,stdin=subprocess.DEVNULL,stdout=(p/'log.txt').open('a'),
                           stderr=subprocess.STDOUT,start_new_session=True)
+    del env
     (p/'launched').write_text(str(proc.pid))
-"""
+    {token_mark}"""
         self.poll(boot)   # safe to repeat: the 'launched' marker starts the setup once
         state = prefix + PROBE + f"""import json, os
 tail=''
+log_size=0
 if (p/'log.txt').is_file():
     with (p/'log.txt').open('rb') as r:
-        r.seek(0,2); n=r.tell(); r.seek(max(0,n-6000)); tail=r.read().decode('utf-8','replace')
+        r.seek(0,2); log_size=r.tell(); r.seek(max(0,log_size-6000)); tail=r.read().decode('utf-8','replace')
 x=p/'exit_status'
 alive=None
 try:
@@ -330,7 +377,7 @@ try:
 except (OSError, ValueError):
     alive=False
 print({_PREFIX!r}+json.dumps(dict(ready=(p/'ready').is_file(),exit=x.read_text().strip() if x.is_file() else None,
-                                  tail=tail,alive=alive,machine=_machine(str(p)))))
+                                  tail=tail,log_size=log_size,alive=alive,machine=_machine(str(p)))))
 """
         shown, lines = None, []
         while not (stop and stop.wait(.75)):
@@ -343,6 +390,7 @@ print({_PREFIX!r}+json.dumps(dict(ready=(p/'ready').is_file(),exit=x.read_text()
             if row is None:
                 raise OSError("The Compute machine did not report the inference worker's state")
             if row["ready"]:
+                self._log_cursor = int(row.get("log_size") or 0)
                 return
             lines = [x.strip() for x in row["tail"].replace("\r", "\n").splitlines() if x.strip()]
             if row["exit"] is not None:
@@ -401,8 +449,10 @@ if not any((p/n).exists() for n in ('request.json','running.json','finished')):
                 watch = self.colab and name == "generate" and not cancelled
                 received = False
                 try:
-                    for data, remote_finished in self._events(prefix, cursor, watch):
-                        received = received or bool(data)
+                    for data, remote_finished, log_chunk in self._events(prefix, cursor, watch):
+                        if log_chunk:
+                            self._emit_worker_log(log_chunk)
+                        received = received or bool(data) or bool(log_chunk)
                         cursor += len(data)
                         rows = (pending + data).split(b"\n")
                         pending = rows.pop()
@@ -529,6 +579,58 @@ class RemoteBundle:
         return f"{self.repo_id} · {self.runtime}"
 
 
+def _stage_remote_adapters(transport, adapters, stop):
+    """Upload any local adapter folders to the VM and return a normalized remote adapters spec."""
+    from .execution import _adapter_rows
+
+    rows, method, merge = _adapter_rows(adapters)
+    if not rows:
+        return []
+    staged = {}
+    for idx, row in enumerate(rows):
+        source = row["path"]
+        local_dir = Path(source).expanduser()
+        if local_dir.is_dir():
+            files = sorted(p for p in local_dir.rglob("*") if p.is_file()
+                           and not any(part.startswith("._") or part == "__pycache__" for part in p.relative_to(local_dir).parts))
+            if not files:
+                raise RpcError(f"Adapter folder is empty: {source}", "Choose a valid LoRA/PEFT adapter folder.")
+            digest = hashlib.sha256()
+            for f in files:
+                rel = f.relative_to(local_dir).as_posix()
+                digest.update(rel.encode("utf-8") + b"\0" + str(f.stat().st_size).encode("ascii") + b"\0")
+                with f.open("rb") as stream:
+                    digest.update(stream.read(1 << 20))
+            sha = digest.hexdigest()[:16]
+            remote_dir = transport.root / "adapters" / sha
+            check = transport.poll(f"from pathlib import Path\nprint({_PREFIX!r}+str((Path({str(remote_dir)!r})/'adapter_config.json').is_file()))")
+            if _PREFIX + "True" not in check:
+                if stop is not None and stop.is_set():
+                    raise InterruptedError("Adapter upload cancelled")
+                progress.activity("remote", f"Uploading adapter {local_dir.name} to the Compute machine")
+                with tempfile.TemporaryDirectory(prefix="bistro-adapter-") as tmp:
+                    tgz = Path(tmp) / f"adapter-{sha}.tgz"
+                    with tarfile.open(tgz, "w:gz") as archive:
+                        for f in files:
+                            archive.add(f, f.relative_to(local_dir).as_posix(), recursive=False)
+                    transport.upload(tgz, name=f"adapter-{sha}.tgz")
+                transport.poll(f"""import tarfile
+from pathlib import Path
+dst = Path({str(remote_dir)!r})
+dst.mkdir(parents=True, exist_ok=True)
+arc = Path({str(transport.root / f'adapter-{sha}.tgz')!r})
+with tarfile.open(arc, 'r:gz') as tar:
+    tar.extractall(dst, filter='data')
+arc.unlink(missing_ok=True)
+""")
+            staged[str(idx)] = {"path": str(remote_dir), "weight": row["w"], "label": local_dir.name}
+        else:
+            staged[str(idx)] = {"path": source, "weight": row["w"], "label": source}
+    staged["merge"] = merge
+    staged["method"] = method
+    return staged
+
+
 def load(settings, stop, transport=None):
     sid = settings.backend.removeprefix("remote:")
     session = transport.session if transport is not None else compute_remote.acquire_for_inference(sid)
@@ -539,6 +641,9 @@ def load(settings, stop, transport=None):
         spec = asdict(settings)
         if Path(spec["repo"]).expanduser().is_absolute():
             raise RpcError("This Compute model needs a Hub checkpoint ID", "Choose a Hub model from the Menu.")
+        if spec.get("adapters"):
+            with compute_remote.colab_activity(session):
+                spec["adapters"] = _stage_remote_adapters(transport, spec["adapters"], stop)
         use_gguf = bool(settings.gguf_file or str(settings.repo).lower().endswith(".gguf"))
         spec["backend"] = (("llama.cpp-cuda" if session["device"] == "cuda" else "llama.cpp-cpu") if use_gguf
                            else "torch-cuda" if session["device"] == "cuda" else "torch-cpu")

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 from threading import Event
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -56,14 +57,47 @@ class VllmPolicyTests(unittest.TestCase):
     def test_ineligible_settings_keep_transformers(self):
         base = dict(repo="fixture/model", backend="torch-cuda")
         self.assertTrue(v.eligible(LoadSpec(**base)))
-        # Speculation auto / prompt lookup / mtp / eagle and FP8 weights/KV remain eligible for vLLM.
+        # Speculation auto / prompt lookup / mtp / eagle, single LoRA, and FP8 weights/KV remain eligible for vLLM.
         for ok_update in [{"speculative": {"mode": "auto"}}, {"speculative": {"mode": "prompt lookup"}},
                           {"speculative": {"mode": "mtp"}}, {"speculative": {"mode": "eagle", "repo": "x/eagle3"}},
-                          {"precision": "fp8"}, {"kv": {"format": "torch-fp8"}}, {"attention": "faturing"}]:
+                          {"precision": "fp8"}, {"kv": {"format": "torch-fp8"}}, {"attention": "faturing"},
+                          {"adapters": [{"path": "user/lora-adapter", "weight": 0.75}]}]:
             self.assertTrue(v.eligible(LoadSpec(**(base | ok_update))), ok_update)
-        for update in [{"adapters": ["foo"]}, {"kv": {"host_offload": True}}, {"compile": True},
+        for update in [{"adapters": [{"path": "a/one"}, {"path": "b/two"}]},
+                       {"adapters": {"0": {"path": "a/one"}, "merge": True}},
+                       {"kv": {"host_offload": True}}, {"compile": True},
                        {"kernel_policy": "auto"}, {"backend": "torch-cpu"}, {"precision": "quanto_int4"}]:
             self.assertFalse(v.eligible(LoadSpec(**(base | update))))
+
+    def test_vllm_lora_scaling_and_worker_log_stream_and_token_isolation(self):
+        from bistro_local.engine import remote_runtime
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ad = root / "my-lora"
+            ad.mkdir()
+            (ad / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 24, "lora_alpha": 48}))
+            (ad / "adapter_model.safetensors").write_bytes(b"stub")
+            info = v._prepare_vllm_lora(root, [{"path": str(ad), "w": 0.5, "label": "my-lora"}])
+            self.assertEqual(info["rank"], 24)
+            self.assertEqual(info["max_rank"], 32)
+            scaled_cfg = json.loads((Path(info["dir"]) / "adapter_config.json").read_text())
+            self.assertAlmostEqual(scaled_cfg["lora_alpha"], 24.0)
+            self.assertTrue((Path(info["dir"]) / "adapter_model.safetensors").exists())
+
+            # Non-LoRA PEFT raises Unsupported so it routes cleanly to Transformers.
+            dora = root / "dora"
+            dora.mkdir()
+            (dora / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "use_dora": True, "r": 8}))
+            with self.assertRaises(v.Unsupported):
+                v._prepare_vllm_lora(root, [{"path": str(dora), "w": 1.0, "label": "dora"}])
+
+            # Worker log lines piggyback into Activity cleanly without ANSI escapes.
+            t = remote_runtime.Transport(dict(id="logtest", provider="colab", resource="unused", deadline=time.time() + 60))
+            seen = []
+            with patch.object(remote_runtime.progress, "activity", side_effect=lambda kind, text: seen.append((kind, text))):
+                t._emit_worker_log(b"\x1b[32mINFO vLLM engine ready\x1b[0m\nsecond line\n")
+            self.assertEqual(seen, [("remote", "INFO vLLM engine ready"), ("remote", "second line")])
 
     def test_deck_speculative_fp8_kv_cuda_graphs_and_batching(self):
         # Auto speculation chooses ngram on standard models and mtp when checkpoint has MTP heads.
