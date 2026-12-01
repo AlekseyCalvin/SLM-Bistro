@@ -346,14 +346,15 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       else st.append(row('Format', note('kv.format'), formatList(kf, cur)));
       const c = cur === 'auto' ? ((K?.formats || []).find(f => !f.exact) || (K?.formats || [])[0])
         : (kf.choices || []).find(x => x.value === cur)?.cache_format;
-      if (c) st.append(h('div', { class: 'dk-fact dk-kvf has-info', 'data-tiph': c.label, 'data-tipmd': evidenceMd(c) },
+      if (c) st.append(h('div', { class: 'dk-fact dk-kvf has-info', 'data-tiph': c.label,
+        'data-note': cacheFormatNote(c.id), 'data-note-live': evidenceMd(c) },
         [cur === 'auto' ? c.label : '', c.exact ? 'exact' : /^K\s?\S/.test(c.label.replace(/^\w+ · /, '')) && cur === 'auto' ? '' : `K ${c.k_bits}-bit · V ${c.v_bits}-bit`, c.group > 1 && !c.exact ? 'group ' + c.group : '', evidenceLine(c)].filter(Boolean).join(' · ')));
-      if (c && !c.exact) {
+      if (c && !c.exact && c.id !== 'lfm3-kv800') {
         const kb = D.rows['kv.boundary_layers'], ks = D.rows['kv.start'], kg = D.rows['kv.group'];
         if (kb?.available) st.append(dial({ label: 'Protect edges', note: note('kv.boundary_layers'), min: 0, max: Math.max(kb.max || 4, 1), step: 1,
           value: +(val('kv.boundary_layers') ?? kb.default ?? 2), mark: kb.default, format: x => x ? x + ' + ' + x + ' layers' : 'none', onCommit: v => setv('kv.boundary_layers', v) }).el);
         // under Automatic the plan picks the conversion point (only when the exact cache would stop fitting)
-        if (ks?.available && !(cur === 'auto' && D.spec['kv.start'] == null)) st.append(dial({ label: 'Compress from', note: note('kv.start'), min: 0, max: Math.max(ks.max || maxc, 1), step: 1, scale: 'log', snap: [0, ...POW2.filter(x => x < maxc)],
+        if (ks?.available && c.id !== 'mlx-age-tiered' && !c.id.startsWith('mlx-turboquant-') && !(cur === 'auto' && D.spec['kv.start'] == null)) st.append(dial({ label: 'Compress from', note: note('kv.start'), min: 0, max: Math.max(ks.max || maxc, 1), step: 1, scale: 'log', snap: [0, ...POW2.filter(x => x < maxc)],
           value: +val('kv.start') || 0, neutral: 0, offLabel: 'first token', onCommit: v => setv('kv.start', v) }).el);
         if (kg?.available && c.group !== null) st.append(row('Group', note('kv.group'), seg({ cls: 'dk-mini', value: +val('kv.group') || 64,
           options: (kg.choices || []).map(x => ({ value: +x.value, label: x.label })), onPick: v => setv('kv.group', v) }).el));
@@ -370,7 +371,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       options: kd.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('kv.device_format', v) }).el));
     // Prompt prefix reuse is on by default; its switch lives with the other cache settings.
     const kw = D.rows['kv.window'];
-    if (kw?.available) st.append(dial({ label: 'Rotating window', note: note('kv.window'), min: 0, max: Math.max(kw.max || maxc, 1), step: 1, scale: 'log',
+    if (kw?.available && val('kv.format') !== 'lfm3-kv800') st.append(dial({ label: 'Rotating window', note: note('kv.window'), min: 0, max: Math.max(kw.max || maxc, 1), step: 1, scale: 'log',
       snap: [0, ...POW2.filter(x => x < maxc)], value: +val('kv.window') || 0, neutral: 0, offLabel: 'off', onCommit: v => setv('kv.window', v, true) }).el);
     if (K) st.append(...cacheStory(K));   // the readout after the controls it answers to
     if (D.ctx) { st.setAttribute('data-more-watched', ''); moreBelow(st); }   // a redraw after the plan answers
@@ -385,6 +386,16 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   // what the cache does as a talk grows: its growth per 1K tokens, the policy's steps and the projection (engine.plan)
   function cacheStory(K) {
     const pol = K.policy || {}, out = [];
+    const cacheChoice = K.compression;
+    if (cacheChoice?.reason) {
+      const series = cacheChoice.decode ? [cacheChoice] : cacheChoice.comparisons || [];
+      const measured = series.flatMap(arm => Object.entries(arm.decode || {}).map(([n, r]) =>
+        Number.isFinite(r?.compressed) && Number.isFinite(r?.exact)
+          ? fmt(Number(n)) + ' tokens · ' + fmtName(arm.format) + ' · ' +
+            r.compressed.toFixed(1) + ' tok/s vs ' + r.exact.toFixed(1) + ' exact' : '')).filter(Boolean).join('\n\n');
+      out.push(h('div', { class: 'dk-fact has-info', 'data-note': 'bistro.deck-cache-verdict', 'data-note-live': measured },
+        cacheChoice.reason));
+    }
     const gk = K.growth_k_bytes_per_1k, gv = K.growth_v_bytes_per_1k;
     if (gk != null || gv != null) out.push(h('div', { class: 'dk-kv has-info', 'data-tiph': 'Cache growth', 'data-tipmd': 'Bytes the cache adds for every 1,024 tokens of the talk, after its format, for this architecture' + (K.architecture ? ' (' + K.architecture + ')' : '') + '. ' + (K.basis || '') },
       '+' + bytes((gk || 0) + (gv || 0)) + ' per 1K tokens (K ' + bytes(gk || 0) + ' · V ' + bytes(gv || 0) + ')'));
@@ -394,6 +405,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         : sp.tokens > 1 ? 'exact until ' + at(sp.tokens - 1) + ', then the whole cache converts to ' + fmtName(sp.format)
         : fmtName(sp.format) + ' from the first token'; },
       format: sp => fmtName(sp.format) + ' cache',
+      age: sp => fmtName(sp.format) + ' ages older blocks from ' + at(sp.tokens),
+      kv800_window: sp => 'Two layers keep the first 4 and newest ' + at(sp.tokens - 4),
       disk: sp => 'older blocks move to disk from ' + at(sp.tokens),
       disk_capacity: sp => 'past ' + at(sp.tokens) + ' the disk tier needs more free space',
       host: () => 'cache pages kept in system memory beside the GPU',
@@ -452,12 +465,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const keys = row('Keys', note('kv.format'), ks), values = row('Values', note('kv.format'), vs);
     return now ? [keys, values] : [keys];
   }
+  function cacheFormatNote(id) {
+    if (id === 'lfm3-kv800') return 'bistro.kv-format-kv800';
+    if (id === 'mlx-age-tiered') return 'bistro.kv-format-age';
+    if (String(id).startsWith('mlx-turboquant-')) return 'bistro.kv-format-turbo';
+    return 'bistro.kv-cache-format';
+  }
   // the format list: grouped, since there are many (exact, affine pairs, rotated, fused kernels, server types)
   function formatList(r, cur) {
     const s = h('select', { class: 'in dk-sel', 'aria-label': r.label || 'Cache format' });
     const groups = new Map();
     const kind = c => { const f = c.cache_format || {}, t = c.value + ' ' + c.label;
-      return c.value === 'auto' ? 'Automatic' : f.exact ? 'Exact' : /^fused/i.test(c.value) ? 'Fused kernels'
+      return c.value === 'auto' ? 'Automatic' : f.exact ? 'Exact' : c.value === 'lfm3-kv800' ? 'LFM3' : c.value === 'mlx-age-tiered' ? 'Age-tiered' : /^fused/i.test(c.value) ? 'Fused kernels'
         : (f.server_types || []).length ? 'Keys ' + f.server_types[0] : /turbo|polar|qjl|velox|rot|hadamard|codebook/i.test(t) ? 'Rotated and codebook' : 'Integer groups'; };
     for (const c of r.choices || []) { const k = kind(c); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
     for (const [k, list] of groups) {

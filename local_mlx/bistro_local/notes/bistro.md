@@ -1650,7 +1650,8 @@ How the attention cache stores its keys $K$ and values $V$ as a talk grows. Ever
 
 $$\text{bytes per token} = L \cdot H_{kv} \cdot d \cdot (b_K + b_V)/8$$
 
-with $L$ layers, $H_{kv}$ key-value heads, head width $d$ and $b_K$, $b_V$ bits per element (plus one scale per group of values). **Automatic** keeps the cache exact while it fits in memory and converts it to 8-bit keys and values (half the bytes) only from the length where it would not. Both halves are measured: on Qwen2.5-0.5B with MLX, K8 / V8 differed from the exact cache by a KL of 0.0024 nats, and it decoded at 115 tok/s against 147 at 4K tokens. llama.cpp fixes its cache type at launch, so there Automatic chooses once, from the room beside the weights: f16 while the whole limit fits, then q8_0. On a GPU it stops there, because the fused attention kernel takes one type for both halves: with q8_0 keys and q4_0 values on Metal, prefill ran at 154 tok/s against 1,414 for q8_0 alone. On the CPU, q8_0 keys with q4_0 values is the third step. Keys never drop below 8 bits, because they set the attention scores: q4_0 keys picked the same top token as the f16 cache only 52% of the time on Qwen2.5-0.5B. **As computed** keeps every value exactly.
+Here $L$ counts layers, $H_{kv}$ key-value heads, $d$ is head width and $b_K$, $b_V$ are bits per element, plus one scale per group of values. **Automatic** looks for a paired decode measurement for this checkpoint, weight setup, runtime and machine. A compressed format earns the speed default when it is faster and both mean and worst-row divergence stay inside the Alignment limits. When exact fits and a compressed winner has no matching evidence, Automatic uses exact. If exact exceeds the memory budget, it chooses a smaller cache for capacity. llama.cpp chooses its storage types at load based on the space beside the weights.
+**As computed** keeps every value exact.
 
 - **Keys need more bits than values.** A key enters a dot product with every query, and its error is amplified by the softmax; a value's error is only averaged. Formats written K8 / V4 spend their bits where the error costs the most.
 - **Integer** formats (affine, Quanto, HQQ) store each group of values as small integers with one scale and offset; HQQ fits that scale and offset by optimisation rather than from the group's range. **Rotated and codebook** formats (TurboQuant, PolarQuant, Velox) first spread each vector's energy evenly with a random rotation, then quantize to a codebook, which keeps more accuracy at 2–4 bits. llama.cpp offers its own block types (`q8_0`, `q4_0` and others) for keys and values separately. **Fused** formats run attention directly on the compressed cache, so it never expands back to full width.
@@ -1659,6 +1660,42 @@ with $L$ layers, $H_{kv}$ key-value heads, head width $d$ and $b_K$, $b_V$ bits 
 
 Typical: Automatic; K8 / V4 or a rotated 4-bit format when a long talk must stay in memory.
 Source: KIVI (Liu et al. 2024, arXiv 2402.02750); TurboQuant (Zandieh et al. 2025, arXiv 2504.19874); PolarQuant (arXiv 2502.02617); QJL (arXiv 2406.03482); TheTom, turboquant_plus.
+
+### bistro.deck-cache-verdict
+
+Why Automatic chose the exact or compressed cache for this setup.
+
+A paired reading compares decode in tokens per second with the same model, weights, prefix and continuation. The cache must also keep token probabilities close to the exact run. The Alignment profile accepts mean KL up to 0.08 nats and worst-row KL up to 0.12 nats. A capacity choice appears when the exact cache needs more memory than this context has available. It can save memory and take longer per token. Expand the note to see the measured pairs when the current setup has them.
+
+Typical: exact at short contexts, with a compressed format where a paired run found a repeatable gain.
+Source: Bistro's Alignment profile and paired decode measurements.
+
+### bistro.kv-format-kv800
+
+Stores older attention state for the 1.7B LFM3 text model in 800 bytes per token across its growing layers.
+
+Four layers pack older keys at 2 bits before rotary position encoding and values at 1 bit after Hadamard rotation. A Metal decode kernel reads those codes and applies the position rotation as it scores each token. Two other layers retain the first four tokens and the newest 256. The original layout uses 12,288 bytes per token in its growing layers. This mode trades recall and token alignment for room. The upstream recovery adapter was trained with those same windows and bit widths.
+
+Typical: choose for context capacity and compare recall with As computed on your own passages.
+Source: riceharvest/lfm3-kv800 and the LFM3-1.7B-Base-KV800 model card.
+
+### bistro.kv-format-age
+
+Keeps every position and assigns fewer bits to older blocks.
+
+The newest 512 to 767 tokens stay at the model's compute precision. In 256-token blocks, older keys and values move to 4 bits, then to 2 bits as they pass the 4,096-token age boundary. The age bands save resident storage. Attention currently expands these bands, so peak memory also includes working arrays and decode can take longer than the fused formats. Try it where history can tolerate lower precision and compare distant recall against affine K8 / V4.
+
+Typical: manually choose for compact long-context storage.
+Source: VeloxQuant-MLX AgeTieredKV and KIVI, arXiv 2402.02750.
+
+### bistro.kv-format-turbo
+
+Rotates keys and values before storing them as 2-, 3-, or 4-bit codebook indices.
+
+Rotation spreads large coordinates across the head. Each vector keeps a scale and indices into a table of representative values. On supported head shapes the decode kernel reads the codes directly. Four bits keeps more detail, three bits sits between, and two bits uses the least memory and changes the most token probabilities. Compare with affine K8 / V4 when keys need more precision. Model size, head shape and context determine whether fewer bytes also means faster decode.
+
+Typical: start at 4 bits and check long-context recall before reducing precision further.
+Source: TurboQuant, arXiv 2504.19874, and the mlx-vlm compressed attention kernels.
 
 ### bistro.kv-boundary-layers
 

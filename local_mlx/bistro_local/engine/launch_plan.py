@@ -250,6 +250,61 @@ def adaptive_start(model, backend, dtype, kv, budget, context, source_tokens=0):
     return n
 
 
+def auto_cache(model, backend, dtype, kv, budget, context, repo="", revision="", source_tokens=0, precision="keep"):
+    """Choose the measured decode winner with an exact prefix where possible."""
+    if backend not in (*kv_formats.MLX, "torch-mps"):
+        return None
+    from dataclasses import replace
+    from .. import kv_verdicts
+
+    exact = kv_formats.FULL
+    exact_layout = layout(model, backend, dtype, replace(kv, format=exact.id, start=0), source_tokens)
+    exact_peak = exact_layout.peak(context)
+    exact_fits = exact_peak is None or budget is None or exact_peak <= budget
+    available = {f.id: f for f in kv_formats.formats(backend, model=model)}
+    rows = kv_verdicts.measurements(repo, revision, backend, precision, kv_formats.boundary_count(kv))
+    eligible = []
+    for fid, crossover, measured_to, row in kv_verdicts.winning_starts(rows):
+        fmt = available.get(fid)
+        if fmt is None or not crossover <= context <= measured_to or kv.window:
+            continue
+        start = row.get("start")
+        if not isinstance(start, int) or start < 0 or start > crossover:
+            continue
+        if start:
+            # Timing an always-compressed cache does not measure conversion
+            # or the exact-tail mix of a deferred schedule.
+            if not fmt.can_defer(backend) or start != crossover:
+                continue
+        elif crossover > 1:
+            # A fixed format must have measurements from the short-context
+            # range as it cannot defer until a later crossover.
+            continue
+        projected = layout(model, backend, dtype, replace(kv, format=fid, start=start), source_tokens)
+        peak = projected.peak(context)
+        if budget is not None and (peak is None or peak > budget):
+            continue
+        measured = row["decode"][str(max(int(n) for n in row["decode"] if n.isdecimal() and int(n) <= context))]
+        eligible.append((measured["compressed"] / measured["exact"], fmt, start, row))
+    if eligible:
+        _, fmt, start, row = max(eligible, key=lambda choice: choice[0])
+        return fmt, start, dict(row, mode="default",
+                                reason="Paired decode is faster and meets both alignment limits on this setup.")
+
+    if exact_fits:
+        reason = ("No measured compressed format wins throughout this context on this setup."
+                  if rows else "The exact cache fits. There is no paired decode measurement for this setup.")
+        return exact, 0, dict(mode="exact", source="measured" if rows else "fit",
+                              reason=reason, comparisons=list(rows.values()))
+    prefix = "mlx" if backend in kv_formats.MLX else "torch"
+    fallback = kv_formats.get(f"{prefix}-affine-k8-v8")
+    start = adaptive_start(model, backend, dtype, replace(kv, format=fallback.id, start=1),
+                           budget, context, source_tokens)
+    return fallback, start, dict(mode="context", source="fit", comparisons=list(rows.values()),
+                                 reason="The exact cache exceeds the memory budget. Affine K8/V8 saves memory "
+                                        "and may decode more slowly.")
+
+
 GGUF_AUTOMATIC = (("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"))
 
 
@@ -415,7 +470,13 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
             for f in ({geometry.selected.id: geometry.selected, "full": kv_formats.FULL}).values()
             if f.id in active_formats]
     steps = []
-    if geometry.start is not None and geometry.start <= context and geometry.selected.id in active_formats:
+    codec = geometry.selected.codec
+    if codec in ("age", "kv800"):
+        first = (kv_formats.KV800_BLOCK + kv_formats.KV800_LAG if codec == "kv800"
+                 else kv_formats.AGE_RECENT + kv_formats.AGE_BLOCK)
+        if first <= context:
+            steps.append(dict(kind="age", tokens=first, format=geometry.selected.id))
+    elif geometry.start is not None and geometry.start <= context and geometry.selected.id in active_formats:
         steps.append(dict(kind="compress" if not geometry.selected.exact else "format",
                           tokens=max(1, geometry.start), format=geometry.selected.id))
     if threshold is not None:
@@ -433,6 +494,8 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
         steps.append(dict(kind="resident_limit", tokens=resident_limit + 1))
     if geometry.declared_window and geometry.declared_window < context:
         steps.append(dict(kind="sliding", tokens=geometry.declared_window))
+    if codec == "kv800" and context > kv_formats.KV800_WINDOW:
+        steps.append(dict(kind="kv800_window", tokens=kv_formats.KV800_WINDOW))
     if geometry.requested_window:
         steps.append(dict(kind="rotate", tokens=geometry.requested_window))
     last = rows[-1]
@@ -441,7 +504,7 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
                   live_disk=live_disk, disk_at=threshold, host_offload=host_offload,
                   page_tokens=PAGE_TOKENS if live_disk else None,
                   startup_capacity_tokens=startup_tokens if backend in kv_formats.GGUF else None,
-                  prefix_reuse=bool(kv.reuse and backend != "mlx-vlm"),
+                  prefix_reuse=bool(kv.reuse and backend != "mlx-vlm" and codec not in ("age", "turbo-fused")),
                   prefix_disk_budget_bytes=int(kv.cold_gb * GIB), steps=sorted(steps, key=lambda x: x["tokens"]),
                   requested_window=geometry.requested_window or None, source_tokens=source_tokens)
     return dict(startup, context=context, formats=used, policy=policy, projection=rows,
@@ -603,6 +666,7 @@ def plan(repo, spec):
         memory["remote"] = remote
         memory["disk_free_bytes"] = remote["hardware"].get("disk_free_bytes")
     memory["budget_bytes"] = max(0, budget) if budget is not None else None
+    verdict = None
     if (backend in kv_formats.GGUF and str(kv_settings.format or "auto") == "auto"
             and memory["budget_bytes"] is not None and weights["bytes"] is not None):
         room = memory["budget_bytes"] - runtime - weights["bytes"]
@@ -610,14 +674,35 @@ def plan(repo, spec):
             room = min(room, kv_settings.resident_mb * MIB)
         kv_settings.format = gguf_automatic(model, backend, _compute_bytes(model, precision, backend), kv_settings,
                                             room, context, source_tokens)
+        exact = kv_formats.get(kv_settings.format).exact
+        verdict = dict(mode="exact" if exact else "context", source="fit",
+                       reason="The exact cache fits the selected context." if exact else
+                       "The server selected a smaller cache for this context. Compressed storage may decode more slowly.")
         startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
                                    source_tokens)
         required = (weights["bytes"] + startup["peak_bytes"] + runtime
                     if startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
     elif kv_settings.auto_start and memory["budget_bytes"] is not None and weights["bytes"] is not None:
-        room = memory["budget_bytes"] - runtime - weights["bytes"]
-        kv_settings.start = adaptive_start(model, backend, _compute_bytes(model, precision, backend), kv_settings,
-                                           room, context, source_tokens)
+        room = max(0, memory["budget_bytes"] - runtime - weights["bytes"])
+        if kv_settings.resident_mb:
+            room = min(room, kv_settings.resident_mb * MIB)
+        from .execution import _adapter_rows
+        measured_repo = "" if _adapter_rows(request.get("adapters", []))[0] else repo
+        choice = auto_cache(model, backend, _compute_bytes(model, precision, backend), kv_settings, room,
+                            context, repo=measured_repo, revision=revision, source_tokens=source_tokens, precision=precision)
+        if choice is not None:
+            fmt, start, verdict = choice
+            kv_settings.format, kv_settings.scheme = fmt.id, fmt.codec
+            kv_settings.k_bits, kv_settings.v_bits = fmt.k_bits, fmt.v_bits
+            kv_settings.group = fmt.group or kv_settings.group
+            if fmt.codec == "extension":
+                kv_settings.start = int(start or 0)
+                kv_settings.boundary_layers = kv_formats.boundary_count(kv_settings)
+            else:
+                kv_settings.start = start if start is not None else context + 1
+        else:
+            kv_settings.start = adaptive_start(model, backend, _compute_bytes(model, precision, backend),
+                                               kv_settings, room, context, source_tokens)
         startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
                                    source_tokens)
         required = (weights["bytes"] + startup["peak_bytes"] + runtime
@@ -626,6 +711,16 @@ def plan(repo, spec):
     speed = history.measured(repo, request, backend)
     kv, safe_context, threshold = _cache_policy(model, backend, precision, context, kv_settings, memory,
                                               weights, runtime, fit, speed, source_tokens)
+    if verdict is not None:
+        effective_fmt = kv_formats.get(kv_settings.format)
+        kv["compression"] = dict(verdict, format=kv_settings.format,
+                                 start=kv_settings.start if effective_fmt and not effective_fmt.exact
+                                 and kv_settings.start <= context else None)
+        for row in kv["projection"]:
+            measured = verdict.get("decode", {}).get(str(row["tokens"]))
+            if measured and row["tokens"] >= kv_settings.start:
+                row["decode"] = dict(kind="measured", tok_s=measured["compressed"],
+                                     basis="Paired local cache comparison")
     fit["tight"] = fit["status"] == "fits" and required > .85 * budget
     fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
     performance = _performance(model, traffic_weights, backend, precision, context, kv_settings, source_tokens,

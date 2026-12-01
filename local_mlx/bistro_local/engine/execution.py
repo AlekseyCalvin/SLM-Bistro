@@ -261,7 +261,10 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
                 config = json.loads((p / "config.json").read_text())
             except (OSError, ValueError):
                 config = {}
-            _adapt_start(kv, config, "mlx", 4 if bundle.dtype_str == "float32" else 2, bundle, gpu=True)
+            _adapt_start(kv, config, "mlx", 4 if bundle.dtype_str == "float32" else 2, bundle, request, gpu=True)
+        if kv.scheme in ("age", "turbo-fused"):
+            kv.reuse, kv.disk = False, False
+            why["kv.reuse"] = "This cache format uses transient prompt state."
         if kv.disk:
             from .kv_geometry import layout, model_from_config
             from .kv_store import supports_live_tier
@@ -294,20 +297,23 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         if speculative["mode"] == "draft model" and kv.bits:
             why["speculative.cache"] = "The separate MLX draft loop uses its own cache."
     elif kind == "mlx-vlm":
+        # A request for MLX may resolve to the media worker after loading
+        # checkpoint metadata. Use its format registry now that the route is known.
+        if not kv.auto_start:
+            requested = KVSettings.from_dict(request.kv)
+            fmt = kv_formats.resolve("mlx-vlm", requested)
+            _set_cache_format(kv, fmt, requested.start)
+            if requested.format == fmt.id:
+                why.pop("kv.format", None)
+            elif requested.format not in ("", "auto"):
+                why["kv.format"] = f"Using {fmt.label} on this route."
         if speculative["mode"] != "off":
             why["speculative"] = "This multimodal route does not use the selected draft policy."
             speculative["mode"] = "off"
         if kv.reuse:
             why["kv.reuse"] = "The image and audio prefix store still needs media-aware keys."
         kv.reuse, kv.disk = False, False
-        # The worker builds its cache per layer with engine.mlx_cache (native_worker.generate), so asymmetric K/V
-        # and protected edge layers apply here as on the text path; formats outside the worker's registry fall back.
-        if kv.scheme not in ("full", "affine"):
-            fallback = kv_formats.get("mlx-affine-k8-v8")
-            kv.format, kv.scheme, kv.bits = fallback.id, fallback.codec, fallback.v_bits
-            kv.k_bits = kv.v_bits = fallback.v_bits
-            why["kv.format"] = "This multimodal worker runs the affine cache formats."
-        if kv.auto_start:
+        if kv.auto_start or kv.scheme == "kv800":
             source = Path(str(getattr(bundle, "path", "") or bundle.repo_id)) / "config.json"
             if not source.is_file():
                 from huggingface_hub import try_to_load_from_cache
@@ -317,7 +323,12 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
                 config = json.loads(source.read_text())
             except (OSError, ValueError, TypeError):
                 config = {}
-            _adapt_start(kv, config.get("text_config") or config, "mlx", 2, bundle, gpu=True)
+            config = config.get("text_config") or config
+            if kv.auto_start:
+                _adapt_start(kv, config, "mlx-vlm", 2, bundle, request, gpu=True)
+            elif kv.window or not kv_formats.kv800_supported(_cache_model(config)):
+                _set_cache_format(kv, kv_formats.FULL, 0)
+                why["kv.format"] = "KV800 requires the LFM3-1.7B text layout and its own attention windows."
     elif kind == "llama":
         kv.scheme = "server"
     else:
@@ -331,7 +342,7 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         if kv.auto_start and not getattr(config, "is_encoder_decoder", False):
             decoder = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
             _adapt_start(kv, decoder.to_dict(), runtime, next(bundle.model.parameters()).element_size(), bundle,
-                         gpu=runtime != "torch-cpu")
+                         request, gpu=runtime != "torch-cpu")
         if getattr(config, "is_encoder_decoder", False):
             kv.reuse, kv.disk = False, False
             kv.format, kv.scheme, kv.bits = "full", "full", 0
@@ -391,19 +402,39 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         progress.activity("warning", "Adjusted execution settings for this route", settings=why)
 
 
-def _adapt_start(kv, config, runtime, dtype, bundle, gpu):
-    """The automatic format converts the cache only when the exact cache would stop fitting (launch_plan)."""
+def _cache_model(config):
     from .kv_geometry import model_from_config
-    from .launch_plan import adaptive_start
+    return model_from_config(config)
+
+
+def _set_cache_format(kv, fmt, start):
+    kv.format, kv.scheme = fmt.id, fmt.codec
+    kv.k_bits, kv.v_bits = fmt.k_bits, fmt.v_bits
+    kv.group = fmt.group or kv.group
+    kv.bits = 0 if fmt.exact else fmt.v_bits
+    kv.start = start
+    kv.boundary_layers = kv_formats.boundary_count(kv)
+
+
+def _adapt_start(kv, config, runtime, dtype, bundle, request, gpu):
+    from .launch_plan import adaptive_start, auto_cache
     from .. import headroom
+
+    # room() reports capacity beside this already-resident model.
     budget = max(0, headroom.room(gpu=gpu) - 192 * (1 << 20))
     if kv.resident_mb:
         budget = min(budget, kv.resident_mb << 20)
     context = getattr(bundle, "_engine_context", 0) or 4096
-    try:
-        kv.start = adaptive_start(model_from_config(config), runtime, dtype, kv, budget, context)
-    except Exception:
-        pass
+    model = _cache_model(config)
+    measured_repo = "" if _adapter_rows(request.adapters)[0] else getattr(bundle, "repo_id", "")
+    choice = auto_cache(model, runtime, dtype, kv, budget, context,
+                        repo=measured_repo, revision=request.revision, precision=request.precision)
+    if choice is not None:
+        fmt, start, verdict = choice
+        _set_cache_format(kv, fmt, start)
+        kv.cache_verdict = dict(verdict, format=fmt.id, start=start if not fmt.exact else None)
+    else:
+        kv.start = adaptive_start(model, runtime, dtype, kv, budget, context)
 
 
 def _adapter_rows(requested):

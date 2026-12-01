@@ -37,6 +37,10 @@ class CacheFormat:
     codec: str = "full"
     server_types: tuple[str, str] | None = None
     donor_size: Callable | None = None
+    defer: bool = False
+
+    def can_defer(self, backend):
+        return self.codec in ("affine", "turbo") or self.defer and backend == "mlx"
 
     def parts(self, kv_heads, k_dim, v_dim, *, group=None, dtype_bytes=2, v_heads=None):
         """Count the actual packed payload, including group metadata and padding."""
@@ -131,6 +135,70 @@ for bits in (2, 4, 8):
     FORMATS[fid] = CacheFormat(fid, f"VeloxQuant RVQ · K{bits} / V16", ("mlx",), bits, 16, None, False,
                                _velox_size, _velox_cache, codec="velox",
                                evidence=_evidence("https://github.com/rajveer43/VeloxQuant-MLX/issues/27"))
+
+KV800_ID = "lfm3-kv800"
+KV800_WINDOWS = (2, 18)
+KV800_GROWING = (6, 10, 14, 22)
+KV800_BLOCK, KV800_LAG, KV800_WINDOW = 256, 128, 260
+AGE_ID = "mlx-age-tiered"
+AGE_BLOCK, AGE_RECENT, AGE_MIDDLE = 256, 512, 4096
+
+
+def kv800_supported(model):
+    config = model.get("config") or {}
+    names = config.get("layer_types") or ()
+    full = tuple(i for i, kind in enumerate(names) if kind == "full_attention")
+    return (model.get("family") == "lfm3" and len(names) == 24
+            and full == tuple(sorted(KV800_WINDOWS + KV800_GROWING))
+            and (model.get("heads"), model.get("kv_heads"), model.get("head_dim")) == (16, 4, 128))
+
+
+def _kv800_size(heads, dim, bits, group, dtype):
+    # One E4M3 scale and bias per key channel per block, or per pair of
+    # value heads per token. The supported geometry has exact byte counts.
+    return heads * dim * bits // 8 + (heads * dim * 2 // KV800_BLOCK if bits == 2 else heads)
+
+
+FORMATS[KV800_ID] = CacheFormat(
+    KV800_ID, "LFM3 KV800", ("mlx-vlm",), 2, 1, None, False, _kv800_size, codec="kv800",
+    evidence=_evidence("https://huggingface.co/darioooooo0o/LFM3-1.7B-Base-KV800",
+                       model="LiquidAI/LFM3-1.7B-Base", basis="800 bytes per aged token across four full-attention layers"),
+)
+
+
+def _activate_mlx_cache(model):
+    from .kernels.mlx_kv import patch_mlx_attention
+    if not patch_mlx_attention(model):
+        raise ValueError("This model does not use the shared MLX attention interface.")
+
+
+def _age_layer(model, index, count, settings):
+    from .engine.mlx_kv_extra import make_age_layer
+    return make_age_layer(model, index, count, settings)
+
+
+FORMATS[AGE_ID] = CacheFormat(
+    AGE_ID, "Age-tiered · exact / 4-bit / 2-bit", ("mlx",), 2, 2, 64, False, _affine,
+    _age_layer, _activate_mlx_cache, codec="age",
+    evidence=_evidence("https://github.com/rajveer43/VeloxQuant-MLX/blob/master/docs-site/docs/algorithms/age-tiered.md"),
+)
+
+
+def _turbo_layer(model, index, count, settings):
+    from .engine.mlx_kv_extra import make_turbo_layer
+    return make_turbo_layer(model, index, count, settings)
+
+
+def _codebook_size(heads, dim, bits, group, dtype):
+    return heads * (4 * ceil(dim * bits / 32) + 2)
+
+
+for bits in (2, 3, 4):
+    fid = f"mlx-turboquant-{bits}"
+    FORMATS[fid] = CacheFormat(fid, f"TurboQuant · K{bits} / V{bits}", MLX, bits, bits, None, False,
+                               _codebook_size, _turbo_layer, _activate_mlx_cache, codec="turbo-fused",
+                               evidence=_evidence("https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/turboquant.py"))
+
 
 # One short-context comparison with 16-bit weights/cache and 256 WikiText-2 tokens.
 # Evidence is scoped to this checkpoint and does not set a cross-backend default.
@@ -230,7 +298,7 @@ def _donors():
         id=f["id"], label=f["label"], backends=tuple(f["backends"]), k_bits=f["k_bits"],
         v_bits=f["v_bits"], group=f["group"], exact=f["exact"], measure=_full,
         make_cache=f["make_cache"], attention=f.get("attention"), evidence=(f["evidence"],) if isinstance(f.get("evidence"), dict) else tuple(f.get("evidence") or ()),
-        codec="extension", donor_size=f["bytes_per_token"],
+        codec="extension", donor_size=f["bytes_per_token"], defer=bool(f.get("defer")),
     ) for f in formats)
 
 
@@ -306,10 +374,11 @@ def turbo_llama_build():
     return dict(caps, server=str(binary), source="TurboQuant pack") if caps["help"] else {}
 
 
-def formats(backend, *, binary=None):
+def formats(backend, *, binary=None, model=None):
     candidates = [*FORMATS.values(), *_donors()]
     builds = ([binary] if binary is not None else [llama_build(), turbo_llama_build()]) if backend in GGUF else []
     return sorted((fmt for fmt in candidates if backend in fmt.backends
+                   and (fmt.codec != "kv800" or model is not None and kv800_supported(model))
                    and (fmt.codec != "quanto" or _package("optimum-quanto"))
                    and (fmt.codec != "hqq" or _package("hqq"))
                    and (fmt.codec != "velox" or _velox_present())

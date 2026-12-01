@@ -169,6 +169,10 @@ def _runtime(cfg, files, quant):
     names = [f['name'] for f in files]
     if any(n.endswith('.gguf') for n in names) and not any(n.endswith('.safetensors') for n in names):
         return 'llama.cpp'
+    if platform.system() == 'Darwin' and platform.machine() == 'arm64':
+        from .native import wants
+        if wants(cfg):
+            return 'mlx-vlm'
     if cfg.get('quantization') and (not cfg.get('quantization_config') or cfg.get('quantization_config')==cfg['quantization']):
         return 'mlx'
     if cfg.get('model_file'):

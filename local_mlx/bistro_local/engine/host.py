@@ -325,10 +325,12 @@ def _precision_choices(model, backend):
 def options(repo="", backend="auto"):
     """Describe the load controls and the choices supported by the selected kernel."""
     from .. import kv_formats
-    model = facts(repo)
+    model = _model_info(repo, detail=True) if repo else facts(repo)
     kernels = backends()
     engine = next((row for row in kernels if row["id"] == backend), kernels[0])
     effective = (model.get("backend") or ("mlx" if HAS_MLX else "torch-cpu")) if backend == "auto" else backend
+    if effective == "mlx" and model.get("backend") == "mlx-vlm":
+        effective = "mlx-vlm"
     if effective == "torch":
         effective = next((k["id"] for k in kernels if k["available"] and k["id"] in ("torch-mps", "torch-cuda")), "torch-cpu")
     remote = effective.startswith("remote:")
@@ -337,7 +339,7 @@ def options(repo="", backend="auto"):
     mlx = str(effective).startswith("mlx")
     llama = effective in kv_formats.GGUF
     mlx_text = effective == "mlx"
-    registry = kv_formats.formats(effective)
+    registry = kv_formats.formats(effective, model=model)
     format_rows = [choice(f.id, f.label, note="Preserves cache precision." if f.exact else "Changes cache precision.",
                           source=f.evidence[0].get("source") if f.evidence and isinstance(f.evidence[0], dict) else None,
                           cache_format=f.describe()) for f in registry]

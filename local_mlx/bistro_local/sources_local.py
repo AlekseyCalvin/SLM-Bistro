@@ -39,7 +39,7 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
     ]),
     ("◉ LOCAL · LONG ANSWERS · KV CACHE · DYNAMIC QUANTIZATION", [
         ("riceharvest/lfm3-kv800 and darioooooo0o/LFM3-1.7B-Base-KV800", "the 800h cache rule for LFM3-1.7B (2-bit K "
-         "pre-RoPE per channel, 1-bit Hadamard V, windowed layers 2 and 18), simulated on MLX in kv800_mlx.py",
+         "pre-RoPE per channel, 1-bit Hadamard V, windowed layers 2 and 18), packed on MLX in kv800_cache.py",
          GH + "riceharvest/lfm3-kv800"),
         ("Zandieh et al. 2025, TurboQuant", "rotated, codebook-quantized KV cache; mlx-vlm's turboquant scheme",
          AX + "2504.19874"),
@@ -47,6 +47,10 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("mlx-lm dynamic_quant", "low/high widths with a measured per-layer sensitivity and a bits-per-weight target; "
          "dyn_quant.py measures output KL per block instead of a gradient alignment",
          GH + "ml-explore/mlx-lm/blob/main/mlx_lm/quant/dynamic_quant.py"),
+        ("VeloxQuant-MLX AgeTieredKV", "position-based precision bands, adapted to resident packed storage",
+         GH + "rajveer43/VeloxQuant-MLX/blob/master/docs-site/docs/algorithms/age-tiered.md"),
+        ("mlx-vlm TurboQuant", "rotated codebook cache and fused MLX decode at 2, 3 and 4 bits",
+         GH + "Blaizzy/mlx-vlm/blob/main/mlx_vlm/turboquant.py"),
         ("Liquid AI, LFM3 on MLX", "mlx-vlm runtime for LFM3, uniform 6-bit g64 builds, temperature 0.1 · top-k 50 · "
          "repetition penalty 1.1", "https://docs.liquid.ai/deployment/on-device/mlx"),
         ("ccore/ThreeJS-3D-Scenes", "Three.js scene requests (validation split) for the threejs_scenes evaluations",
