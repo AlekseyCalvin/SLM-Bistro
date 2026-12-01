@@ -279,16 +279,6 @@ def api_hub_local(q, body):
     return {'items': items, 'source': 'local', 'size_unit': 'billion parameters'}
 
 
-def api_hub_confirm_download(q, body):
-    """The person said yes to a large Hub download in the model browser."""
-    from . import paths
-    repo = str((body or {}).get('id') or '').strip()
-    if repo.count('/') != 1:
-        raise ValueError('Choose a Hub repository in owner/name form.')
-    paths.confirm_download(repo)
-    return {'ok': True, 'id': repo}
-
-
 def api_hub_tree(q, body):
     from .hub_catalog import tree
     repo = _pick(q, body, 'id') or _pick(q, body, 'repo')
@@ -376,5 +366,5 @@ def api_search(q, body):
 ROUTES = {'/api/library':api_library,'/api/library/delete':api_delete,'/api/library/migrate':api_migrate,
           '/api/library/settings':api_settings,'/api/model/register':api_register,'/api/model/facts':api_facts,
           '/api/model/loading':api_loading,'/api/hub/search':api_search,'/api/hub/local':api_hub_local,
-          '/api/hub/inspect':api_hub_inspect,'/api/hub/tree':api_hub_tree,'/api/hub/confirm-download':api_hub_confirm_download}
+          '/api/hub/inspect':api_hub_inspect,'/api/hub/tree':api_hub_tree}
 PAGE_ONLY = {k:v for k,v in ROUTES.items() if k in ('/api/library/delete','/api/library/migrate','/api/library/settings','/api/model/register')}

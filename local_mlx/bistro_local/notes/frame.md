@@ -36,12 +36,12 @@ Alias: frame.load-model
 
 ### frame.model
 
-Model settings configure how the next load maps stored checkpoint tensors onto hardware kernels, precision grids, context-extension rules, and execution backends.
+Open Setup to choose the backend, weight format, cache, attention and speed settings for the next model load.
 
-A checkpoint on disk is a static dictionary of weight arrays. How fast it decodes and how much memory it consumes depend on the runtime contract you choose here: execution backend, weight bit-width, per-part mixed precision, attention kernel, and rotary position scaling. Edits in this dialog stage changes for the next load rather than mutating an already resident model in place. Change one axis at a time and re-load to measure the difference.
+The picker and the Menu open the same deck. In the Weights station, choose Float to set the dtype, or choose a quantization format from the groups available for this checkpoint and backend. Either Load button applies the saved choices. Once the load finishes, the chat header reports the runtime, dtype and quantization in use.
 
-Typical: Keep `MLX (auto → torch)` with `none` or `mlx q4` for everyday Apple Silicon inference.
-Source: Wolf et al., *Transformers Generation Strategies* (2020), [Transformers generation strategies](https://huggingface.co/docs/transformers/generation_strategies).
+Typical: Start with the stored weight format. If you change a setting to compare results, reload before running the same prompt again.
+Source: Bistro launch deck and engine load receipt.
 
 ### frame.files
 
@@ -1610,7 +1610,7 @@ Size here means parameter count, which sets memory and speed. In memory, a model
 
 $$M \approx N \cdot \frac{b}{8} + M_{\text{KV}}$$
 
-where $N$ is the number of parameters, $b$ the bits per weight (16 for the original release, about 4.5 for a typical 4-bit quantization including its scales) and $M_{\text{KV}}$ the cache, which grows with context length.
+Here $N$ counts parameters, $b$ is the bits per weight, and $M_{\text{KV}}$ is the memory for the attention cache. The cache grows with context length. A typical 4-bit format uses about 4.5 bits per weight once you include its scales.
 
 On a 16 GB Mac:
 - models up to about 9B fit comfortably at 4 bits (an 8B model takes about 4.5 GB);
@@ -1664,14 +1664,19 @@ For a model that is itself a quantized build, the list shows its siblings: the o
 Typical: pick the 4-bit MLX build for everyday use, 6 or 8 bits when quality matters more than memory, 3 bits only when nothing else fits.
 Source: Hugging Face model tree; kit `hub_catalog.tree`.
 
-### frame.picker-guard
+### frame.picker-fit
 
-Before a Hub model is downloaded, the browser shows how much will come down, and asks when the download is larger than 2 GB or the model may not fit in memory as stored. It also offers smaller ready-made versions when the model tree has them. Nothing is fetched until you confirm. Cancelling leaves your disk and your current model as they were.
+Shown when a model's weights may not fit in this machine's memory as they are stored. It never stops anything: **Load** runs the model you picked, at the size you picked. The note estimates what the weights need against what the machine has free, then lists the ways the app can make the same model lighter.
 
-The check exists because full-precision releases are often three or four times the size of a quantized build that runs just as well here. A 16 GB Mac cannot hold most of them in memory anyway.
+- **Quantize as it loads.** Set up offers MLX 4, 6 and 8-bit, bitsandbytes NF4, HQQ and other schemes. Four-bit weights take roughly a quarter of the memory of 16-bit ones. Decoding is usually limited by how fast weights stream from memory, so fewer bytes per weight often means faster tokens as well, when the scheme has a fused kernel for the device.
+- **Stream from the SSD.** *Resident blocks* keeps some transformer blocks in memory and reads the rest from disk as each token passes through them. This trades speed for reach; a fast internal SSD makes it workable.
+- **Expert slots.** In mixture-of-experts models only a few experts fire per token. Keeping the busiest experts resident and loading the rest on demand runs models many times larger than memory.
+- **Ready-made builds.** When the Hub's model tree lists MLX or GGUF builds of the same model, the note points to them under *Ready to run here*. They are there for comparison, never substituted.
 
-Typical: confirm for a quantized build you chose deliberately; take a **Ready to run here** version instead of a large original.
-Source: kit `bistro_local/web/js/picker.js` (`loadItem`).
+Many experiments start from a full-precision load on purpose: quantizing with a method of your own, measuring the original, or converting it afterwards. The note is there to inform that choice, not to second-guess it.
+
+Typical: a 7–9B model in 16-bit needs about 14–18 GB for its weights; the same model in MLX 4-bit needs about 4–5 GB.
+Source: kit `bistro_local/web/js/picker.js` (`fitNote`).
 
 ### frame.picker-detail
 

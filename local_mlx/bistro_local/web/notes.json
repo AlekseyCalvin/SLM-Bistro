@@ -2128,9 +2128,9 @@
   },
   "bistro.deck-fold": {
     "core": "Collapse the setup deck and return to the work area.",
-    "md": "Setup or Escape closes this panel. Per-model choices stay in Setup when you reopen it. The model in memory changes when Load completes.",
-    "typical": "",
-    "source": "",
+    "md": "Setup or Escape closes this panel. Weight, cache and speed choices stay with the checkpoint when you reopen it. The backend remains selected across checkpoints. Use Load in the deck or Load model in the Menu to apply the saved setup to the model in memory.",
+    "typical": "Fold the deck while you work in chat. Reopen it to review the next load before changing formats.",
+    "source": "The launch deck and saved model preferences.",
     "options": {}
   },
   "bistro.deck-fused-attention": {
@@ -3361,9 +3361,9 @@
   },
   "bistro.quant-bitsandbytes": {
     "core": "NF4 and LLM.int8() from bitsandbytes: weights quantized as the checkpoint loads, with no calibration data.",
-    "md": "NF4 stores 4-bit NormalFloat codes, spaced to match the bell-shaped spread of trained weights, with a quantized scale per block of 64 (\"double quantization\"). It is the format QLoRA trains on, so an adapter trained in ATELIER on an NF4 base meets the same weights here. LLM.int8() keeps 8-bit weights and routes the few outlier columns through float, which matters for models above about 6B where those outliers appear.\n\nWhere each runs:\n- **NF4** loads on the CPU and moves to the Mac's GPU whole. On SmolLM2-135M it ran 98 tok/s on MPS against 182 for float16; a model that small is limited by kernel launches rather than memory, so larger models have not been measured yet.\n- **LLM.int8()** is offered on CPU and CUDA. On MPS part of its state stays on the CPU, and it measured 11 tok/s, so the deck leaves it out there.\n\nThe deck reads the installed package's per-device backends before offering a row.",
-    "typical": "NF4 to run a torch-only architecture in a quarter of its float memory, or to match a QLoRA adapter's base; MLX 4-bit is faster where MLX supports the model.",
-    "source": "Dettmers et al. 2023, QLoRA / NF4; Dettmers et al. 2022, LLM.int8(); bitsandbytes; measured 2026-11-30 on an M3 (SmolLM2-135M, greedy, 32 tokens).",
+    "md": "NF4 stores 4-bit NormalFloat codes, spaced to match the bell-shaped spread of trained weights, with a quantized scale per block of 64 (\"double quantization\"). It is the format QLoRA trains on, so an adapter trained in ATELIER on an NF4 base meets the same weights here; the QLoRA paper reports NF4 fine-tuning matching 16-bit fine-tuning on its benchmarks. LLM.int8() keeps 8-bit weights and routes the few outlier feature columns through 16-bit arithmetic. Its paper reports no loss in perplexity or zero-shot accuracy up to 175B parameters, the scale where those outliers dominate.\n\nHow fast either runs depends on the kernel bitsandbytes has for the device and on the batch: single-sequence decoding reads every weight once per token, so a 4-bit kernel that dequantizes inside the matrix multiply moves a quarter of the bytes. The deck lists the schemes the installed bitsandbytes has a backend for on each device, and the app keeps the combination that runs best for the model and machine in use.",
+    "typical": "NF4 to fit a torch-only architecture in about a quarter of its 16-bit memory, or to match a QLoRA adapter's base; LLM.int8() for an 8-bit copy of a large model whose outliers break plain int8.",
+    "source": "Dettmers et al. 2023, QLoRA (NF4, double quantization); Dettmers et al. 2022, LLM.int8(); bitsandbytes-foundation/bitsandbytes.",
     "options": {}
   },
   "bistro.quant-dwq": {
@@ -3395,10 +3395,10 @@
     "options": {}
   },
   "bistro.quant-hqq": {
-    "core": "Half-Quadratic Quantization: per-group scales fitted without calibration data, in seconds.",
-    "md": "HQQ fits each group's scale and zero point by minimizing a half-quadratic objective, alternating between the codes and the scale. It needs no calibration text and no pass over a dataset, so a large model converts in seconds to minutes; quality usually sits between plain affine rounding and GPTQ at the same width. The deck offers 4-bit and 8-bit with groups of 64.\n\nOn the Mac's GPU the float model moves first and HQQ quantizes it there. On SmolLM2-135M, 8-bit matched float16's greedy answer token for token over 48 tokens, and 4-bit departed at a near-tie after 20; speeds were 49 and 37 tok/s against 182 for float16. The quantized layers run through plain torch operations rather than a fused kernel, so HQQ saves memory more than it saves time.",
-    "typical": "HQQ 8-bit for a near-lossless half-size copy of a torch-only model; HQQ 4-bit when memory is the limit and no calibration data is at hand.",
-    "source": "mobiusml/hqq; Badri & Shaji 2023; measured 2026-11-30 on an M3 (SmolLM2-135M).",
+    "core": "Half-Quadratic Quantization: per-group scales and zero points fitted without calibration data, in seconds to minutes.",
+    "md": "HQQ fits each group's scale and zero point by minimizing a half-quadratic objective that tolerates outlier weights, alternating between the codes and the parameters. It needs no calibration text and no pass over a dataset, which is why its authors report quantizing a 70B model in a few minutes, against hours for calibration-based methods such as GPTQ, at comparable quality for 4-bit. The deck offers 4-bit and 8-bit with groups of 64; HQQ itself also supports 1, 2 and 3 bits.\n\nSpeed depends on the inference backend. HQQ can hand its weights to fused low-bit kernels (torchao's int4 tinygemm, GemLite, BitBLAS) where the device has them; without one, each layer dequantizes before a normal matrix multiply, which saves memory but not time. The app picks the fastest backend installed for the device.",
+    "typical": "HQQ 4-bit for a quick, calibration-free quarter-size copy of any torch model; 8-bit when near-lossless output matters more than size.",
+    "source": "Badri & Shaji 2023, \"Half-Quadratic Quantization of Large Machine Learning Models\" (mobiusml blog); mobiusml/hqq (`hqq/utils/patching.py`, backends).",
     "options": {}
   },
   "bistro.quant-mixed": {
@@ -3431,23 +3431,23 @@
   },
   "bistro.quant-quanto": {
     "core": "Optimum-Quanto's portable integer weights, with per-channel scales and a small kernel surface.",
-    "md": "Quanto replaces each Linear with a module that stores int8 or int4 codes and per-channel scales. It is portable: the same checkpoint loads on CPU, CUDA and MPS, and the saved safetensors carry the codes rather than a framework-specific opaque layout. The trade is speed. On CPU, int8 and int4 have real kernels; on MPS, int8 dequantizes each call, and the 4-bit MPS extension does not build against this torch (it is compiled as C++17 and rejects `<bit>`), so the deck offers int8 there and leaves int4 to CPU and CUDA. The deck also shows the native PyTorch CPU formats separately: dynamic int8, weight-only int4 and the KleidiAI 4-bit scheme are faster than Quanto on this machine.\n\nOn SmolLM2-135M, Quanto int8 measured a KL of 0.0035 at 42 tok/s on CPU and 69 tok/s on MPS; int4 measured 0.272 at 11 tok/s on CPU, and its MPS path fails to build here. The int8 MPS result is useful when a model must shrink and the native MPS int4 kernel is unsuitable; the CPU int8 kernel is slower than PyTorch's own int8 weight-only path. Treat Quanto as the portable fallback when a native kernel is missing, not as the fastest choice on a machine that has one.",
-    "typical": "Quanto int8 on MPS when a smaller copy is needed and the native MPS int4 kernel is not suitable; native CPU formats on CPU.",
+    "md": "Quanto replaces each Linear with a module that stores int8 or int4 codes and per-channel scales. It is portable: the same checkpoint loads on CPU, CUDA and MPS, and the saved safetensors carry the codes rather than a framework-specific opaque layout. The trade is speed. On CPU, int8 and int4 have real kernels; on MPS, int8 dequantizes each call, and the 4-bit MPS extension does not build against this torch (it is compiled as C++17 and rejects `<bit>`), so the deck offers int8 there and leaves int4 to CPU and CUDA. The deck also shows PyTorch's own CPU formats separately: dynamic int8, weight-only int4 and the KleidiAI 4-bit scheme are faster than Quanto on this machine.\n\nOn SmolLM2-135M, Quanto INT8 measured a KL of 0.0035 at 42 tok/s on CPU and 69 tok/s on MPS. INT4 measured 0.272 at 11 tok/s on CPU. Its MPS path failed to build. Quanto INT8 on MPS is an option when you need smaller weights and the built-in INT4 path is unsuitable. On CPU, PyTorch's weight-only INT8 ran faster.",
+    "typical": "Try Quanto INT8 for a smaller MPS load when built-in INT4 is unsuitable. On CPU, start with weight-only INT8.",
     "source": "huggingface/optimum-quanto; Bistro `engine/precision.py`, `bistro/engine.py`; measurement on SmolLM2-135M (2026-11-26).",
     "options": {}
   },
   "bistro.quant-torch-native": {
     "core": "PyTorch's own CPU quantizers: dynamic int8/fp16, weight-only int8/int4 and the Arm 4-bit scheme.",
-    "md": "The dynamic schemes quantize activations on every call and weights in blocks; the weight-only schemes keep bf16 activations and pack the weights. `dynamic_int8` is the broad fallback, `dynamic_fp16` keeps greedy outputs closer to float, and `int4_weight_only` is the smallest native CPU format. `dynamic_int4` is the Arm KleidiAI path: int4 weights with bf16 group scales and int8 activations per row, and it is offered only on Arm CPUs where PyTorch reports the KleidiAI backend. On SmolLM2-135M CPU the measured KL was 0.353 for dynamic int8, 0.264 for dynamic int4, 0.269 for int4 weight-only and 0.004 for int8 weight-only; decode speed moved between 24 and 97 tok/s depending on load, so compare the formats on the same run rather than across runs. The labels name the kernel each one uses.",
+    "md": "The dynamic schemes quantize activations on every call and weights in blocks; the weight-only schemes keep bf16 activations and pack the weights. `dynamic_int8` is the broad fallback, `dynamic_fp16` keeps greedy outputs closer to float, and `int4_weight_only` is the smallest built-in CPU format. `dynamic_int4` is the Arm KleidiAI path: int4 weights with bf16 group scales and int8 activations per row, and it is offered only on Arm CPUs where PyTorch reports the KleidiAI backend. On SmolLM2-135M CPU the measured KL was 0.353 for dynamic int8, 0.264 for dynamic int4, 0.269 for int4 weight-only and 0.004 for int8 weight-only; decode speed moved between 24 and 97 tok/s depending on load, so compare the formats on the same run rather than across runs. The labels name the kernel each one uses.",
     "typical": "`int4_weight_only` for the smallest native CPU copy, `dynamic_int8` for a safe default, `dynamic_int4` on Arm when KleidiAI is available.",
     "source": "PyTorch `torch.ao.quantization`, `torch._weight_int4pack_mm_for_cpu`, KleidiAI; Bistro `cpu_quant.py`, `bistro/cpu_kernels.py`.",
     "options": {}
   },
   "bistro.quant-torchao": {
-    "core": "torchao's weight-only int8 and int4 linears, PyTorch's own quantized tensor types.",
-    "md": "torchao replaces each linear's weight with a quantized tensor subclass that dequantizes inside the matrix multiply. Int8 weight-only halves memory with errors near 0.5% per layer. Int4 (groups of 128) quarters it, but recent torchao releases run int4 through the separate mslk kernel package, which has no macOS build yet, so the deck offers int4 only where mslk imports.\n\nOn the Mac's GPU, torchao int8 loaded but a whole float16 model answered end-of-text at once, so the deck offers torchao on CPU and CUDA only. A saved torchao checkpoint needs the same torchao version to load, so the deck treats it as an on-load conversion rather than a portable file.",
-    "typical": "torchao int8 on CPU for a half-size copy with almost no quality change; on CUDA, int4 with mslk installed.",
-    "source": "pytorch/ao; measured 2026-11-30 on an M3 (SmolLM2-135M, float16, MPS).",
+    "core": "torchao's weight-only int8 and int4 linears: PyTorch's own quantized tensor types.",
+    "md": "torchao replaces each linear's weight with a quantized tensor subclass that dequantizes inside the matrix multiply. Int8 weight-only halves weight memory with very small error; int4 with groups of 128 quarters it. Combined with `torch.compile`, these are the kernels behind PyTorch's published gpt-fast and torchao figures for fast single-batch decoding on CUDA. Recent torchao releases route int4 through a separate kernel package (mslk), so int4 appears where that package is installed.\n\nA torchao-quantized checkpoint stores tensor subclasses that need a compatible torchao to reload, so the deck treats torchao as an on-load conversion; to keep a portable quantized file, save through a format such as safetensors with a scheme the loader recognises.",
+    "typical": "int8 weight-only for a half-size copy with almost no quality change; int4 with torch.compile on CUDA for fast decoding.",
+    "source": "pytorch/ao (README, quantization API); PyTorch blog, \"Accelerating Generative AI with PyTorch II: GPT, Fast\" (2023).",
     "options": {}
   },
   "bistro.quant-turbo": {
@@ -3809,7 +3809,7 @@
   },
   "bistro.speculative-decoding": {
     "core": "Draft several likely tokens and let the loaded model check them together.",
-    "md": "Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.",
+    "md": "Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.\n\nRead acceptance alongside the amount of work proposed. High acceptance on a handful of drafts can have little effect on the whole reply. If a repetitive prompt speeds up but ordinary chat loses time, try Automatic for mixed use or pin Off for that workload.",
     "typical": "Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.",
     "source": "",
     "options": {
@@ -3820,12 +3820,13 @@
       "self · early exit": "Draft from an intermediate exit or an early recurrent pass of the same checkpoint.\n\nThe proposal reuses weights and avoids a second model. It still spends compute and may need extra transient cache. Use it for checkpoints trained with an intermediate exit, or a recurrent checkpoint with a supported short proposal pass. The exit must produce useful logits. Compare it with lookup on repeated text and with Off on original prompts.",
       "self · layer skip": "Draft with selected blocks skipped and verify with the complete target.\n\nThe setup picks a skip pattern against the prompt. Skipping more work makes each proposal cheaper but gives the verifier more chances to reject. This works best when the target’s block and cache layout allow rollback and when the prompt agreement carries into generation. It saves a second weight copy but can still use extra activations and cache. Try it when you have room for verification but little room for a separate model.",
       "block drafter": "Load a checkpoint trained to propose a block using the target’s intermediate states.\n\nDFlash, DFlash2, DSpark and DFlare need the target revision, feature sites, and layout they were trained against. A block proposer can make more than one useful suggestion per check, especially when the verifier efficiently reads a batch. It adds weights, feature reads and cache. Pick a matched variant and compare accepted tokens per check and end-to-end rate. A small standalone language model belongs under Draft model.",
+      "block drafter (DFlash · DSpark · DFlash2 · DFlare)": "Choose a trained block proposer that targets this checkpoint. Match the target revision and the features the draft consumes, then compare accepted tokens per check and the total decode rate with Off.",
       "mtp": "Use the checkpoint’s multi-token prediction heads to propose future tokens.\n\nMTP reuses the target’s intermediate state and runs a trained predictor, so it usually adds less resident memory than a separate draft model. Only checkpoints and runtimes that expose the matching heads can use it. Head work and rejected tokens still cost time. Compare warmed decode after enough generated tokens to see whether additional heads pay for themselves.\n\nSource: [Leviathan et al.](https://arxiv.org/abs/2211.17192)"
     }
   },
   "bistro.speed-up-status": {
     "core": "Draft several likely tokens and let the loaded model check them together.",
-    "md": "Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.",
+    "md": "Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.\n\nRead acceptance alongside the amount of work proposed. High acceptance on a handful of drafts can have little effect on the whole reply. If a repetitive prompt speeds up but ordinary chat loses time, try Automatic for mixed use or pin Off for that workload.",
     "typical": "Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.",
     "source": "",
     "options": {
@@ -3836,6 +3837,7 @@
       "self · early exit": "Draft from an intermediate exit or an early recurrent pass of the same checkpoint.\n\nThe proposal reuses weights and avoids a second model. It still spends compute and may need extra transient cache. Use it for checkpoints trained with an intermediate exit, or a recurrent checkpoint with a supported short proposal pass. The exit must produce useful logits. Compare it with lookup on repeated text and with Off on original prompts.",
       "self · layer skip": "Draft with selected blocks skipped and verify with the complete target.\n\nThe setup picks a skip pattern against the prompt. Skipping more work makes each proposal cheaper but gives the verifier more chances to reject. This works best when the target’s block and cache layout allow rollback and when the prompt agreement carries into generation. It saves a second weight copy but can still use extra activations and cache. Try it when you have room for verification but little room for a separate model.",
       "block drafter": "Load a checkpoint trained to propose a block using the target’s intermediate states.\n\nDFlash, DFlash2, DSpark and DFlare need the target revision, feature sites, and layout they were trained against. A block proposer can make more than one useful suggestion per check, especially when the verifier efficiently reads a batch. It adds weights, feature reads and cache. Pick a matched variant and compare accepted tokens per check and end-to-end rate. A small standalone language model belongs under Draft model.",
+      "block drafter (DFlash · DSpark · DFlash2 · DFlare)": "Choose a trained block proposer that targets this checkpoint. Match the target revision and the features the draft consumes, then compare accepted tokens per check and the total decode rate with Off.",
       "mtp": "Use the checkpoint’s multi-token prediction heads to propose future tokens.\n\nMTP reuses the target’s intermediate state and runs a trained predictor, so it usually adds less resident memory than a separate draft model. Only checkpoints and runtimes that expose the matching heads can use it. Head work and rejected tokens still cost time. Compare warmed decode after enough generated tokens to see whether additional heads pay for themselves.\n\nSource: [Leviathan et al.](https://arxiv.org/abs/2211.17192)"
     }
   },
@@ -4692,10 +4694,10 @@
     "options": {}
   },
   "frame.files": {
-    "core": "Model settings configure how the next load maps stored checkpoint tensors onto hardware kernels, precision grids, context-extension rules, and execution backends.",
-    "md": "A checkpoint on disk is a static dictionary of weight arrays. How fast it decodes and how much memory it consumes depend on the runtime contract you choose here: execution backend, weight bit-width, per-part mixed precision, attention kernel, and rotary position scaling. Edits in this dialog stage changes for the next load rather than mutating an already resident model in place. Change one axis at a time and re-load to measure the difference.",
-    "typical": "Keep `MLX (auto → torch)` with `none` or `mlx q4` for everyday Apple Silicon inference.",
-    "source": "Wolf et al., *Transformers Generation Strategies* (2020), [Transformers generation strategies](https://huggingface.co/docs/transformers/generation_strategies).",
+    "core": "Open Setup to choose the backend, weight format, cache, attention and speed settings for the next model load.",
+    "md": "The picker and the Menu open the same deck. In the Weights station, choose Float to set the dtype, or choose a quantization format from the groups available for this checkpoint and backend. Either Load button applies the saved choices. Once the load finishes, the chat header reports the runtime, dtype and quantization in use.",
+    "typical": "Start with the stored weight format. If you change a setting to compare results, reload before running the same prompt again.",
+    "source": "Bistro launch deck and engine load receipt.",
     "options": {}
   },
   "frame.find-models-on-this-computer": {
@@ -4982,10 +4984,10 @@
     }
   },
   "frame.model": {
-    "core": "Model settings configure how the next load maps stored checkpoint tensors onto hardware kernels, precision grids, context-extension rules, and execution backends.",
-    "md": "A checkpoint on disk is a static dictionary of weight arrays. How fast it decodes and how much memory it consumes depend on the runtime contract you choose here: execution backend, weight bit-width, per-part mixed precision, attention kernel, and rotary position scaling. Edits in this dialog stage changes for the next load rather than mutating an already resident model in place. Change one axis at a time and re-load to measure the difference.",
-    "typical": "Keep `MLX (auto → torch)` with `none` or `mlx q4` for everyday Apple Silicon inference.",
-    "source": "Wolf et al., *Transformers Generation Strategies* (2020), [Transformers generation strategies](https://huggingface.co/docs/transformers/generation_strategies).",
+    "core": "Open Setup to choose the backend, weight format, cache, attention and speed settings for the next model load.",
+    "md": "The picker and the Menu open the same deck. In the Weights station, choose Float to set the dtype, or choose a quantization format from the groups available for this checkpoint and backend. Either Load button applies the saved choices. Once the load finishes, the chat header reports the runtime, dtype and quantization in use.",
+    "typical": "Start with the stored weight format. If you change a setting to compare results, reload before running the same prompt again.",
+    "source": "Bistro launch deck and engine load receipt.",
     "options": {}
   },
   "frame.model-family": {
@@ -5185,6 +5187,13 @@
     "source": "kit `bistro_local/web/js/picker.js`.",
     "options": {}
   },
+  "frame.picker-fit": {
+    "core": "Shown when a model's weights may not fit in this machine's memory as they are stored. It never stops anything: **Load** runs the model you picked, at the size you picked. The note estimates what the weights need against what the machine has free, then lists the ways the app can make the same model lighter.",
+    "md": "- **Quantize as it loads.** Set up offers MLX 4, 6 and 8-bit, bitsandbytes NF4, HQQ and other schemes. Four-bit weights take roughly a quarter of the memory of 16-bit ones. Decoding is usually limited by how fast weights stream from memory, so fewer bytes per weight often means faster tokens as well, when the scheme has a fused kernel for the device.\n- **Stream from the SSD.** *Resident blocks* keeps some transformer blocks in memory and reads the rest from disk as each token passes through them. This trades speed for reach; a fast internal SSD makes it workable.\n- **Expert slots.** In mixture-of-experts models only a few experts fire per token. Keeping the busiest experts resident and loading the rest on demand runs models many times larger than memory.\n- **Ready-made builds.** When the Hub's model tree lists MLX or GGUF builds of the same model, the note points to them under *Ready to run here*. They are there for comparison, never substituted.\n\nMany experiments start from a full-precision load on purpose: quantizing with a method of your own, measuring the original, or converting it afterwards. The note is there to inform that choice, not to second-guess it.",
+    "typical": "a 7–9B model in 16-bit needs about 14–18 GB for its weights; the same model in MLX 4-bit needs about 4–5 GB.",
+    "source": "kit `bistro_local/web/js/picker.js` (`fitNote`).",
+    "options": {}
+  },
   "frame.picker-fits": {
     "core": "Shows only models whose estimated size fits this Mac's free memory with room for a working context cache. The estimate comes from the repository's file sizes or, before those are read, from parameter count and format, marked with ≈. A model that does not fit can still run: the app streams the layers it cannot hold from disk, or you can choose a quantized version, but either costs speed.",
     "md": "Shows only models whose estimated size fits this Mac's free memory with room for a working context cache. The estimate comes from the repository's file sizes or, before those are read, from parameter count and format, marked with ≈. A model that does not fit can still run: the app streams the layers it cannot hold from disk, or you can choose a quantized version, but either costs speed.",
@@ -5197,13 +5206,6 @@
     "md": "A 4-bit model takes about a quarter of the memory of its 16-bit original, and on Apple silicon it usually decodes faster, because decoding is limited by how many bytes are read per token. The quality loss at 4 bits is small for most models above about 3B parameters, and grows for smaller ones.",
     "typical": "**MLX** on this Mac; **GGUF** when you want llama.cpp's quantization levels; **Safetensors** when you intend to fine-tune or quantize it your own way.",
     "source": "MLX and llama.cpp documentation; kit `hub_catalog._formats`.",
-    "options": {}
-  },
-  "frame.picker-guard": {
-    "core": "Before a Hub model is downloaded, the browser shows how much will come down, and asks when the download is larger than 2 GB or the model may not fit in memory as stored. It also offers smaller ready-made versions when the model tree has them. Nothing is fetched until you confirm. Cancelling leaves your disk and your current model as they were.",
-    "md": "The check exists because full-precision releases are often three or four times the size of a quantized build that runs just as well here. A 16 GB Mac cannot hold most of them in memory anyway.",
-    "typical": "confirm for a quantized build you chose deliberately; take a **Ready to run here** version instead of a large original.",
-    "source": "kit `bistro_local/web/js/picker.js` (`loadItem`).",
     "options": {}
   },
   "frame.picker-keyboard": {
@@ -5250,7 +5252,7 @@
   },
   "frame.picker-size": {
     "core": "Size here means parameter count, which sets memory and speed. In memory, a model needs roughly its parameter count times the bytes per weight, plus room for the context cache:",
-    "md": "$$M \\approx N \\cdot \\frac{b}{8} + M_{\\text{KV}}$$\n\nwhere $N$ is the number of parameters, $b$ the bits per weight (16 for the original release, about 4.5 for a typical 4-bit quantization including its scales) and $M_{\\text{KV}}$ the cache, which grows with context length.\n\nOn a 16 GB Mac:\n- models up to about 9B fit comfortably at 4 bits (an 8B model takes about 4.5 GB);\n- 9–35B fit only at low bits or with offload;\n- larger dense models belong on a remote GPU.\n\nMixture-of-experts models run faster than their size suggests, because only a few experts work per token, but their total weights still have to be stored somewhere: memory, or a fast SSD the app streams from.",
+    "md": "$$M \\approx N \\cdot \\frac{b}{8} + M_{\\text{KV}}$$\n\nHere $N$ counts parameters, $b$ is the bits per weight, and $M_{\\text{KV}}$ is the memory for the attention cache. The cache grows with context length. A typical 4-bit format uses about 4.5 bits per weight once you include its scales.\n\nOn a 16 GB Mac:\n- models up to about 9B fit comfortably at 4 bits (an 8B model takes about 4.5 GB);\n- 9–35B fit only at low bits or with offload;\n- larger dense models belong on a remote GPU.\n\nMixture-of-experts models run faster than their size suggests, because only a few experts work per token, but their total weights still have to be stored somewhere: memory, or a fast SSD the app streams from.",
     "typical": "**2 – 9B** for everyday use on a 16 GB Mac; **Up to 2B** for drafting, quick experiments and training.",
     "source": "kit `registration.fit`.",
     "options": {}

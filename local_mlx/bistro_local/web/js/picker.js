@@ -2,7 +2,7 @@
 // Four scopes: this Mac (loaded and recent, the library, saved quantized copies, the Hugging Face cache), the
 // Hugging Face Hub (searched with the Hub's own organisation: task, format, size, sort, and the model tree of
 // quantized versions, fine-tunes, adapters and merges), OpenRouter, and remote GPUs.
-// Weights are never fetched silently: a Hub load above 2 GB, or one that will not fit in memory, asks first.
+// Load always runs the model the person picked; a model that may not fit gets a note naming the ways to lighten it.
 import { S, h, get, set, prop, api } from './core.js';
 import { rpc } from './rpc.js';
 import { request } from './modules/common.js';
@@ -55,7 +55,6 @@ const WEIGHTS_RE = /\.(?:safetensors|gguf|bin|pt|pth)$/i;
 // Folders that hold work in progress or test output, never a model a person chose to keep.
 const JUNK_RE = /\/\.staging\/|^\/private\/tmp\/|^\/tmp\/|\/scratchpad\/|\/_test\/|\/\.cache\/bistro-/;
 const HASHY = /^[0-9a-f]{24,}$/i;
-const GUARD_BYTES = 2e9;
 
 const TASKS = [['text', 'Text', 'text-generation'], ['vision', 'Vision + text', 'image-text-to-text'],
   ['embed', 'Embeddings', 'feature-extraction'], ['speech', 'Speech', 'automatic-speech-recognition'], ['any', 'Any task', '']];
@@ -146,7 +145,7 @@ export async function openPicker(at, { focus = true } = {}) {
   const state = {
     scope: 'mac', group: 'all', query: '',
     task: 'text', format: 'all', size: 'any', sort: 'trending_score', fitsOnly: false, tree: null,
-    hubLoading: false, hubError: '', loading: true, busy: '', guard: null, visible: 60,
+    hubLoading: false, hubError: '', loading: true, busy: '', visible: 60,
     orPrice: 'all', orKind: '', orSort: 'free', orLoading: false, orError: '', orTotal: 0,
   };
   let local = [], hub = [], machines = [], selected = null, confirmDelete = false;
@@ -195,7 +194,7 @@ export async function openPicker(at, { focus = true } = {}) {
   }
 
   function setScope(key) {
-    state.scope = key; state.visible = 60; state.guard = null;
+    state.scope = key; state.visible = 60;
     if (key === 'hub' && !hub.length && !state.hubLoading) fetchHub();
     if (key === 'openrouter' && !hosted.length && !state.orLoading) fetchOpenRouter();
     renderFacets(); scheduleRender();
@@ -431,21 +430,21 @@ export async function openPicker(at, { focus = true } = {}) {
     return b;
   }
 
-  function guardBlock(item) {
-    const b = item.download_bytes;
+  // A note, never a gate: Load always runs the model the person picked. When the weights may not fit in memory
+  // as stored, the note names the ways the app can make them lighter, and the person decides.
+  function fitNote(item) {
+    const status = item.fits?.status;
+    if (!status || status === 'ok' || status === 'unknown') return null;
     const [fitText] = fitOf(item);
     const t = trees.get(item.id);
-    // Only builds of the same family that are clearly smaller and fit this machine are worth offering instead.
-    const smaller = b ? [...(t?.mlx || []), ...(t?.gguf || [])]
-      .filter(x => x.same_model && x.estimated_bytes && x.estimated_bytes < b * 0.85 && x.fits?.status === 'ok')
-      .sort((p, q) => q.estimated_bytes - p.estimated_bytes).slice(0, 3) : [];
-    const yes = btn(`Download${b ? ` ${sizeText(item)}` : ''} and load`, () => { state.guard = null; loadItem(item, true); }, { primary: true, note: 'frame.picker-guard' });
-    const no = btn('Cancel', () => { state.guard = null; renderDetail(item); });
-    return h('div', { class: 'mxp-guard', role: 'alert', 'data-note': 'frame.picker-guard', 'data-tiph': 'Download check' },
-      h('strong', null, b ? `This downloads ${sizeText(item)} to this Mac.` : 'The download size is unknown until the files are read.'),
-      h('p', null, item.fits?.status === 'ok' ? 'It should fit in memory once loaded.' : `${fitText}: ${item.fits?.basis || 'it may not fit in memory as stored.'}`),
-      smaller.length ? h('div', { class: 'mxp-ready' }, h('span', null, 'Smaller builds that fit'), ...smaller.map(x => variantLink(x, t))) : null,
-      h('div', { class: 'mxp-actions' }, yes, no));
+    const ways = [
+      'quantize as it loads (MLX 4, 6 or 8-bit, NF4, HQQ and more, in Set up)',
+      'keep some blocks resident and stream the rest from the SSD (Resident blocks)',
+      'for mixture-of-experts models, keep only the busiest experts in memory (Expert slots)',
+    ];
+    if ((t?.mlx || []).length || (t?.gguf || []).length) ways.push('or pick a ready-made build under Ready to run here');
+    return h('div', { class: 'mxp-fitnote', 'data-note': 'frame.picker-fit', 'data-tiph': 'Fit' },
+      h('p', null, `${fitText}: ${item.fits?.basis || 'it may not fit in memory as stored.'} Load runs it as chosen. Ways to make it lighter: ${ways.join('; ')}.`));
   }
 
   function renderDetail(item) {
@@ -481,7 +480,7 @@ export async function openPicker(at, { focus = true } = {}) {
       kv('Architecture', item.facts?.architecture || item.config?.architectures?.[0] || ''), kv('License', item.card?.license || ''),
       kv('Updated', item.updated ? age(item.updated) : ''), kv('Downloads', item.downloads ? count(item.downloads) : ''));
     const parts = [head, h('div', { class: 'mxp-actions', 'data-note': 'frame.picker-detail-actions', 'data-tiph': 'Actions' }, ...actions)];
-    if (state.guard && itemKey(state.guard) === itemKey(item)) parts.push(guardBlock(item));
+    if (!item.remoteModel) { const note = fitNote(item); if (note) parts.push(note); }
     parts.push(facts);
     const summary = cardSummary(item.readme);
     if (summary) parts.push(h('section', { class: 'mxp-sec' }, h('h3', null, 'From its card'), ...summary.split('\n\n').map(p => h('p', { class: 'mxp-prose' }, p))));
@@ -507,7 +506,6 @@ export async function openPicker(at, { focus = true } = {}) {
   function selectItem(item) {
     if (!item) return;
     selected = item; confirmDelete = false;
-    if (state.guard && itemKey(state.guard) !== itemKey(item)) state.guard = null;
     renderDetail(item); scheduleRender();
     if (!item.local && !item.remoteModel && !item.machine && REPO_RE.test(item.id)) { inspectHub(item); fetchTree(item); }
     if (item.or && !orFull.has(item.or.id)) {
@@ -564,17 +562,11 @@ export async function openPicker(at, { focus = true } = {}) {
   }
 
   // ── actions ─────────────────────────────────────────────────────────────────
-  async function loadItem(item, confirmed = false) {
+  async function loadItem(item) {
     if (!item || state.busy) return;
     if (item.or) { await loadOpenRouterModel(orFull.get(item.or.id) || item.or, close); return; }
-    const fromHub = !item.local && !item.remoteModel && !item.machine;
-    if (fromHub && !confirmed && (item.download_bytes == null || item.download_bytes > GUARD_BYTES || item.fits?.status !== 'ok')) {
-      state.guard = item; selectItem(item); return;
-    }
     setBusy('load');
     try {
-      // The server refuses an unconfirmed large Hub download; a yes here (or a small model that fits) clears it.
-      if (fromHub && REPO_RE.test(item.id)) await request('/api/hub/confirm-download', { id: item.id });
       await chooseItem(item);
       close();
       await UI.modelPanel.load();

@@ -105,7 +105,7 @@ def _receipt(bundle, spec):
 
 
 def _load_model(settings, cancelled=None):
-    from .. import dual, kv_formats, library, paths, serve
+    from .. import dual, kv_formats, library, serve
     from . import history, state
     from .execution import _LOAD_CACHE, attach, configure
     from .precision import TORCH_QUANTS, canonical, normalize_precision
@@ -147,7 +147,6 @@ def _load_model(settings, cancelled=None):
         raise RpcError("MLX is not installed here", "Choose an installed backend.")
     if not settings.repo.strip():
         raise RpcError("Choose a model before loading", "Select a model from the Menu.")
-    paths.require_download_confirmed(settings.repo)
     precision = canonical(settings.precision)
     effective = settings.backend
     mode = modes[effective]

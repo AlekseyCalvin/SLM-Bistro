@@ -122,9 +122,9 @@
 .mxp-variant { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; padding: .12rem 0; }
 .mxp-variant > span { min-width: 0; overflow-wrap: anywhere; }
 .mxp-variant > small { flex: none; font-family: var(--mxp-fact); font-size: .9rem; color: var(--nx-sepia); }
-.mxp-guard { display: flex; flex-direction: column; gap: .45rem; padding: .7rem .8rem; border: 1px solid rgba(240, 168, 72, .55); background: rgba(240, 168, 72, .06); }
-.mxp-guard strong { font-family: var(--mxp-name); font-weight: 600; font-size: 1.08rem; color: var(--nx-amber); }
-.mxp-guard p { margin: 0; font-family: var(--nx-ui); font-size: .98rem; line-height: 1.45; color: var(--nx-ink-soft); }
+.mxp-fitnote { display: flex; flex-direction: column; gap: .45rem; padding: .7rem .8rem; border: 1px solid rgba(240, 168, 72, .55); background: rgba(240, 168, 72, .06); }
+.mxp-fitnote strong { font-family: var(--mxp-name); font-weight: 600; font-size: 1.08rem; color: var(--nx-amber); }
+.mxp-fitnote p { margin: 0; font-family: var(--nx-ui); font-size: .98rem; line-height: 1.45; color: var(--nx-ink-soft); }
 .mxp-file { display: flex; justify-content: space-between; gap: .8rem; font-family: var(--mxp-fact); font-size: .9rem; color: var(--nx-ink-soft); padding: .1rem 0; }
 .mxp-file span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mxp-copy { padding: .1rem 0; }

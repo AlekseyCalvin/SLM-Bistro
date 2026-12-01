@@ -345,6 +345,8 @@ Draft several likely tokens and let the loaded model check them together.
 
 Decoding normally asks the full model for one token at a time. Speculation adds a cheaper proposer and verifies a block with the target model. Accepted tokens amortize the target’s weight reads and dispatches. When a proposal is rejected, the verifier resumes from that position and corrects the sample. Verification determines which tokens enter the answer. Speed depends on useful tokens per check, the cost of the proposal, and whether the target can verify several positions efficiently. Compare total decode rate against Off with the same prompt, sampling, cache and precision. Quantization and cache paths that behave differently across batch shapes need their own alignment check.
 
+Read acceptance alongside the amount of work proposed. High acceptance on a handful of drafts can have little effect on the whole reply. If a repetitive prompt speeds up but ordinary chat loses time, try Automatic for mixed use or pin Off for that workload.
+
 Typical: Start with Automatic. Four proposed tokens is this deck’s starting point. Use Off as the baseline and compare acceptance and tok/s on repeated and original text.
 
 #### auto
@@ -388,6 +390,10 @@ The setup picks a skip pattern against the prompt. Skipping more work makes each
 Load a checkpoint trained to propose a block using the target’s intermediate states.
 
 DFlash, DFlash2, DSpark and DFlare need the target revision, feature sites, and layout they were trained against. A block proposer can make more than one useful suggestion per check, especially when the verifier efficiently reads a batch. It adds weights, feature reads and cache. Pick a matched variant and compare accepted tokens per check and end-to-end rate. A small standalone language model belongs under Draft model.
+
+#### block drafter (DFlash · DSpark · DFlash2 · DFlare)
+
+Choose a trained block proposer that targets this checkpoint. Match the target revision and the features the draft consumes, then compare accepted tokens per check and the total decode rate with Off.
 
 #### mtp
 
@@ -2256,7 +2262,10 @@ Model authors often set temperature, truncation and output length for a particul
 
 Collapse the setup deck and return to the work area.
 
-Setup or Escape closes this panel. Per-model choices stay in Setup when you reopen it. The model in memory changes when Load completes.
+Setup or Escape closes this panel. Weight, cache and speed choices stay with the checkpoint when you reopen it. The backend remains selected across checkpoints. Use Load in the deck or Load model in the Menu to apply the saved setup to the model in memory.
+
+Typical: Fold the deck while you work in chat. Reopen it to review the next load before changing formats.
+Source: The launch deck and saved model preferences.
 
 ### bistro.deck-downloads
 
@@ -2585,49 +2594,45 @@ Source: TurboQuant (Zandieh et al. 2025); Bistro `engine/kv_codebook.py`, `engin
 
 Optimum-Quanto's portable integer weights, with per-channel scales and a small kernel surface.
 
-Quanto replaces each Linear with a module that stores int8 or int4 codes and per-channel scales. It is portable: the same checkpoint loads on CPU, CUDA and MPS, and the saved safetensors carry the codes rather than a framework-specific opaque layout. The trade is speed. On CPU, int8 and int4 have real kernels; on MPS, int8 dequantizes each call, and the 4-bit MPS extension does not build against this torch (it is compiled as C++17 and rejects `<bit>`), so the deck offers int8 there and leaves int4 to CPU and CUDA. The deck also shows the native PyTorch CPU formats separately: dynamic int8, weight-only int4 and the KleidiAI 4-bit scheme are faster than Quanto on this machine.
+Quanto replaces each Linear with a module that stores int8 or int4 codes and per-channel scales. It is portable: the same checkpoint loads on CPU, CUDA and MPS, and the saved safetensors carry the codes rather than a framework-specific opaque layout. The trade is speed. On CPU, int8 and int4 have real kernels; on MPS, int8 dequantizes each call, and the 4-bit MPS extension does not build against this torch (it is compiled as C++17 and rejects `<bit>`), so the deck offers int8 there and leaves int4 to CPU and CUDA. The deck also shows PyTorch's own CPU formats separately: dynamic int8, weight-only int4 and the KleidiAI 4-bit scheme are faster than Quanto on this machine.
 
-On SmolLM2-135M, Quanto int8 measured a KL of 0.0035 at 42 tok/s on CPU and 69 tok/s on MPS; int4 measured 0.272 at 11 tok/s on CPU, and its MPS path fails to build here. The int8 MPS result is useful when a model must shrink and the native MPS int4 kernel is unsuitable; the CPU int8 kernel is slower than PyTorch's own int8 weight-only path. Treat Quanto as the portable fallback when a native kernel is missing, not as the fastest choice on a machine that has one.
+On SmolLM2-135M, Quanto INT8 measured a KL of 0.0035 at 42 tok/s on CPU and 69 tok/s on MPS. INT4 measured 0.272 at 11 tok/s on CPU. Its MPS path failed to build. Quanto INT8 on MPS is an option when you need smaller weights and the built-in INT4 path is unsuitable. On CPU, PyTorch's weight-only INT8 ran faster.
 
-Typical: Quanto int8 on MPS when a smaller copy is needed and the native MPS int4 kernel is not suitable; native CPU formats on CPU.
+Typical: Try Quanto INT8 for a smaller MPS load when built-in INT4 is unsuitable. On CPU, start with weight-only INT8.
 Source: huggingface/optimum-quanto; Bistro `engine/precision.py`, `bistro/engine.py`; measurement on SmolLM2-135M (2026-11-26).
 
 ### bistro.quant-bitsandbytes
 
 NF4 and LLM.int8() from bitsandbytes: weights quantized as the checkpoint loads, with no calibration data.
 
-NF4 stores 4-bit NormalFloat codes, spaced to match the bell-shaped spread of trained weights, with a quantized scale per block of 64 ("double quantization"). It is the format QLoRA trains on, so an adapter trained in ATELIER on an NF4 base meets the same weights here. LLM.int8() keeps 8-bit weights and routes the few outlier columns through float, which matters for models above about 6B where those outliers appear.
+NF4 stores 4-bit NormalFloat codes, spaced to match the bell-shaped spread of trained weights, with a quantized scale per block of 64 ("double quantization"). It is the format QLoRA trains on, so an adapter trained in ATELIER on an NF4 base meets the same weights here; the QLoRA paper reports NF4 fine-tuning matching 16-bit fine-tuning on its benchmarks. LLM.int8() keeps 8-bit weights and routes the few outlier feature columns through 16-bit arithmetic. Its paper reports no loss in perplexity or zero-shot accuracy up to 175B parameters, the scale where those outliers dominate.
 
-Where each runs:
-- **NF4** loads on the CPU and moves to the Mac's GPU whole. On SmolLM2-135M it ran 98 tok/s on MPS against 182 for float16; a model that small is limited by kernel launches rather than memory, so larger models have not been measured yet.
-- **LLM.int8()** is offered on CPU and CUDA. On MPS part of its state stays on the CPU, and it measured 11 tok/s, so the deck leaves it out there.
+How fast either runs depends on the kernel bitsandbytes has for the device and on the batch: single-sequence decoding reads every weight once per token, so a 4-bit kernel that dequantizes inside the matrix multiply moves a quarter of the bytes. The deck lists the schemes the installed bitsandbytes has a backend for on each device, and the app keeps the combination that runs best for the model and machine in use.
 
-The deck reads the installed package's per-device backends before offering a row.
-
-Typical: NF4 to run a torch-only architecture in a quarter of its float memory, or to match a QLoRA adapter's base; MLX 4-bit is faster where MLX supports the model.
-Source: Dettmers et al. 2023, QLoRA / NF4; Dettmers et al. 2022, LLM.int8(); bitsandbytes; measured 2026-11-30 on an M3 (SmolLM2-135M, greedy, 32 tokens).
+Typical: NF4 to fit a torch-only architecture in about a quarter of its 16-bit memory, or to match a QLoRA adapter's base; LLM.int8() for an 8-bit copy of a large model whose outliers break plain int8.
+Source: Dettmers et al. 2023, QLoRA (NF4, double quantization); Dettmers et al. 2022, LLM.int8(); bitsandbytes-foundation/bitsandbytes.
 
 ### bistro.quant-torchao
 
-torchao's weight-only int8 and int4 linears, PyTorch's own quantized tensor types.
+torchao's weight-only int8 and int4 linears: PyTorch's own quantized tensor types.
 
-torchao replaces each linear's weight with a quantized tensor subclass that dequantizes inside the matrix multiply. Int8 weight-only halves memory with errors near 0.5% per layer. Int4 (groups of 128) quarters it, but recent torchao releases run int4 through the separate mslk kernel package, which has no macOS build yet, so the deck offers int4 only where mslk imports.
+torchao replaces each linear's weight with a quantized tensor subclass that dequantizes inside the matrix multiply. Int8 weight-only halves weight memory with very small error; int4 with groups of 128 quarters it. Combined with `torch.compile`, these are the kernels behind PyTorch's published gpt-fast and torchao figures for fast single-batch decoding on CUDA. Recent torchao releases route int4 through a separate kernel package (mslk), so int4 appears where that package is installed.
 
-On the Mac's GPU, torchao int8 loaded but a whole float16 model answered end-of-text at once, so the deck offers torchao on CPU and CUDA only. A saved torchao checkpoint needs the same torchao version to load, so the deck treats it as an on-load conversion rather than a portable file.
+A torchao-quantized checkpoint stores tensor subclasses that need a compatible torchao to reload, so the deck treats torchao as an on-load conversion; to keep a portable quantized file, save through a format such as safetensors with a scheme the loader recognises.
 
-Typical: torchao int8 on CPU for a half-size copy with almost no quality change; on CUDA, int4 with mslk installed.
-Source: pytorch/ao; measured 2026-11-30 on an M3 (SmolLM2-135M, float16, MPS).
+Typical: int8 weight-only for a half-size copy with almost no quality change; int4 with torch.compile on CUDA for fast decoding.
+Source: pytorch/ao (README, quantization API); PyTorch blog, "Accelerating Generative AI with PyTorch II: GPT, Fast" (2023).
 
 ### bistro.quant-hqq
 
-Half-Quadratic Quantization: per-group scales fitted without calibration data, in seconds.
+Half-Quadratic Quantization: per-group scales and zero points fitted without calibration data, in seconds to minutes.
 
-HQQ fits each group's scale and zero point by minimizing a half-quadratic objective, alternating between the codes and the scale. It needs no calibration text and no pass over a dataset, so a large model converts in seconds to minutes; quality usually sits between plain affine rounding and GPTQ at the same width. The deck offers 4-bit and 8-bit with groups of 64.
+HQQ fits each group's scale and zero point by minimizing a half-quadratic objective that tolerates outlier weights, alternating between the codes and the parameters. It needs no calibration text and no pass over a dataset, which is why its authors report quantizing a 70B model in a few minutes, against hours for calibration-based methods such as GPTQ, at comparable quality for 4-bit. The deck offers 4-bit and 8-bit with groups of 64; HQQ itself also supports 1, 2 and 3 bits.
 
-On the Mac's GPU the float model moves first and HQQ quantizes it there. On SmolLM2-135M, 8-bit matched float16's greedy answer token for token over 48 tokens, and 4-bit departed at a near-tie after 20; speeds were 49 and 37 tok/s against 182 for float16. The quantized layers run through plain torch operations rather than a fused kernel, so HQQ saves memory more than it saves time.
+Speed depends on the inference backend. HQQ can hand its weights to fused low-bit kernels (torchao's int4 tinygemm, GemLite, BitBLAS) where the device has them; without one, each layer dequantizes before a normal matrix multiply, which saves memory but not time. The app picks the fastest backend installed for the device.
 
-Typical: HQQ 8-bit for a near-lossless half-size copy of a torch-only model; HQQ 4-bit when memory is the limit and no calibration data is at hand.
-Source: mobiusml/hqq; Badri & Shaji 2023; measured 2026-11-30 on an M3 (SmolLM2-135M).
+Typical: HQQ 4-bit for a quick, calibration-free quarter-size copy of any torch model; 8-bit when near-lossless output matters more than size.
+Source: Badri & Shaji 2023, "Half-Quadratic Quantization of Large Machine Learning Models" (mobiusml blog); mobiusml/hqq (`hqq/utils/patching.py`, backends).
 
 ### bistro.quant-gguf
 
@@ -2655,7 +2660,7 @@ Source: Bistro `kernels/mps_int4.py`; triton-msl int4 GEMV; `tests/gpu/claude_mp
 
 PyTorch's own CPU quantizers: dynamic int8/fp16, weight-only int8/int4 and the Arm 4-bit scheme.
 
-The dynamic schemes quantize activations on every call and weights in blocks; the weight-only schemes keep bf16 activations and pack the weights. `dynamic_int8` is the broad fallback, `dynamic_fp16` keeps greedy outputs closer to float, and `int4_weight_only` is the smallest native CPU format. `dynamic_int4` is the Arm KleidiAI path: int4 weights with bf16 group scales and int8 activations per row, and it is offered only on Arm CPUs where PyTorch reports the KleidiAI backend. On SmolLM2-135M CPU the measured KL was 0.353 for dynamic int8, 0.264 for dynamic int4, 0.269 for int4 weight-only and 0.004 for int8 weight-only; decode speed moved between 24 and 97 tok/s depending on load, so compare the formats on the same run rather than across runs. The labels name the kernel each one uses.
+The dynamic schemes quantize activations on every call and weights in blocks; the weight-only schemes keep bf16 activations and pack the weights. `dynamic_int8` is the broad fallback, `dynamic_fp16` keeps greedy outputs closer to float, and `int4_weight_only` is the smallest built-in CPU format. `dynamic_int4` is the Arm KleidiAI path: int4 weights with bf16 group scales and int8 activations per row, and it is offered only on Arm CPUs where PyTorch reports the KleidiAI backend. On SmolLM2-135M CPU the measured KL was 0.353 for dynamic int8, 0.264 for dynamic int4, 0.269 for int4 weight-only and 0.004 for int8 weight-only; decode speed moved between 24 and 97 tok/s depending on load, so compare the formats on the same run rather than across runs. The labels name the kernel each one uses.
 
 Typical: `int4_weight_only` for the smallest native CPU copy, `dynamic_int8` for a safe default, `dynamic_int4` on Arm when KleidiAI is available.
 Source: PyTorch `torch.ao.quantization`, `torch._weight_int4pack_mm_for_cpu`, KleidiAI; Bistro `cpu_quant.py`, `bistro/cpu_kernels.py`.

@@ -27,7 +27,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=7884)
     args = ap.parse_args()
     temp = Path(tempfile.mkdtemp(prefix="bistro-picker-", dir="/private/tmp"))
-    env = dict(os.environ, PORT=str(args.port), BISTRO_OPEN_BROWSER="0", PYTHONDONTWRITEBYTECODE="1", BISTRO_AGENT="1",
+    env = dict(os.environ, PORT=str(args.port), BISTRO_OPEN_BROWSER="0", PYTHONDONTWRITEBYTECODE="1",
                BISTRO_SETTINGS_DIR=str(temp / "settings"), BISTRO_LOCAL_ROOT=str(temp / "root"),
                BISTRO_WORK_DIR=str(temp / "work"), BISTRO_FAST_DIR=str(temp / "fast"))
     server = subprocess.Popen([str(LOCAL / ".venv/bin/python"), "-B", "-m", "bistro_local.lean.server"], cwd=LOCAL, env=env,

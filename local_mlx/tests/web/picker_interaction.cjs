@@ -66,22 +66,21 @@ const WIDTHS = [1280, 1600, 2000];
 
     step('enter the quantized tree and filter to MLX');
     await dlg.locator('.mxp-row[data-key="Qwen/Qwen3-8B"]').click();
+    const note = detail.locator('.mxp-fitnote');   // 16 GB in bfloat16: more than a 16 GB Mac holds as stored
+    await note.waitFor({ timeout: 30000 });
+    assert.match(await note.innerText(), /Load runs it as chosen/);
+    assert.equal(await detail.getByRole('alert').count(), 0, 'the fit note never blocks');
     await quantized.waitFor();
     await quantized.click();
     await dlg.getByRole('button', { name: 'Back to search' }).waitFor({ timeout: 10000 });
     await dlg.locator('.mxp-chips[aria-label="Format"] button').filter({ hasText: /^MLX$/ }).click();
     await page.waitForFunction(() => [...document.querySelectorAll('.mxp-row')].some(r => /MLX · 4-bit/.test(r.textContent)), null, { timeout: 30000 });
 
-    step('Load on a 4-bit build stops at the download check; Cancel downloads nothing');
+    step('a ready-made 4-bit build offers Load with no confirmation step');
     await rows.filter({ hasText: /MLX · 4-bit/ }).first().click();
     await detail.getByText('From its card').waitFor({ timeout: 30000 });
-    await detail.getByRole('button', { name: 'Load', exact: true }).click();
-    const guard = detail.getByRole('alert');
-    await guard.waitFor({ timeout: 5000 });
-    assert.match(await guard.innerText(), /This downloads [\d.]+ GB/);
-    await guard.getByRole('button', { name: 'Cancel' }).click();
-    await guard.waitFor({ state: 'detached', timeout: 5000 });
-    assert.equal(loads.length, 0, 'no load request was sent');
+    assert.equal(await detail.getByRole('alert').count(), 0);
+    assert.ok(await detail.getByRole('button', { name: 'Load', exact: true }).isEnabled());
 
     step('OpenRouter scope lists the catalog in place; every search word must match');
     await dlg.locator('.mxp-scope[data-scope="openrouter"]').click();

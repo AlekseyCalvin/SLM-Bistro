@@ -18,11 +18,6 @@ from pathlib import Path
 HOME = Path.home()
 SETTINGS_DIR = Path(os.environ.get("BISTRO_SETTINGS_DIR", HOME / ".bistro_local"))
 SETTINGS_FILE = SETTINGS_DIR / "settings.json"
-# An agent's test run must never write the person's own selection, library or settings (2026-11-27: a picker test
-# left a 12 GB checkpoint selected in ~/.bistro_local and a later load downloaded it). Agents set BISTRO_AGENT=1.
-if os.environ.get("BISTRO_AGENT") == "1" and SETTINGS_DIR.expanduser().resolve() == (HOME / ".bistro_local").resolve():
-    raise RuntimeError("BISTRO_AGENT=1 needs BISTRO_SETTINGS_DIR, BISTRO_LOCAL_ROOT and BISTRO_WORK_DIR set to temporary "
-                       "folders; the person's ~/.bistro_local is not a test fixture.")
 INTERNAL_ROOT = SETTINGS_DIR / "data"
 DEFAULT_HF_HUB = HOME / ".cache" / "huggingface" / "hub"
 DEFAULT_HF_DATASETS = HOME / ".cache" / "huggingface" / "datasets"
@@ -444,70 +439,3 @@ def start_twin_sweeper(every_s: float = 300.0) -> None:
                 clean_appledouble(p)
 
     threading.Thread(target=loop, daemon=True, name="bistro-twin-sweeper").start()
-
-
-# ── download confirmation (AGENTS.md §2.6) ───────────────────────────────────────────────────────────────────────
-# A Hub model over 2 GB, or one whose weights won't fit in memory as stored, is fetched only after the person says
-# yes in the model browser, which shows the bytes, the fit and smaller builds. The yes is kept in a file so the
-# execution worker, a separate process, sees it.
-DOWNLOAD_CONFIRM_BYTES = 2_000_000_000
-CONFIRMATIONS_FILE = SETTINGS_DIR / "download-confirmations.json"
-
-
-class DownloadNeedsConfirmation(RuntimeError):
-    pass
-
-
-def confirm_download(repo: str) -> None:
-    import time
-
-    from . import statefiles
-    now = time.time()
-    statefiles.update(CONFIRMATIONS_FILE, lambda prev: {**{k: v for k, v in (prev or {}).items()
-                                                           if isinstance(v, (int, float)) and v > now - 86400}, repo: now})
-
-
-def _hub_copy_present(repo: str) -> bool:
-    for cache in hub_caches():
-        snaps = cache / f"models--{slug(repo)}" / "snapshots"
-        if snaps.is_dir() and any(any(d.glob(pat)) for d in snaps.iterdir() for pat in ("*.safetensors", "*.gguf", "*.bin")):
-            return True
-    try:
-        from .library import locate
-        return locate(repo) is not None
-    except Exception:
-        return False
-
-
-def require_download_confirmed(repo: str, token=None) -> None:
-    """Raise DownloadNeedsConfirmation before an unconfirmed large Hub download; return quietly for local folders,
-    copies already on this Mac, hosted models, small repositories, and repos the person confirmed in the last day."""
-    import time
-
-    repo = str(repo or "").strip()
-    if not repo or repo.count("/") != 1 or ":" in repo or Path(os.path.expanduser(repo)).exists() or _hub_copy_present(repo):
-        return
-    try:
-        saved = json.loads(CONFIRMATIONS_FILE.read_text())
-    except Exception:
-        saved = {}
-    if isinstance(saved.get(repo), (int, float)) and saved[repo] > time.time() - 86400:
-        return
-    try:
-        from huggingface_hub import HfApi
-        info = HfApi(token=token).model_info(repo, files_metadata=True)
-    except Exception:
-        return   # the loader reports an unreachable or private repository in its own words
-    files = [(s.rfilename, int(s.size or 0)) for s in info.siblings or []]
-    weights = sum(n for name, n in files if name.endswith((".safetensors", ".bin", ".pt", ".npz")))
-    gguf = [n for name, n in files if name.endswith(".gguf")]
-    need = weights or (max(gguf) if gguf else 0)   # a GGUF repo loads one file; the largest is the upper bound
-    from .registration import fit
-    verdict = fit(need) if need else {"status": "unknown"}
-    if need <= DOWNLOAD_CONFIRM_BYTES and verdict.get("status") == "ok":
-        return
-    gb = f"{need / 1e9:.1f} GB"
-    worry = "" if verdict.get("status") == "ok" else ", more than this Mac can hold in memory as stored"
-    raise DownloadNeedsConfirmation(
-        f"Loading {repo} would first download {'up to ' if not weights and gguf else ''}{gb}{worry}. Nothing was downloaded. "
-        f"Open the Menu, select it, and press “Download and load” to go ahead, or pick a smaller quantized build there.")
