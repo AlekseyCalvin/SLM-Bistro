@@ -77,11 +77,16 @@ def select(repo, **options):
     value = {"id": repo, "repo": item.get("base") or repo, "name": item.get("name") or repo.split("/")[-1],
              "adapter": item.get("adapter") or (repo if item.get("kind") == "adapter" else ""),
              "metadata": metadata, **options}
-    previous = active()
-    value['runtime_options']=previous.get('runtime_options',{})
-    if previous.get("id") == repo:
-        value = dict(previous, **value)
-    statefiles.write(paths.SETTINGS_DIR / "workspace.json", value)
+    from .prefs import values
+
+    def commit(previous):
+        selected = dict(previous, **value) if previous.get("id") == repo else dict(value)
+        previous_options = previous.get("runtime_options", {})
+        selected["runtime_options"] = deck_runtime(selected, values("model")) or (
+            {} if "backend" in previous_options else previous_options)
+        return selected
+
+    value = statefiles.update(paths.SETTINGS_DIR / "workspace.json", commit)
     from .progress import publish
     publish("workspace",value)
     return value
@@ -95,10 +100,65 @@ def set_parameters(value):
     return data
 
 
+RUNTIME_FIELDS = ("dtype_choice", "quant_choice", "load_mode", "attn_impl", "rope_mode", "rope_factor")
+_DECK_MODES = {"auto": "MLX (auto → torch)", "mlx": "MLX only",
+               "torch-mps": "torch · MPS", "torch-cpu": "torch · CPU", "torch-cuda": "torch · CUDA"}
+
+
+def deck_runtime(state, preferences):
+    """Project the active checkpoint's launch preferences for workspace consumers."""
+    from .engine.precision import TORCH_QUANTS, normalize_precision
+
+    key = "spec:" + (state.get("repo") or state.get("id") or "")
+    if key not in preferences and "backend" not in preferences and "remote_backend" not in preferences:
+        return {}
+    options = dict(precision="keep", attention="auto", compile=False, kernel_policy="builtin")
+    for key, value in preferences.get(key, {}).items():
+        parts = key.split(".")
+        node = options
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+    backend = preferences.get("remote_backend") or preferences.get("backend") or "auto"
+    options["backend"] = backend
+    options.setdefault("kv", {}).setdefault("format", "auto")
+    options.setdefault("speculative", {}).setdefault("mode", "auto")
+    precision = options.get("precision", "keep")
+    if precision == "custom":
+        precision = options.get("precision_plan", {})
+    route = backend
+    if route == "auto":
+        route = "torch-cpu" if isinstance(precision, str) and precision in TORCH_QUANTS else "mlx"
+    dtype, quant, _ = normalize_precision(precision, route)
+    return dict(options, dtype_choice=dtype, quant_choice=quant, attn_impl=options["attention"],
+                load_mode=_DECK_MODES.get(backend, backend))
+
+
+def sync_deck_runtime():
+    from .prefs import values
+
+    file = paths.SETTINGS_DIR / "workspace.json"
+    if not file.exists():
+        return
+    def project(state):
+        options = deck_runtime(state, values("model"))
+        return dict(state, runtime_options=options) if options and state.get("id") else state
+    statefiles.update(file, project)
+
+
+def update_runtime(options):
+    def merge(state):
+        current = state.get("runtime_options", {})
+        if "backend" in current:   # The launch deck owns the active checkpoint's preferences.
+            return state
+        return dict(state, runtime_options={**current, **options})
+    statefiles.update(paths.SETTINGS_DIR / "workspace.json", merge)
+
+
 def set_runtime(*values):
-    names=('dtype_choice','quant_choice','load_mode','attn_impl','rope_mode','rope_factor')
-    options=dict(zip(names,values))
-    statefiles.update(paths.SETTINGS_DIR/'workspace.json',lambda s:dict(s,runtime_options=options))
+    update_runtime(dict(zip(RUNTIME_FIELDS, values)))
 
 
 def register_artifact(folder, base, runtime="torch"):

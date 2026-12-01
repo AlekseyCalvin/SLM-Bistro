@@ -93,13 +93,17 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   fold.onclick = () => toggle(false);
   panel.append(stations, foot, fold);
 
+  const barAction = button => {
+    const component = S.comps[button.dataset.cid]?.p;
+    return component?.elem_id || (/^Model…?$/i.test(component?.value || '') ? 'nx-setup-action' : '');
+  };
   const sync = () => {
-    document.querySelectorAll('#bar-model button').forEach(b => {
-      if (!/^(model|setup)\b/i.test(b.textContent.trim())) return;
-      b.setAttribute('aria-expanded', String(open)); b.classList.toggle('mp-open', open);
-      const walker = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
-      for (let n = walker.nextNode(); n; n = walker.nextNode()) if (/model/i.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace(/model…?/i, 'Setup');
-    });
+    const button = [...bars.querySelectorAll('#bar-model button')].find(b => barAction(b) === 'nx-setup-action');
+    if (!button) return;
+    button.setAttribute('aria-expanded', String(open));
+    button.setAttribute('aria-controls', panel.id);
+    button.classList.toggle('mp-open', open);
+    if (button.textContent.trim() === 'Model…') button.textContent = 'Setup';
   };
 
   const val = k => D.spec[k] ?? D.rows[k]?.default;
@@ -108,6 +112,9 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   // A session temporarily overrides the saved local backend. Older preferences
   // stored the session in the backend slot and have no previous choice to recover.
   const preferredBackend = () => pf.get('remote_backend') || pf.get('backend', 'auto');
+  function saveChoices() {
+    pf.flush().catch(e => toast({ kind: 'err', title: 'Could not save Setup', text: e.message }));
+  }
   function chooseBackend(backend) {
     if (isRemote(backend)) pf.set('remote_backend', backend);
     else {
@@ -118,6 +125,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   const selectMachine = async s => {
     if (!pf) await modelPrefs;
     chooseBackend('remote:' + s.id);
+    saveChoices();
     toggle(true);
   };
   function restoreReleasedBackend(compute, redraw = true) {
@@ -127,6 +135,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const previous = pf.get('backend', 'auto');
     const restored = isRemote(previous) ? 'auto' : previous;
     chooseBackend(restored);
+    saveChoices();
     if (D.spec.backend === selected) {
       D.spec.backend = restored;
       D.plan = null;
@@ -143,11 +152,50 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }
   // a nested LoadSpec ({kv: {bits}, precision_plan: {mlp}}) as the deck's flat keys ('kv.bits', 'precision_plan.mlp')
   const flatSpec = o => { const flat = {}; const walk = (x, pre = '') => { for (const [k, v] of Object.entries(x || {})) { if (v && typeof v === 'object' && !Array.isArray(v)) walk(v, pre + k + '.'); else flat[pre + k] = v; } }; walk(o); return flat; };
+  function restoreDraft(saved) {
+    const { repo: _repo, backend: _backend, precision, ...rest } = saved || {};
+    if (precision && typeof precision === 'object') {
+      return flatSpec({ ...rest, precision: 'custom', precision_plan: precision });
+    }
+    return flatSpec(precision == null ? rest : { ...rest, precision });
+  }
+  const loadOptions = (r, backend) => rpc('engine.options', { repo: r, backend });
+  const optionRows = rows => Object.fromEntries(rows.map(row => [row.key, row]));
+  const routeChoices = ['precision', 'attention', 'kv.format', 'kv.bits', 'kv.device_format',
+    'speculative.mode', 'compile', 'kernel_policy'];
+  function readyDraft(saved, rows, backend) {
+    const spec = { ...saved, backend };
+    // An older implicit Off is Automatic. An explicit selection carries its pin.
+    if (rows['speculative.mode']?.default === 'auto' && spec['speculative.mode'] === 'off' && !spec['speculative.pinned']) {
+      delete spec['speculative.mode'];
+    }
+    for (const key of routeChoices) {
+      const row = rows[key];
+      if (!row) continue;
+      if (spec[key] == null || !row.available || (row.choices.length && !row.choices.some(choice => choice.value === spec[key]))) {
+        spec[key] = row.default;
+      }
+    }
+    if (spec.kernel_policy === 'auto' && isRemote(backend)) spec.compile = false;
+    return spec;
+  }
+  function rememberDraft(r, draft) {
+    const { backend, ...rest } = draft;
+    pf.set('spec:' + r, rest);
+  }
   function setv(k, v, redraw) {
-    D.spec[k] = v; D.remembered = false;
-    const { backend, ...rest } = D.spec;
-    pf.set('spec:' + D.repo, rest);
-    if (k === 'backend') { chooseBackend(v); draw(); return; }
+    if (D.repo !== repo()) return;
+    D.remembered = false;
+    if (k === 'backend') {
+      chooseBackend(v);
+      saveChoices();
+      draw();
+      return;
+    }
+    D.spec[k] = v;
+    if (k === 'speculative.mode') D.spec['speculative.pinned'] = v !== 'auto';
+    rememberDraft(D.repo, D.spec);
+    saveChoices();
     if (redraw) paint(); else drawFoot();
     askPlan();
   }
@@ -158,6 +206,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     if (!pf) await modelPrefs;
     restoreReleasedBackend(topic('compute').value, false);
     if (!r) {
+      stations.inert = false;
+      panel.classList.remove('loading');
       stations.replaceChildren(h('div', { class: 'dk-empty' }, 'Choose a model in the Menu, or add one from the Hub.',
         ' ', machineButton(selectMachine, { provider: 'colab', canUse: canUseMachine }),
         ' ', machineButton(selectMachine, { provider: 'runpod', canUse: canUseMachine })));
@@ -165,30 +215,42 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       return;
     }
     panel.classList.add('loading');
+    stations.inert = true;
+    if (D.repo !== r) foot.replaceChildren();
     const backend = preferredBackend();
     let rows, facts, tele, rem = null, storage = null;
     const saved = pf.get('spec:' + r, null);
     try {
-      [rows, facts, tele, rem, storage] = await Promise.all([rpc('engine.options', { repo: r, backend }), rpc('engine.facts', { repo: r }),
+      [rows, facts, tele, rem, storage] = await Promise.all([loadOptions(r, backend), rpc('engine.facts', { repo: r }),
         rpc('frame.telemetry').catch(() => null),
         saved && Object.keys(saved).length ? null : rpc('engine.remembered', { repo: r }).catch(() => null),
         rpc('engine.storage_destinations').catch(() => null)]);
     } catch (e) {
+      if (n !== drawing || repo() !== r) return;
+      stations.inert = false;
       panel.classList.remove('loading');
       stations.replaceChildren(h('div', { class: 'dk-empty err' }, String(e.message || e), e.action ? ' · ' + e.action : ''));
+      foot.replaceChildren();
       return;
     }
+    if (n !== drawing || repo() !== r) return;
     panel.classList.remove('loading');
-    if (n !== drawing || repo() !== r) return;   // the Menu moved on while we read
     D.repo = r; D.facts = facts; D.tele = tele; D.list = rows; D.storage = storage;
-    D.rows = Object.fromEntries(rows.map(x => [x.key, x]));
+    D.rows = optionRows(rows);
+    D.rowsBackend = backend;
     D.remembered = false;
     if (rem && typeof rem === 'object') {
-      const { repo: _r, backend: _b, ...rest } = rem.spec || rem;
-      const flat = flatSpec(rest);
+      const flat = restoreDraft(rem.spec || rem);
       if (Object.keys(flat).length) { pf.set('spec:' + r, flat); D.remembered = true; }
     }
-    D.spec = { ...(pf.get('spec:' + r, {}) || {}), backend };
+    const stored = pf.get('spec:' + r, {}) || {};
+    D.spec = readyDraft(stored, D.rows, backend);
+    const { backend: _backend, ...normalized } = D.spec;
+    if (JSON.stringify(stored) !== JSON.stringify(normalized)) {
+      rememberDraft(r, D.spec);
+    }
+    saveChoices();
+    stations.inert = false;
     D.plan = null;
     paint();
     askPlan();
@@ -613,7 +675,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     D.backendControls = D.rows.backend ? h('div', { class: 'dk-backend-options' }, backendControls()) : null;
     if (D.backendControls) st.append(D.backendControls);
     const a = D.rows.attention;
-    if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', value: val('attention') || 'auto',
+    if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Attention', value: val('attention') || 'auto',
       options: a.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('attention', v) }).el));
     const c = D.rows.compile;
     const k = D.rows.kernel_policy, measuring = k?.available && val('kernel_policy') === 'auto';
@@ -692,7 +754,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const s = D.rows['speculative.mode'];
     if (s?.available) {
       const mode = val('speculative.mode') || 'off';
-      st.append(stack('Speculative decoding', note('speculative.mode'), seg({ cls: 'dk-mini dk-names dk-wrap', value: mode,
+      st.append(stack('Speculative decoding', note('speculative.mode'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Speculative decoding', value: mode,
         options: (s.choices || []).map(x => ({ value: x.value, label: x.label.replace(/^Self · /, 'Self ') })), onPick: v => setv('speculative.mode', v, true) }).el));
       if (mode !== 'off') {
         const dr = D.rows['speculative.repo'];
@@ -869,23 +931,30 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   async function specFor(r) {
     if (!pf) await modelPrefs;
     restoreReleasedBackend(topic('compute').value);
-    const spec = D.repo === r && D.facts ? nest(D.spec) : nest(pf.get('spec:' + r, {}) || {});
     const backend = preferredBackend();
-    if (spec.kernel_policy === 'auto' && isRemote(backend)) spec.compile = false;
-    return { repo: r, ...spec, backend };
+    const rows = D.repo === r && D.rowsBackend === backend ? D.rows : optionRows(await loadOptions(r, backend));
+    let saved = pf.get('spec:' + r, null);
+    if (!saved) {
+      const remembered = await rpc('engine.remembered', { repo: r });
+      saved = restoreDraft(remembered?.spec || remembered);
+    }
+    const next = readyDraft(saved, rows, backend);
+    rememberDraft(r, next);
+    await pf.flush();
+    return { repo: r, ...nest(next) };
   }
+
   function kernelReceipt(state) {
     const result = state?.execution?.cuda_chooser || state?.execution?.kernel_choice;
     return result?.label ? result : null;
   }
-  async function load(r = open && D.repo ? D.repo : repo()) {
+  async function load(r = repo()) {
     if (!r) { toast({ kind: 'err', text: 'Choose a model in the Menu first.' }); return; }
     if (loading) return;
-    const spec = await specFor(r);
-    loading = rpc('engine.load', { spec });
+    loading = specFor(r).then(spec => rpc('engine.load', { spec }).then(state => ({ spec, state })));
     drawFoot();
     try {
-      const st = await loading;
+      const { spec, state: st } = await loading;
       const measured = spec.kernel_policy === 'auto' && kernelReceipt(st);
       toast({ kind: 'ok', text: [`Loaded ${st?.name || r.split('/').pop()}`, st?.backend, measured?.label].filter(Boolean).join(' · ') });
       window.dispatchEvent(new Event('bistro:model'));
@@ -928,8 +997,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   bars.addEventListener('click', e => {
     const b = e.target.closest('#bar-model button');
     if (!b) return;
-    const t = b.textContent.trim();
-    const act = /^(model|setup)\b/i.test(t) ? () => toggle() : /^load( model)?$/i.test(t) ? () => load(repo()) : /^unload$/i.test(t) ? unload : null;
+    const act = { 'nx-setup-action': toggle, 'nx-load-action': load, 'nx-unload-action': unload }[barAction(b)];
     if (!act) return;
     e.preventDefault(); e.stopImmediatePropagation();
     act();
@@ -953,9 +1021,10 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   async function offer(spec) {
     if (!spec?.repo) return toggle(true);
     if (!pf) await modelPrefs;
-    const { repo: r, backend, ...rest } = spec;
-    pf.set('spec:' + r, flatSpec(rest));
+    const { repo: r, backend } = spec;
+    pf.set('spec:' + r, restoreDraft(spec));
     if (backend) chooseBackend(backend);
+    saveChoices();
     set(chooser(), r);
     toggle(true);
   }

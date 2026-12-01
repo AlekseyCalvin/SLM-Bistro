@@ -96,6 +96,9 @@ def write(module: str, values: dict, replace: bool = False) -> dict:
                 cur[str(k)] = v
         d["values"] = cur
         _save(module, d)
+    if module == "model":
+        from .workspace import sync_deck_runtime
+        sync_deck_runtime()
     return {"ok": True, "count": len(cur)}
 
 

@@ -203,10 +203,16 @@ function formatLoadStateLine(loadTopic, status, facts, chosenRepo) {
   }
   if (status?.loaded) {
     const bits = ['Loaded'];
-    const bk = status.remote?.label || (status.remote ? status.remote.device || 'Remote machine' : String(status.backend || '').toUpperCase());
-    const pr = status.precision ? String(status.precision) : '';
-    if (bk && !(pr && pr.toUpperCase().startsWith(bk))) bits.push(bk);
-    if (pr) bits.push(pr);
+    const backend = { mlx: 'MLX', 'mlx-vlm': 'MLX VLM', 'torch-mps': 'Torch · MPS',
+      'torch-cpu': 'Torch · CPU', 'torch-cuda': 'Torch · CUDA' }[status.backend] || status.backend;
+    const bk = status.remote?.label || (status.remote ? status.remote.device || 'Remote machine' : backend);
+    if (bk) bits.push(bk);
+    if (status.dtype) bits.push(status.dtype);
+    const quant = status.quantization;
+    const label = { bitsandbytes_nf4: 'NF4', hqq_int4: 'HQQ INT4', hqq_int8: 'HQQ INT8',
+      dynamic_int8: 'Dynamic INT8' }[quant] || quant;
+    if (quant && quant !== 'none') bits.push(label);
+    else if (!status.dtype && status.precision) bits.push(status.precision);
     const ctx = formatContextCount(status.context);
     if (ctx) bits.push(`${ctx} context`);
     return { kind: 'loaded', text: bits.join(' · ') };
@@ -674,7 +680,10 @@ export function mountConversation(host, {
     };
     populateStarters(null);
 
-    card.append(watermark, stateRow, h('div', { class: 'hx-mc-grid' }, leftCol, rightCol));
+    const modelActions = UI.modelPageActions?.({ repo: state.chosenRepo, facts, status, sc });
+    card.append(watermark, stateRow);
+    if (modelActions) card.append(modelActions);
+    card.append(h('div', { class: 'hx-mc-grid' }, leftCol, rightCol));
     logIn.textContent = '';
     logIn.append(card);
 

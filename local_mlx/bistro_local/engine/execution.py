@@ -370,9 +370,9 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
             bundle._engine_cache_sig = signature(version=1, path=str(p), repo=bundle.repo_id,
                                                 revision=request.revision, tensors=tensors, precision=request.precision,
                                                 adapters=_adapter_identity(bundle), kv=_prefix_identity(kv))
-        if request.compile and getattr(bundle, "runtime", None) in ("torch · cpu", "torch · cuda"):
+        if getattr(bundle, "runtime", None) in ("torch · cpu", "torch · cuda"):
             from bistro.accel import ACCEL, ensure_compiled
-            ACCEL.compile_mode = "inductor"
+            ACCEL.compile_mode = "inductor" if request.compile else "off"
             try:
                 ensure_compiled(bundle.model)
             except Exception as exc:

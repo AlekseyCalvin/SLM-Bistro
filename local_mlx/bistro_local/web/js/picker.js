@@ -3,14 +3,13 @@
 // Hugging Face Hub (searched with the Hub's own organisation: task, format, size, sort, and the model tree of
 // quantized versions, fine-tunes, adapters and merges), OpenRouter, and remote GPUs.
 // Weights are never fetched silently: a Hub load above 2 GB, or one that will not fit in memory, asks first.
-import { S, h, set, prop, api } from './core.js';
+import { S, h, get, set, prop, api } from './core.js';
 import { rpc } from './rpc.js';
 import { request } from './modules/common.js';
 import { bytes } from './dials.js';
-import { toast } from './ui.js';
+import { UI, toast } from './ui.js';
 import { openCatalogDialog, openRouterDetail, openRouterPrice, openRouterModalities } from './openrouter_catalog.js';
 import { loadOpenRouterModel } from './openrouter_actions.js';
-import { openLoadingPanel, readCurrentModelId } from './models.js';
 import {
   normalizeLocalItem, normalizeHubItem, normalizeRemoteId, normalizeMachine, itemKey, recentItems,
 } from './picker_data.js';
@@ -86,17 +85,6 @@ function close() {
   const previous = anchor;
   box = null; anchor = null;
   previous?.focus?.();
-}
-
-function clickComp(eid) {
-  const k = compOf(eid);
-  const el = k == null ? null : document.querySelector(`[data-cid="${k}"]`);
-  el?.click();
-  return el;
-}
-
-function setupButton() {
-  return document.getElementById('r5-model-pill') || [...document.querySelectorAll('#bar-model button')].find(b => b.textContent.trim() === 'SETUP');
 }
 
 function openManagerCompute() {
@@ -589,7 +577,7 @@ export async function openPicker(at, { focus = true } = {}) {
       if (fromHub && REPO_RE.test(item.id)) await request('/api/hub/confirm-download', { id: item.id });
       await chooseItem(item);
       close();
-      setTimeout(() => clickComp('nx-load-action'), 0);
+      await UI.modelPanel.load();
     } catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
     finally { if (box) setBusy(); }
   }
@@ -600,7 +588,7 @@ export async function openPicker(at, { focus = true } = {}) {
     try {
       await chooseItem(item);
       close();
-      setTimeout(() => openLoadingPanel(setupButton() || document.getElementById('bar-model')), 0);
+      UI.modelPanel.toggle(true);
     } catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
     finally { if (box) setBusy(); }
   }
@@ -708,7 +696,7 @@ export async function openPicker(at, { focus = true } = {}) {
     await refreshLocal().catch(() => { state.loading = false; });
     if (dead) return;
     if (selected || state.scope !== 'mac' || state.query) return;   // the person has already moved on
-    const current = readCurrentModelId();
+    const current = get(compOf('nx-model-chooser'));
     selected = local.find(item => item.loaded) || local.find(item => item.id === current || item.path === current) || recentItems(local)[0] || null;
     if (!local.length) setScope('hub');
     renderDetail(selected); scheduleRender();

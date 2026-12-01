@@ -6,15 +6,30 @@ const cache = new Map();      // module → { values, presets }
 const pending = new Map();    // module → { key: value }
 let timer = null;
 
+const writes = new Map();
+
+function flushModule(module) {
+  if (writes.has(module)) return writes.get(module);
+  if (!pending.has(module)) return Promise.resolve();
+  const write = (async () => {
+    while (pending.has(module)) {
+      const values = pending.get(module);
+      pending.delete(module);
+      try {
+        await rpc('prefs.write', { module, values }, { keepalive: module === 'model' });
+      } catch (error) {
+        pending.set(module, { ...values, ...pending.get(module) });
+        throw error;
+      }
+    }
+  })().finally(() => writes.delete(module));
+  writes.set(module, write);
+  return write;
+}
+
 function flush() {
   timer = null;
-  for (const [module, values] of pending) {
-    pending.delete(module);
-    rpc('prefs.write', { module, values }).catch(() => {
-      const cur = pending.get(module) || {};
-      pending.set(module, { ...values, ...cur });   // try again on the next change
-    });
-  }
+  for (const module of pending.keys()) flushModule(module).catch(() => {});
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden && pending.size) flush(); });
 window.addEventListener('pagehide', () => { if (pending.size) flush(); });
@@ -35,6 +50,7 @@ export async function prefs(module) {
       pending.set(module, { ...(pending.get(module) || {}), [k]: v });
       clearTimeout(timer); timer = setTimeout(flush, 500);
     },
+    flush: () => flushModule(module),
     presets: () => c.presets,
     async savePreset(name, values) { const r = await rpc('prefs.preset_save', { module, name, values }); c.presets = r.presets; return r; },
     async loadPreset(name) { return (await rpc('prefs.preset', { module, name })).values; },

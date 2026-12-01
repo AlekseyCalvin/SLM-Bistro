@@ -2,12 +2,12 @@
 // return value, calls onData for each yielded value, and rejects with an Error carrying `.action` (what to do next).
 // onAsk(ask) must resolve to { allow, always } for permission requests; without it, they are denied.
 let n = 0;
-export async function rpc(name, args = {}, { onData, onAsk, signal } = {}) {
+export async function rpc(name, args = {}, { onData, onAsk, signal, keepalive = false } = {}) {
   const rid = `${Date.now().toString(36)}-${(n++).toString(36)}`;
   const ctrl = new AbortController();
   const stop = () => { fetch('/api/rpc/cancel', { method: 'POST', body: JSON.stringify({ rid }), headers: { 'Content-Type': 'application/json' } }).catch(() => {}); ctrl.abort(); };
   signal?.addEventListener('abort', stop, { once: true });
-  const r = await fetch('/api/rpc', { method: 'POST', body: JSON.stringify({ name, args, rid }), headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal });
+  const r = await fetch('/api/rpc', { method: 'POST', body: JSON.stringify({ name, args, rid }), headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal, keepalive });
   if (!r.ok) throw Object.assign(new Error((await r.text()) || r.statusText), { action: '' });
   const reader = r.body.getReader(), dec = new TextDecoder();
   let buf = '', result, failure = null;

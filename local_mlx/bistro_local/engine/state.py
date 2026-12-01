@@ -9,7 +9,7 @@ from .. import paths, progress, statefiles
 
 
 def read():
-    idle = dict(loaded=False, repo="", name="", backend="", precision="", context=None, kv={}, memory={}, spec=None,
+    idle = dict(loaded=False, repo="", name="", backend="", precision="", dtype="", quantization="", context=None, kv={}, memory={}, spec=None,
                 path="", execution={}, effective={}, remote=None)
     value = statefiles.read(paths.SETTINGS_DIR / "engine-state.json")
     try:

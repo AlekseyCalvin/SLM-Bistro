@@ -35,6 +35,10 @@ def inference_request(spec):
         _CONTEXT.spec = previous
 
 
+def using_inference_request():
+    return getattr(_CONTEXT, "spec", None) is not None
+
+
 def _remove_tree(p):
     # On exFAT unlinking a file can also remove its AppleDouble twin. scandir may have yielded both.
     def error(fn, path, exc):

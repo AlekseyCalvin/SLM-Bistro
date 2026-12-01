@@ -71,7 +71,11 @@ def _quantize_on_cpu(model, quant_mode, repo_id=""):
     if str(quant_mode or "").startswith("mps_int4"):
         return model, str(quant_mode)
     if quant_mode not in (None, "", "none"):
+        from . import torch_extras
+
         _load_stage("quantize", detail=str(quant_mode))
+        if quant_mode in torch_extras.SCHEMES:
+            return torch_extras.apply(model, quant_mode)
     return _space_quantize(model, quant_mode, repo_id=repo_id)
 
 
@@ -151,6 +155,10 @@ def _torch_load_and_free_mlx(*a, **k):
     # (101 tok/s on MPS). LLM.int8 keeps state on the CPU when moved, so it stays a CPU scheme.
     asked = str(kw.get("quant_choice", "none") or "none")
     after_move = asked if dev != "cpu" and asked in ("hqq_int4", "hqq_int8") else ""
+    # Post-placement HQQ mutates the cached float load in place. A different quantizer
+    # or a return to floating weights must start with fresh tensors.
+    if after_move != getattr(TORCH.current, "_bistro_placement_quant", ""):
+        kw["force_reload"] = True
     if after_move:
         kw["quant_choice"], kw["dtype_choice"] = "none", "float16"
     movable = dev != "cpu" and asked == "bitsandbytes_nf4"
@@ -174,7 +182,7 @@ def _torch_load_and_free_mlx(*a, **k):
     if dev != "cpu" and plain:
         _load_stage("placement", detail="Move checkpoint tensors to the selected device")
         if b.modality == "text":
-            if _to_device(b, dev) != dev:
+            if _to_device(b, dev, keep_float32=kw.get("dtype_choice") == "float32") != dev:
                 b._device_note = f"{dev.upper()} failed → CPU"
         else:
             # A vision/audio forward needs media-specific tensors. Move its real model now; generation validates
@@ -193,12 +201,14 @@ def _torch_load_and_free_mlx(*a, **k):
             t0 = time.perf_counter()
             b.model, _ = torch_extras.apply(b.model, after_move)
             b.quant_mode = after_move
+            b._bistro_placement_quant = after_move
             b._device_note = (b._device_note + " · " if b._device_note else "") + f"{after_move} on {dev.upper()}"
             log_space("QUANT", f"{b.repo_id}: {after_move} on {dev} in {time.perf_counter() - t0:.1f}s")
         else:
             log_space("QUANT", f"{b.repo_id}: stayed on the CPU, so it keeps its float weights")
-    if mps4 and getattr(b, "modality", "text") == "text" and getattr(b, "model", None) is not None:
-        if next(b.model.parameters()).device.type == "mps":
+    if mps4:
+        if (getattr(b, "modality", "text") == "text" and getattr(b, "model", None) is not None
+                and next(b.model.parameters()).device.type == "mps"):
             from .kernels import mps_int4
             t0 = time.perf_counter()
             n = mps_int4.quantize_linears(
@@ -209,7 +219,8 @@ def _torch_load_and_free_mlx(*a, **k):
             log_space("QUANT", f"{b.repo_id}: {n} Linear layers to 4-bit (group {mps4}) on MPS in "
                                f"{time.perf_counter() - t0:.1f}s")
         else:
-            log_space("QUANT", f"{b.repo_id}: stayed on the CPU, so it keeps its float weights")
+            b.quant_mode = "none"
+            log_space("QUANT", f"{b.repo_id}: MPS INT4 unavailable after placement; kept float weights")
     requested_attention = str(kw.get("attn_impl", "auto") or "auto")
     if requested_attention == "auto" and getattr(b, "model", None) is not None:
         _load_stage("attention", detail="Compare supported attention paths")
@@ -311,7 +322,7 @@ def _torch_fit(repo_id: str, kw: dict, dev: str) -> str:
     return f"⚠ needs ~{need / GB:.1f} GB, {max(room, 0) / GB:.1f} GB free: macOS will compress or swap other apps"
 
 
-def _to_device(bundle, dev: str) -> str:
+def _to_device(bundle, dev: str, *, keep_float32: bool = False) -> str:
     """Move a torch bundle to the GPU (fp32 → bf16, or fp16 on CUDA cards without bf16) and check one forward; on
     failure keep it on the CPU in fp32."""
     m = bundle.model
@@ -322,7 +333,7 @@ def _to_device(bundle, dev: str) -> str:
     if p.device.type == dev:
         return dev
     try:
-        if p.dtype == torch.float32:
+        if p.dtype == torch.float32 and not keep_float32:
             m.to(torch.float16 if dev == "cuda" and not torch.cuda.is_bf16_supported() else torch.bfloat16)
         m.to(dev)
         tok = bundle.tokenizer
@@ -336,6 +347,7 @@ def _to_device(bundle, dev: str) -> str:
         log_space("LOAD", f"{dev.upper()} move failed ({type(e).__name__}: {str(e)[:160]}); keeping {bundle.repo_id} on CPU")
         try:
             m.to("cpu").to(torch.float32)
+            bundle.dtype_str = "float32"
         except Exception:
             pass
         return "cpu"

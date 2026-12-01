@@ -62,29 +62,30 @@ def _load_lock():
 
 
 def _receipt(bundle, spec):
-    from .. import serve
+    from .. import serve, workspace
     from .generate import context_window
     from .host import facts, short_name
 
     kind = serve._kind(bundle)
-    backend = getattr(bundle, "runtime", "torch").replace(" · ", "-") if kind == "torch" else kind
+    backend = workspace.runtime_label(bundle).replace(" · ", "-").lower() if kind == "torch" else kind
     if kind == "llama":
         backend = "llama.cpp"
     artifact = getattr(bundle, "_engine_artifact", "")
-    precision = getattr(bundle, "quant_mode", None)
+    dtype = getattr(bundle, "dtype_str", "") or ""
+    quantization = getattr(bundle, "quant_mode", "") or "none"
     if kind == "llama":
-        precision = serve.LL.LLAMA.quant
-    precision = precision if precision and precision != "none" else getattr(bundle, "dtype_str", None)
+        quantization = serve.LL.LLAMA.quant or "none"
+    precision = quantization if quantization != "none" else dtype
     source = artifact or str(getattr(bundle, "path", "") or getattr(bundle, "_library_path", "") or bundle.repo_id)
     metadata = facts(source) if Path(source).exists() else {}
     quant = metadata.get("quantized")
-    if artifact:
+    if artifact and quantization != "none":
         from .precision import canonical
         precision = canonical(spec.precision)
     name = Path(artifact).name if artifact else short_name(spec.repo, quant)
     weight_bytes = (getattr(bundle, "weight_bytes", None) or getattr(bundle, "info", {}).get("weight_bytes")
                     or sum(p["bytes"] for p in metadata.get("parts", [])) or None)
-    execution = dict(device=getattr(bundle, "runtime", backend), attention=getattr(getattr(bundle, "config", None), "_attn_implementation", None),
+    execution = dict(device=workspace.runtime_label(bundle) or backend, attention=getattr(getattr(bundle, "config", None), "_attn_implementation", None),
                      compile=getattr(getattr(bundle, "model", None), "_bistro_compiled", "off"),
                      kernel_choice=getattr(bundle, "_engine_kernel_choice", {}),
                      attention_measurement=getattr(getattr(bundle, "model", None), "_bistro_attention_perf", None),
@@ -92,19 +93,19 @@ def _receipt(bundle, spec):
                      adapters=getattr(bundle, "_engine_adapter_paths", []),
                      adapter_details=getattr(bundle, "_engine_adapter_details", {}),
                      unavailable=getattr(bundle, "_engine_limitations", {}))
-    effective = dict(asdict(spec), backend=backend, precision=precision, context=context_window() or None,
+    effective = dict(asdict(spec), backend=backend, precision=precision, dtype=dtype, quantization=quantization, context=context_window() or None,
                      kv=getattr(bundle, "_engine_kv", {}), attention=execution["attention"],
                      compile=execution["compile"], speculative=execution["speculative"],
                      adapters=execution["adapters"])
     kernel_bytes = int(execution["kernel_choice"].get("resident_bytes") or 0)
     return dict(loaded=True, effective=effective, repo=spec.repo, name=name, backend=backend, path=source,
-                precision=precision, context=context_window() or None, kv=getattr(bundle, "_engine_kv", {}),
+                precision=precision, dtype=dtype, quantization=quantization, context=context_window() or None, kv=getattr(bundle, "_engine_kv", {}),
                 memory={"weight_bytes": weight_bytes, "kernel_resident_bytes": kernel_bytes},
                 spec=asdict(spec), execution=execution)
 
 
 def _load_model(settings, cancelled=None):
-    from .. import dual, kv_formats, library, serve
+    from .. import dual, kv_formats, library, paths, serve
     from . import history, state
     from .execution import _LOAD_CACHE, attach, configure
     from .precision import TORCH_QUANTS, canonical, normalize_precision
@@ -146,6 +147,7 @@ def _load_model(settings, cancelled=None):
         raise RpcError("MLX is not installed here", "Choose an installed backend.")
     if not settings.repo.strip():
         raise RpcError("Choose a model before loading", "Select a model from the Menu.")
+    paths.require_download_confirmed(settings.repo)
     precision = canonical(settings.precision)
     effective = settings.backend
     mode = modes[effective]
@@ -212,6 +214,7 @@ def _load_model(settings, cancelled=None):
                 bundle._engine_server_context = max(dual.LL.L.LSET.ctx, launch["memory_safe_context"] or 0)
             elif model_limit:
                 bundle._engine_context = min(model_limit, max(1, int(settings.context))) if settings.context else model_limit
+            progress.stage("execution", detail="Apply cache, adapter and decoding settings")
             attach(bundle, effective, kv, speculative, limitations, settings, cancelled=cancelled)
             bundle._engine_spec = asdict(settings)
             receipt = state.write(_receipt(bundle, settings))
@@ -241,6 +244,11 @@ def load(spec, ctx=None):
     settings = LoadSpec(**spec)
     yield {"stage": "resolve", "repo": settings.repo}
     result = _load_model(settings, ctx.cancelled if ctx is not None else None)
+    quant = result.get("quantization")
+    summary = " · ".join(filter(None, (result.get("name") or result["repo"], result.get("backend"),
+                                       result.get("dtype"), quant if quant != "none" else "")))
+    progress.stage("ready", detail=summary, runtime=result.get("backend") or settings.backend, status="done")
+    progress.flush()
     yield {"stage": "ready", "repo": result["repo"]}
     return result
 
