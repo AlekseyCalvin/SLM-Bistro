@@ -37,7 +37,7 @@ class CacheFormat:
     codec: str = "full"
     server_types: tuple[str, str] | None = None
     donor_size: Callable | None = None
-    defer: bool = False
+    defer: bool = False   # the cache can stay exact until `start` and convert in one step
 
     def can_defer(self, backend):
         return self.codec in ("affine", "turbo") or self.defer and backend == "mlx"

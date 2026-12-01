@@ -254,10 +254,12 @@ def _fit(model, backend, weights, memory, required, request):
 
 
 def adaptive_start(model, backend, dtype, kv, budget, context, source_tokens=0):
-    """Where the automatic format converts the cache. It stays exact while it fits and converts as a whole
-    (mlx-lm's quantized_kv_start) only from the length where it would not; if the whole limit fits exact, it never
-    converts. A compressed cache decodes slower: Qwen2.5-0.5B 4-bit on MLX ran 147 → 115 tok/s at 4K and 76 → 39 at
-    32K with K8/V8 (SOL4 matrix, 2026-11-21), so memory the talk does not need is not traded for speed."""
+    """Where the deferred automatic formats convert the cache. They stay exact while it fits and convert as a
+    whole (mlx-lm's quantized_kv_start) only from the length where it would not; if the whole limit fits exact,
+    they never convert. This is the path for formats whose attention reads a decoded cache, which decodes slower
+    than the exact one: Qwen2.5-0.5B 4-bit on MLX ran 147 → 115 tok/s at 4K and 76 → 39 at 32K with K8/V8 (SOL4
+    matrix, 2026-11-21), so memory the talk does not need is not traded for speed. The fused formats read their
+    codes in place and take the measured default instead (auto_cache)."""
     from dataclasses import replace
     never = context + 1
     exact = layout(model, backend, dtype, replace(kv, start=never), source_tokens)
@@ -756,6 +758,10 @@ def plan(repo, spec):
                                      basis="Paired local cache comparison")
     fit["tight"] = fit["status"] == "fits" and required > .85 * budget
     fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
+    for step in kv["policy"].get("steps") or []:
+        if step["kind"] in ("compress", "format") and step["tokens"] <= context:
+            fit["summary"] += f" · cache compresses from {step['tokens']:,} tokens"
+            break
     performance = _performance(model, traffic_weights, backend, precision, context, kv_settings, source_tokens,
                                request, remote)
     return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(

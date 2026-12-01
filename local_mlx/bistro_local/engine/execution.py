@@ -39,6 +39,7 @@ class KVSettings:
     k_bits: int = 16
     v_bits: int = 16
     auto_start: bool = False   # the automatic format with no chosen start: the plan picks the conversion point
+    cache_verdict: dict | None = None  # measured speed/alignment row behind the automatic choice (deck readout)
 
     @classmethod
     def from_dict(cls, values):
@@ -124,7 +125,7 @@ def configure(request, backend):
     kv.bits = 0 if fmt.exact or fmt.server_types else fmt.v_bits
     kv.scheme = fmt.codec
     if fmt.codec == "extension":
-        kv.group, kv.start = fmt.group, 0
+        kv.group = fmt.group
     if kv.window:
         kv.window = max(8, kv.window)
     if backend == "mlx":
