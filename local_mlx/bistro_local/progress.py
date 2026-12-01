@@ -223,9 +223,13 @@ def failure(error):
     message = str(error)[:1000] or type(error).__name__
     lower = message.lower()
     watchdog = "commandbuffercallbackerrortimeout" in lower or "gpu timeout" in lower
+    # Whole words only: a staging folder's hash once contained "401" and the advice said to sign in (2026-12-01).
+    import re
+    missing = re.search(r"pip install ([\w.\-\[\]]+)", message)
     action = ('See the Convert stage in Activity for the last completed weight group.' if watchdog else
-              'Sign in to Hugging Face with access to this repository.' if any(x in lower for x in ('401','403','gated','unauthorized')) else
-              'Free space in Files, then retry.' if any(x in lower for x in ('space','budget','disk full')) else
+              f'This checkpoint needs the {missing.group(1)} library in the runtime that loads it.' if missing else
+              'Sign in to Hugging Face with access to this repository.' if re.search(r"\b(401|403)\b|gated repo|unauthorized|access to model", lower) else
+              'Free space in Files, then retry.' if re.search(r"no space left|disk full|\bbudget\b", lower) else
               'Reconnect to the network, then retry.' if any(x in lower for x in ('connection','timeout','network')) else
               'Choose a runtime that supports this checkpoint in model settings.' if any(x in lower for x in ('architecture','model type','not supported','unsupported')) else
               'Check the checkpoint files and model settings, then retry.')

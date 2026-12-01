@@ -104,7 +104,10 @@ export function openColabStart({ model = '', target = '' } = {}) {
 export function mountColabStart() {
   let handled = '';
   try { handled = sessionStorage.getItem('bistro.colab.handled') || ''; } catch {}
-  effect(() => {
+  // Keep the stop handle: Signalium holds watchers through WeakRefs, so an effect nobody references is collected
+  // and silently stops reacting (2026-12-01: the T4 came up and nothing loaded).
+  UI.stopColabLaunch?.();
+  UI.stopColabLaunch = effect(() => {
     const launch = topic('colab_launch').value;
     if (!launch?.id) return;
     if (launch.state === 'failed' && handled !== launch.id + ':failed') {
