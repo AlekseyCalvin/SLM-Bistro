@@ -1176,5 +1176,409 @@ class CudaK2AndHelionFixTests(unittest.TestCase):
         self.assertEqual(Measurement().budget_s, 25.0)
 
 
+class PublishedHubPerOpTests(unittest.TestCase):
+    def test_partial_rotary_handles_5arg_6arg_full_partial_and_fallback(self):
+        def _rot_half(x):
+            d = x.shape[-1] // 2
+            return torch.cat((-x[..., d:], x[..., :d]), dim=-1)
+
+        def _eager(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+            if isinstance(position_ids, int):
+                unsqueeze_dim = position_ids
+            cu, su = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
+            dims = cos.shape[-1]
+            if dims == 0 or dims > q.shape[-1]:
+                return q, k
+            qr = q[..., :dims] * cu + _rot_half(q[..., :dims]) * su
+            kr = k[..., :dims] * cu + _rot_half(k[..., :dims]) * su
+            if dims < q.shape[-1]:
+                return torch.cat((qr, q[..., dims:]), dim=-1), torch.cat((kr, k[..., dims:]), dim=-1)
+            return qr, kr
+
+        k_calls = []
+
+        def _hub_k(q, k, cos, sin, unsqueeze_dim=1):
+            k_calls.append((q.shape[-1], unsqueeze_dim))
+            return _eager(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+        wrapped = cuda_candidates._partial_rotary(_hub_k, _eager, require_cuda=False)
+        q = torch.randn(1, 4, 3, 16)
+        k = torch.randn(1, 2, 3, 16)
+        cos_full, sin_full = torch.randn(1, 3, 16), torch.randn(1, 3, 16)
+        cos_part, sin_part = torch.randn(1, 3, 8), torch.randn(1, 3, 8)
+
+        # 4-arg + kw, 5-arg positional int, and 6-arg with position_ids tensor
+        for call in (
+            lambda: wrapped(q, k, cos_full, sin_full, unsqueeze_dim=1),
+            lambda: wrapped(q, k, cos_full, sin_full, 1),
+            lambda: wrapped(q, k, cos_full, sin_full, torch.arange(3)[None], 1),
+        ):
+            qo, ko = call()
+            qe, ke = _eager(q, k, cos_full, sin_full)
+            torch.testing.assert_close(qo, qe)
+            torch.testing.assert_close(ko, ke)
+
+        # Partial rotary (25%/50% dims) slices cleanly and stitches tail back
+        qp, kp = wrapped(q, k, cos_part, sin_part, torch.arange(3)[None], 1)
+        qpe, kpe = _eager(q, k, cos_part, sin_part)
+        torch.testing.assert_close(qp, qpe)
+        torch.testing.assert_close(kp, kpe)
+        self.assertIn((8, 1), k_calls)
+
+        # Invalid/odd dims falls back to eager without invoking kernel
+        before = len(k_calls)
+        wrapped(q, k, torch.randn(1, 3, 0), torch.randn(1, 3, 0))
+        self.assertEqual(len(k_calls), before)
+
+    def test_hub_rms_and_liger_swiglu_builders(self):
+        import types as _t
+
+        x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+        w = torch.randn(16, dtype=torch.bfloat16) * 0.1
+        eps = 1e-6
+
+        def _ref_rms(inp, wt, off):
+            xf = inp.float()
+            inv = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+            return (xf * inv * (wt.float() + off)).to(inp.dtype)
+
+        stub_tiny = _t.SimpleNamespace(
+            tinygrad_rms_norm_simple=lambda inp, e: (inp.float() * torch.rsqrt(inp.float().pow(2).mean(-1, keepdim=True) + e)).to(inp.dtype)
+        )
+        stub_ln = _t.SimpleNamespace(
+            layers=_t.SimpleNamespace(
+                LlamaRMSNorm=_t.SimpleNamespace(
+                    forward=lambda owner, inp: (inp.float() * torch.rsqrt(inp.float().pow(2).mean(-1, keepdim=True) + owner.variance_epsilon)).to(inp.dtype) * owner.weight
+                )
+            )
+        )
+        stub_liger = _t.SimpleNamespace(
+            rms_norm=_t.SimpleNamespace(
+                LigerRMSNormFunction=_t.SimpleNamespace(
+                    apply=lambda inp, wt, e, off, mode, ip, rm: _ref_rms(inp, wt, off)
+                )
+            ),
+            swiglu=_t.SimpleNamespace(
+                LigerSiLUMulFunction=_t.SimpleNamespace(apply=lambda g, u: torch.nn.functional.silu(g) * u)
+            ),
+        )
+
+        def fake_hub(repo, ver):
+            return {"tinygrad-rms": stub_tiny, "layer-norm": stub_ln, "liger-kernels": stub_liger}[repo]
+
+        with patch.object(cuda_candidates, "_hub", side_effect=fake_hub):
+            for repo in ("tinygrad-rms", "layer-norm", "liger-kernels"):
+                fn = cuda_candidates._hub_rms_builder(repo)
+                for off, cbw in ((0.0, True), (1.0, False)):
+                    got = fn(x, w, eps, weight_offset=off, cast_before_weight=cbw)
+                    torch.testing.assert_close(got, _ref_rms(x, w, off), atol=2e-2, rtol=2e-2)
+
+            sw_fn = cuda_candidates._hub_liger_swiglu_builder()
+            g, u = torch.randn(2, 16), torch.randn(2, 16)
+            torch.testing.assert_close(sw_fn(g, u), torch.nn.functional.silu(g) * u)
+
+    def test_fla_and_causal_conv1d_installers_and_undo(self):
+        import sys as _sys
+        import types as _t
+
+        mod_name = "transformers.models.fake_a5_hybrid.modeling_fake_a5"
+        pymod = _t.ModuleType(mod_name)
+        orig_chunk = lambda q, k, v, g, beta, **kw: ("orig_chunk", kw)
+        orig_rec = lambda q, k, v, g, beta, **kw: ("orig_rec", kw)
+        orig_conv = lambda x, w, b=None, activation=None, **kw: ("orig_conv", kw)
+        pymod.chunk_gated_delta_rule = orig_chunk
+        pymod.fused_recurrent_gated_delta_rule = orig_rec
+        pymod.causal_conv1d_fn = orig_conv
+        _sys.modules[mod_name] = pymod
+
+        class _FakeRMSNormGated(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(8))
+                self.variance_epsilon = 1e-6
+                self.activation = "silu"
+
+            def forward(self, hidden_states, gate=None):
+                return hidden_states * 0.0
+
+        _FakeRMSNormGated.__module__ = mod_name
+
+        class _Hybrid(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gn = _FakeRMSNormGated()
+
+        m = _Hybrid()
+        seen = []
+        stub_fla = _t.SimpleNamespace(
+            chunk_gated_delta_rule=lambda *a, cu_seqlens=None, **kw: seen.append(("chunk", cu_seqlens)) or "fla_chunk",
+            fused_recurrent_gated_delta_rule=lambda *a, cu_seqlens=None, **kw: seen.append(("rec", cu_seqlens)) or "fla_rec",
+            modules=_t.SimpleNamespace(
+                fused_norm_gate=_t.SimpleNamespace(
+                    rms_norm_gated=lambda x, gate, w, b, act, **kw: seen.append(("gn", act)) or (x + 1.0)
+                )
+            ),
+        )
+        stub_conv = _t.SimpleNamespace(
+            causal_conv1d_fn=lambda x, weight, bias=None, activation=None, seq_idx=None: seen.append(("conv", seq_idx)) or x * 3.0
+        )
+
+        try:
+            with patch.object(cuda_candidates, "_hub", side_effect=lambda r, v: stub_fla if r == "fla" else stub_conv):
+                fla_inst = cuda_candidates._make_fla_installer(
+                    [pymod],
+                    {"chunk_gated_delta_rule": "chunk_gated_delta_rule",
+                     "fused_recurrent_gated_delta_rule": "fused_recurrent_gated_delta_rule"},
+                    require_cuda=False,
+                )
+                conv_inst = cuda_candidates._make_hub_symbols_installer(
+                    "causal-conv1d", 3, [pymod], {"causal_conv1d_fn": "causal_conv1d_fn"}, require_cuda=False
+                )
+                u1 = fla_inst(m)
+                u2 = conv_inst(m)
+
+                self.assertEqual(pymod.chunk_gated_delta_rule(1, 2, 3, 4, 5, cu_seq_lens_q=[0, 4]), "fla_chunk")
+                self.assertEqual(pymod.fused_recurrent_gated_delta_rule(1, 2, 3, 4, 5, cu_seq_lens_q=[0, 1]), "fla_rec")
+                self.assertEqual(pymod.causal_conv1d_fn(torch.ones(2), torch.ones(2), activation="silu", seq_idx=7, extra=1).sum().item(), 6.0)
+                self.assertEqual(m.gn(torch.zeros(1, 8), gate=torch.ones(1, 8)).sum().item(), 8.0)
+                self.assertEqual(seen, [("chunk", [0, 4]), ("rec", [0, 1]), ("conv", 7), ("gn", "silu")])
+
+                u2()
+                u1()
+                self.assertIs(pymod.chunk_gated_delta_rule, orig_chunk)
+                self.assertIs(pymod.causal_conv1d_fn, orig_conv)
+                self.assertEqual(m.gn(torch.ones(1, 8)).sum().item(), 0.0)
+        finally:
+            _sys.modules.pop(mod_name, None)
+
+    def test_hub_fbgemm_pad16_pads_rowwise_scales_and_restores_weights(self):
+        import types as _t
+
+        model = _tiny_qwen3()
+        before_w = model.model.layers[0].mlp.gate_proj.weight.detach().clone()
+        fp8_calls = []
+
+        def fake_scaled_mm(a, b, *, scale_a, scale_b, out_dtype=torch.bfloat16, use_fast_accum=False):
+            # Reject M < 16 to force the `pad16` path, verifying `scale_a` is padded to (16, 1)!
+            if a.shape[0] < 16:
+                raise RuntimeError("M must be >= 16")
+            self.assertEqual(tuple(scale_a.shape), (a.shape[0], 1))
+            self.assertEqual(tuple(scale_b.shape), (1, b.shape[1]))
+            fp8_calls.append((a.shape[0], use_fast_accum))
+            return ((a.float() * scale_a) @ (b.float() * scale_b)).to(out_dtype)
+
+        def fake_quantize_row(x):
+            s = (x.float().abs().amax(dim=-1) / 448.0).clamp(min=1e-12)
+            q = (x.float() / s.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return q, s
+
+        stub_fb = _t.SimpleNamespace(quantize_fp8_per_row=fake_quantize_row)
+        with (
+            patch.object(cuda_candidates, "_hub", return_value=stub_fb),
+            patch.object(torch, "_scaled_mm", side_effect=fake_scaled_mm),
+        ):
+            arm = cuda_candidates.make_fp8_candidate(model, mode="hub_fbgemm")
+            undo = arm.install(model)
+            try:
+                x = torch.randn(1, 3, model.config.hidden_size)
+                out = model.model.layers[0].mlp.gate_proj(x)
+                self.assertEqual(tuple(out.shape), (1, 3, model.config.intermediate_size))
+                self.assertTrue(any(m == 16 and fast for m, fast in fp8_calls))
+            finally:
+                undo()
+        torch.testing.assert_close(model.model.layers[0].mlp.gate_proj.weight, before_w)
+
+    def test_compose_candidates_rollback_and_l4_recommended_map(self):
+        from bistro_local.kernel_chooser import Candidate
+
+        log = []
+        c1 = Candidate(id="op1", label="op1", version="v1", hook_safe=True,
+                       install=lambda m: (log.append("in1"), lambda: log.append("out1"))[1])
+        c2 = Candidate(id="op2", label="op2", version="v1", hook_safe=False,
+                       install=lambda m: (log.append("in2"), lambda: log.append("out2"))[1])
+        c_fail = Candidate(id="fail", label="fail", version="v1", hook_safe=True,
+                           install=lambda m: (_ for _ in ()).throw(RuntimeError("boom")))
+
+        model = _tiny_qwen3()
+        comp = cuda_candidates.compose_candidates([c1, c2])
+        self.assertFalse(comp.hook_safe)
+        undo = comp.install(model)
+        self.assertEqual(undo.installed_ids, ("op1", "op2"))
+        undo()
+        self.assertEqual(log, ["in1", "in2", "out2", "out1"])
+
+        # Strict transactional rollback on failure
+        log.clear()
+        comp_bad = cuda_candidates.compose_candidates([c1, c_fail, c2])
+        with self.assertRaises(RuntimeError):
+            comp_bad.install(model)
+        self.assertEqual(log, ["in1", "out1"])
+
+        # Best-effort skips failing optional op and keeps remaining ops
+        log.clear()
+        comp_be = cuda_candidates.compose_candidates([c1, c_fail, c2], best_effort=True)
+        u_be = comp_be.install(model)
+        self.assertEqual(u_be.installed_ids, ("op1", "op2"))
+        u_be()
+        self.assertEqual(log, ["in1", "in2", "out2", "out1"])
+
+        # Verify L4 build_cuda_candidates exposes all published ops + composed `hub_per_op_map`
+        fake_env = {
+            "device": "cuda:NVIDIA L4:sm_89", "gpu_name": "NVIDIA L4", "cc": "sm_89",
+            "vram_bytes": 24 * 1024**3, "native_bf16": True, "bandwidth_gb_s": 300.0,
+            "weight_bytes": 1024,
+            "versions": {"torch": torch.__version__, "transformers": "5.22.1",
+                         "kernels": "0.18.2", "triton": "3.8.0", "helion": ""},
+        }
+        with patch.object(cuda_candidates, "cuda_environment", return_value=fake_env):
+            arms = cuda_candidates.build_cuda_candidates(
+                model, include_hub=True, include_compile=False, include_triton=False, include_helion=False
+            )
+        ids = {a.id for a in arms}
+        for expected in (
+            "aten_rms_exact", "hub_activation_silu_mul", "hub_liger_rms", "hub_liger_swiglu",
+            "hub_liger_rotary", "hub_layer_norm", "hub_tinygrad_rms", "hub_flash_attn2",
+            "hub_rotary", "hub_fp8_fbgemm", "hub_per_op_map",
+        ):
+            self.assertIn(expected, ids)
+
+    def test_a5_driver_dry_run_exits_clean(self):
+        import json
+        import os
+        import subprocess
+        import sys
+
+        driver = Path(__file__).resolve().parent / "a5_l4_kernels.py"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(driver), "--dry-run"],
+            capture_output=True, text=True, timeout=60, env=dict(os.environ, BISTRO_NO_MLX="1"),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["status"], "dry_ok")
+        self.assertIn("rmsnorm", payload["catalog_ops"])
+        self.assertTrue(len(payload["sample_l4_op_map"]) >= 3)
+
+    def test_a5_driver_live_provisioning_uses_real_compute_remote_api(self):
+        import argparse
+        import contextlib
+        import importlib.util
+        import json
+        import time
+
+        drv_path = Path(__file__).resolve().parent / "a5_l4_kernels.py"
+        spec_mod = importlib.util.spec_from_file_location("a5_l4_kernels_test", drv_path)
+        drv = importlib.util.module_from_spec(spec_mod)
+        spec_mod.loader.exec_module(drv)
+
+        calls = []
+        sess_state = {
+            "id": "a5sid",
+            "provider": "colab",
+            "resource": "bistro-a5sid",
+            "state": "starting",
+            "started": time.time(),
+            "deadline": time.time() + 1500,
+            "hardware": {"device": "cuda", "gpu": "NVIDIA L4", "memory_gb": 22.5},
+            "units_used": 0.25,
+        }
+        polls = [0]
+
+        class _FakeCompute:
+            PROVIDERS = {"colab": {"paid_units": 688.17}}
+
+            @staticmethod
+            def connect(provider):
+                calls.append(("connect", provider))
+                return {"colab_assignments": []}
+
+            @staticmethod
+            def caps(patch):
+                calls.append(("caps", dict(patch)))
+                return {"caps": patch}
+
+            @staticmethod
+            def start(req):
+                calls.append(("start", dict(req)))
+                if req.get("dry_run", True) is not False:
+                    return {"quote": {
+                        "reserved_usd": 1.5,
+                        "minutes": req["minutes"],
+                        "free_only": False,
+                        "unit_cap": 15.0,
+                        "unit_price": 0.10,
+                        "offer": {"id": req["target"], "name": "Colab L4", "device": "cuda", "accelerator": "L4", "memory_gb": 22.5},
+                    }}
+                return {"sessions": [dict(sess_state)]}
+
+            @staticmethod
+            def _get(sid):
+                polls[0] += 1
+                if polls[0] == 1:
+                    sess_state["state"] = "ready"
+                return dict(sess_state)
+
+            @staticmethod
+            def stop(sid):
+                calls.append(("stop", sid))
+                sess_state["state"] = "stopped"
+                sess_state["ended"] = time.time()
+
+            @staticmethod
+            def _command(cmd, **_kw):
+                calls.append(("command", cmd[0]))
+                return ""
+
+            @staticmethod
+            @contextlib.contextmanager
+            def colab_activity(sess):
+                calls.append(("activity_enter", sess["id"]))
+                try:
+                    yield
+                finally:
+                    calls.append(("activity_exit", sess["id"]))
+
+        class _FakeLink:
+            def __init__(self, name):
+                calls.append(("link_open", name))
+                self.n = 0
+
+            def execute(self, code):
+                self.n += 1
+                if "A5_STARTED" in code:
+                    return "A5_STARTED\n"
+                if "A5_POLL" in code:
+                    return 'A5_POLL {"n": 10, "exit": "0", "chunk": "done"}\n'
+                if "A5_JSON_START" in code:
+                    return 'A5_JSON_START\n{"per_op": {"rmsnorm": {}}, "whole_model": {}}\nA5_JSON_END\n'
+                return ""
+
+            def close(self):
+                calls.append(("link_close", True))
+
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="bistro-a5-ut-") as td:
+            out_json = Path(td) / "a5.json"
+            args = argparse.Namespace(
+                gpu="L4", model="qwen3-8b", skip_model=False,
+                max_minutes=25.0, max_dollars=1.50, out=out_json,
+            )
+            with (
+                patch.dict(sys.modules, {"bistro_local.compute_remote": _FakeCompute}),
+                patch.object(sys.modules["bistro_local"], "compute_remote", _FakeCompute, create=True),
+                patch("bistro_local.colab_transport.KernelLink", _FakeLink),
+                patch.object(drv, "_check_zero_assignments", return_value=(0, "active assignments: 0")),
+                patch.object(drv.time, "sleep", return_value=None),
+            ):
+                rc = drv._run_live(args)
+            rep = json.loads(out_json.read_text())
+            self.assertEqual(rc, 0, rep.get("error"))
+            self.assertEqual(rep["status"], "measured")
+            self.assertEqual(rep["active_assignments"], 0)
+            self.assertIn("per_op", rep["results"])
+            self.assertIn(("connect", "colab"), calls)
+            self.assertIn(("activity_enter", "a5sid"), calls)
+            self.assertIn(("stop", "a5sid"), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

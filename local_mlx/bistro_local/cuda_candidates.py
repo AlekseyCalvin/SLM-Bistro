@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib
 import importlib.metadata
 import inspect
+import sys
 import time
 from collections.abc import Callable, Sequence
 from types import SimpleNamespace
@@ -369,6 +371,66 @@ def _discover_rmsnorms(model: torch.nn.Module) -> list[tuple[torch.nn.Module, fl
     return found
 
 
+def find_rmsnorm_modules(model: torch.nn.Module) -> list[tuple[str, torch.nn.Module, float, float, bool]]:
+    """Discover RMSNorm modules with (name, module, eps, weight_offset, cast_before_weight).
+
+    Matches both canonical transformers classes (`_RMSNORM_STANDARD`, `_RMSNORM_OFFSET`)
+    and generic `*RMSNorm` modules (excluding gated RMSNorms handled by FLA).
+    """
+    found: list[tuple[str, torch.nn.Module, float, float, bool]] = []
+    for name, mod in model.named_modules():
+        cls_name = type(mod).__name__
+        low = cls_name.lower()
+        if "gated" in low:
+            continue
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor) or not w.is_floating_point() or w.ndim != 1 or w.shape[0] > 8192:
+            continue
+        eps = getattr(mod, "variance_epsilon", getattr(mod, "eps", None))
+        if eps is None:
+            continue
+        if cls_name in _RMSNORM_STANDARD:
+            found.append((name, mod, float(eps), 0.0, True))
+        elif cls_name in _RMSNORM_OFFSET:
+            found.append((name, mod, float(eps), 1.0, False))
+        elif low.endswith("rmsnorm"):
+            is_offset = ("gemma" in low or "qwen3_5" in low)
+            found.append((name, mod, float(eps), 1.0 if is_offset else 0.0, not is_offset))
+    return found
+
+
+def find_rotary_modules(model: torch.nn.Module) -> list[tuple[Any, str]]:
+    """Return unique host Python modules defining `apply_rotary_pos_emb` for `model`."""
+    found: list[tuple[Any, str]] = []
+    seen: set[int] = set()
+    for mod in model.modules():
+        pymod = sys.modules.get(type(mod).__module__)
+        if pymod is None or id(pymod) in seen:
+            continue
+        if callable(getattr(pymod, "apply_rotary_pos_emb", None)):
+            seen.add(id(pymod))
+            found.append((pymod, "apply_rotary_pos_emb"))
+    return found
+
+
+def _discover_gated_rmsnorms(model: torch.nn.Module) -> list[tuple[torch.nn.Module, float, str]]:
+    """Discover gated RMSNorm modules (e.g. Qwen3.5 / GatedDeltaNet `RMSNormGated`)."""
+    found: list[tuple[torch.nn.Module, float, str]] = []
+    for mod in model.modules():
+        low = type(mod).__name__.lower()
+        if "rmsnormgated" not in low and "gatedrmsnorm" not in low:
+            continue
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor) or not w.is_floating_point() or w.ndim != 1:
+            continue
+        eps = getattr(mod, "variance_epsilon", getattr(mod, "eps", None))
+        if eps is None:
+            continue
+        act = str(getattr(mod, "activation", "silu") or "silu")
+        found.append((mod, float(eps), act))
+    return found
+
+
 def _is_silu_activation(act: Any) -> bool:
     if act is F.silu:
         return True
@@ -513,15 +575,95 @@ def _make_attn_installer(impl: str) -> Callable[[torch.nn.Module], Callable[[], 
     return install
 
 
-def _make_hub_symbols_installer(repo, version, modules, mapping):
+# Verified Hugging Face Kernels Hub per-op catalog for Colab torch 2.14+cu130 (x86_64 Linux).
+# Build trees verified against https://huggingface.co/api/kernels/kernels-community/* (2026-11-26).
+PER_OP_CATALOG: dict[str, tuple[dict[str, Any], ...]] = {
+    "rmsnorm": (
+        {"id": "hub_liger_rms", "repo": "kernels-community/liger-kernels", "version": 4, "min_sm": 75, "build": "torch-cuda"},
+        {"id": "hub_layer_norm", "repo": "kernels-community/layer-norm", "version": 1, "min_sm": 80, "build": "torch214-cu130"},
+        {"id": "hub_tinygrad_rms", "repo": "kernels-community/tinygrad-rms", "version": 1, "min_sm": 80, "build": "torch214-cu130"},
+        {"id": "aten_rms_exact", "repo": "torch", "version": 0, "min_sm": 70, "build": "builtin"},
+    ),
+    "swiglu": (
+        {"id": "hub_liger_swiglu", "repo": "kernels-community/liger-kernels", "version": 4, "min_sm": 75, "build": "torch-cuda"},
+        {"id": "hub_activation_silu_mul", "repo": "kernels-community/activation", "version": 1, "min_sm": 75, "build": "torch-stable-abi210-cu130"},
+    ),
+    "attention": (
+        {"id": "hub_flash_attn2", "repo": "kernels-community/flash-attn2", "version": 4, "min_sm": 80, "build": "torch-stable-abi210-cu130"},
+    ),
+    "rotary": (
+        {"id": "hub_rotary", "repo": "kernels-community/rotary", "version": 2, "min_sm": 80, "build": "torch214-cu130"},
+        {"id": "hub_liger_rotary", "repo": "kernels-community/liger-kernels", "version": 4, "min_sm": 75, "build": "torch-cuda"},
+    ),
+    "gdn": (
+        {"id": "hub_fla", "repo": "kernels-community/fla", "version": 2, "min_sm": 75, "build": "torch-cuda"},
+    ),
+    "causal_conv1d": (
+        {"id": "hub_causal_conv1d", "repo": "kernels-community/causal-conv1d", "version": 3, "min_sm": 75, "build": "torch-stable-abi210-cu130"},
+    ),
+    "mamba": (
+        {"id": "hub_mamba_ssm", "repo": "kernels-community/mamba-ssm", "version": 5, "min_sm": 80, "build": "torch214-cu130"},
+    ),
+    "fp8_linear": (
+        {"id": "hub_finegrained_fp8", "repo": "kernels-community/finegrained-fp8", "version": 4, "min_sm": 89, "build": "torch-cuda"},
+        {"id": "hub_fp8_fbgemm", "repo": "kernels-community/fp8-fbgemm", "version": 1, "min_sm": 89, "build": "torch-cuda"},
+    ),
+}
+
+
+def _hub_attr(mod: Any, *paths: str) -> Any:
+    for path in paths:
+        cur = mod
+        ok = True
+        for part in path.split("."):
+            cur = getattr(cur, part, None)
+            if cur is None:
+                ok = False
+                break
+        if ok and cur is not None:
+            return cur
+    return None
+
+
+def _wrap_fla_symbol(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Adapt transformers `cu_seq_lens_q` kwarg to FLA's `cu_seqlens` (mirrors fla@v2/layers.py)."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        if "cu_seq_lens_q" in kwargs and "cu_seqlens" not in kwargs:
+            kwargs["cu_seqlens"] = kwargs.pop("cu_seq_lens_q")
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+def _wrap_causal_conv1d_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Adapt transformers kwargs (`seq_idx` + extra kwargs) to causal-conv1d@v3."""
+    @functools.wraps(fn)
+    def wrapped(hidden_states, weight, bias=None, activation=None, **kwargs):
+        seq_idx = kwargs.pop("seq_idx", None)
+        return fn(x=hidden_states, weight=weight, bias=bias, activation=activation, seq_idx=seq_idx)
+    return wrapped
+
+
+def _make_hub_symbols_installer(repo, version, modules, mapping, *, require_cuda: bool = True):
     """Bind published operators to the upstream call sites used by this model."""
     def install(model):
         bundle = _hub(repo, version)
-        bindings = {name: getattr(bundle, exported) for name, exported in mapping.items()}
+        bindings = {name: _hub_attr(bundle, exported) for name, exported in mapping.items()}
+        missing = [k for k, v in bindings.items() if v is None]
+        if missing:
+            raise AttributeError(f"kernels-community/{repo}@v{version} missing exports: {missing}")
         old = [(mod, name, getattr(mod, name)) for mod in modules for name in bindings if hasattr(mod, name)]
         for mod, name, original in old:
             symbol = bindings[name]
-            setattr(mod, name, _partial_rotary(symbol, original) if name == "apply_rotary_pos_emb" else symbol)
+            if name == "apply_rotary_pos_emb":
+                wrapped = _partial_rotary(symbol, original, require_cuda=require_cuda)
+            elif repo == "fla" and name in ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"):
+                wrapped = _wrap_fla_symbol(symbol)
+            elif repo == "causal-conv1d" and name == "causal_conv1d_fn":
+                wrapped = _wrap_causal_conv1d_fn(symbol)
+            else:
+                wrapped = symbol
+            setattr(mod, name, wrapped)
 
         def undo():
             for mod, name, value in reversed(old):
@@ -531,12 +673,94 @@ def _make_hub_symbols_installer(repo, version, modules, mapping):
     return install
 
 
-def _partial_rotary(kernel, eager):
-    def apply(q, k, cos, sin, unsqueeze_dim=1):
-        dims = cos.shape[-1]
-        if dims == 0 or dims % 2 or dims > min(q.shape[-1], k.shape[-1]):
-            return eager(q, k, cos, sin, unsqueeze_dim)
-        q_rot, k_rot = kernel(q[..., :dims], k[..., :dims], cos, sin, unsqueeze_dim)
+def _make_fla_installer(modules, mapping, *, require_cuda: bool = True):
+    """Install FLA GDN functions AND `FusedRMSNormGated` on gated RMSNorm submodules."""
+    sym_installer = _make_hub_symbols_installer("fla", 2, modules, mapping, require_cuda=require_cuda) if mapping else None
+
+    def install(model):
+        undos: list[Callable[[], None]] = []
+        try:
+            if sym_installer is not None:
+                undos.append(sym_installer(model))
+            gated_mods = _discover_gated_rmsnorms(model)
+            if gated_mods:
+                bundle = _hub("fla", 2)
+                norm_fn = _hub_attr(bundle, "modules.fused_norm_gate.rms_norm_gated", "rms_norm_gated")
+                norm_cls = _hub_attr(bundle, "layers.FusedRMSNormGated")
+                if norm_fn is not None or norm_cls is not None:
+                    saved: list[tuple[torch.nn.Module, tuple[bool, Any]]] = []
+                    for mod, eps, act in gated_mods:
+                        prev = _save_forward(mod)
+                        orig = mod.forward
+
+                        def _gated_fwd(
+                            hidden_states,
+                            gate=None,
+                            _m=mod,
+                            _orig=orig,
+                            _eps=eps,
+                            _act=act,
+                            _fn=norm_fn,
+                            _cls=norm_cls,
+                        ):
+                            if require_cuda and not hidden_states.is_cuda:
+                                return _orig(hidden_states, gate)
+                            if _fn is not None:
+                                return _fn(
+                                    hidden_states, gate, _m.weight, None, _act,
+                                    residual=None, eps=_eps, prenorm=False, residual_in_fp32=False,
+                                )
+                            return _cls.forward(_m, hidden_states, gate)
+
+                        mod.forward = _gated_fwd
+                        saved.append((mod, prev))
+
+                    def _undo_gated():
+                        for mod, prev in reversed(saved):
+                            _restore_forward(mod, prev)
+
+                    undos.append(_undo_gated)
+        except Exception:
+            for fn in reversed(undos):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            raise
+
+        def undo():
+            for fn in reversed(undos):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+        return undo
+    return install
+
+
+def _partial_rotary(kernel, eager, *, require_cuda: bool = False):
+    """Wrap a full-dim RoPE kernel to handle both 5-arg and 6-arg `position_ids` + partial rotary dims."""
+    def apply(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        if isinstance(position_ids, int):
+            unsqueeze_dim = position_ids
+            position_ids = None
+        dims = int(cos.shape[-1])
+        if (
+            (require_cuda and not q.is_cuda)
+            or dims == 0
+            or dims % 2
+            or dims > min(q.shape[-1], k.shape[-1])
+        ):
+            if position_ids is not None:
+                return eager(q, k, cos, sin, position_ids, unsqueeze_dim)
+            return eager(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        q_in = q[..., :dims].contiguous()
+        k_in = k[..., :dims].contiguous()
+        try:
+            q_rot, k_rot = kernel(q_in, k_in, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        except TypeError:
+            q_rot, k_rot = kernel(q_in, k_in, cos, sin, unsqueeze_dim)
         if q.shape[-1] == k.shape[-1] == dims:
             return q_rot, k_rot
         return torch.cat((q_rot, q[..., dims:]), dim=-1), torch.cat((k_rot, k[..., dims:]), dim=-1)
@@ -560,20 +784,42 @@ def _finegrained_fp8_installer(model):
 
 
 def _hub_rms_builder(repo):
+    if repo == "liger-kernels":
+        bundle = _hub(repo, 4)
+        rms_fn = _hub_attr(bundle, "rms_norm.LigerRMSNormFunction", "layers.LigerRMSNormFunction", "LigerRMSNormFunction")
+        if rms_fn is None:
+            raise AttributeError("kernels-community/liger-kernels@v4 missing LigerRMSNormFunction")
+
+        def apply(x, weight, eps, *, weight_offset=0., cast_before_weight=False):
+            mode = "gemma" if (weight_offset != 0.0 or not cast_before_weight) else "llama"
+            w = weight if weight.dtype == x.dtype else weight.to(x.dtype)
+            return rms_fn.apply(x.contiguous(), w, float(eps), float(weight_offset), mode, False, None)
+
+        return apply
     if repo == "tinygrad-rms":
         norm = _hub(repo, 1).tinygrad_rms_norm_simple
 
         def apply(x, weight, eps, *, weight_offset=0., cast_before_weight=False):
-            return norm(x.contiguous(), eps) * (weight + weight_offset).to(x.dtype)
+            w = (weight.float() + float(weight_offset)).to(x.dtype) if weight_offset else weight.to(x.dtype)
+            return norm(x.contiguous(), float(eps)) * w
     else:
         norm = _hub(repo, 1).layers.LlamaRMSNorm.forward
 
         def apply(x, weight, eps, *, weight_offset=0., cast_before_weight=False):
-            owner = SimpleNamespace(weight=(weight + weight_offset).to(x.dtype), variance_epsilon=eps)
+            w = (weight.float() + float(weight_offset)).to(x.dtype) if weight_offset else weight.to(x.dtype)
+            owner = SimpleNamespace(weight=w, variance_epsilon=float(eps))
             dims = x.shape
             return norm(owner, x.contiguous().reshape(1, -1, dims[-1])).reshape(dims)
 
     return apply
+
+
+def _hub_liger_swiglu_builder():
+    bundle = _hub("liger-kernels", 4)
+    fn = _hub_attr(bundle, "swiglu.LigerSiLUMulFunction", "layers.LigerSiLUMulFunction", "LigerSiLUMulFunction")
+    if fn is None:
+        raise AttributeError("kernels-community/liger-kernels@v4 missing LigerSiLUMulFunction")
+    return lambda g, u, _fn=fn: _fn.apply(g, u)
 
 
 def _make_published_flash2_installer():
@@ -620,43 +866,184 @@ def _make_published_flash2_installer():
     return install
 
 
+def compose_candidates(
+    candidates: Sequence[Candidate],
+    *,
+    id: str = "hub_per_op_map",
+    label: str = "Hub per-op kernel map",
+    hook_safe: bool | None = None,
+    best_effort: bool = False,
+) -> Candidate:
+    """Compose non-overlapping per-op Candidates into one reversible atomic Candidate."""
+    parts = list(candidates)
+    if not parts:
+        raise ValueError("compose_candidates requires at least one candidate")
+
+    def install(model: torch.nn.Module) -> Callable[[], None]:
+        undos: list[Callable[[], None]] = []
+        installed_ids: list[str] = []
+        try:
+            for cand in parts:
+                try:
+                    undos.append(cand.install(model))
+                    installed_ids.append(cand.id)
+                except Exception:
+                    if best_effort:
+                        continue
+                    raise
+            if not undos:
+                raise RuntimeError(f"{id}: no component candidates succeeded")
+        except Exception:
+            for fn in reversed(undos):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            raise
+
+        def undo() -> None:
+            first_err: Exception | None = None
+            for fn in reversed(undos):
+                try:
+                    fn()
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
+
+        undo.installed_ids = tuple(installed_ids)  # type: ignore[attr-defined]
+        return undo
+
+    combined_version = "+".join(f"{c.id}@{c.version}" for c in parts)
+    targets = tuple(dict.fromkeys(t for c in parts for t in getattr(c, "targets", ("host",))))
+    return Candidate(
+        id=id,
+        label=label,
+        version=combined_version,
+        install=install,
+        hook_safe=all(c.hook_safe for c in parts) if hook_safe is None else bool(hook_safe),
+        targets=targets or ("host",),
+    )
+
+
+def recommended_hub_op_map(
+    model: torch.nn.Module,
+    *,
+    capability: int = 89,
+    available_ids: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Select one non-overlapping Hub/ATen arm per applicable op slot for `model`."""
+    avail = set(available_ids) if available_ids is not None else None
+
+    def pick(op: str, preferred: Sequence[str]) -> dict[str, str] | None:
+        for cid in preferred:
+            if avail is None or cid in avail:
+                return {"op": op, "candidate_id": cid}
+        return None
+
+    chosen: list[dict[str, str]] = []
+    if _discover_rmsnorms(model):
+        row = pick("rmsnorm", ("aten_rms_exact", "hub_liger_rms", "hub_layer_norm", "hub_tinygrad_rms"))
+        if row:
+            chosen.append(row)
+    if _discover_swiglu_mlps(model):
+        row = pick("swiglu", ("hub_liger_swiglu", "hub_activation_silu_mul"))
+        if row:
+            chosen.append(row)
+    if capability >= 80 and hasattr(model, "set_attn_implementation"):
+        row = pick("attention", ("hub_flash_attn2",))
+        if row:
+            chosen.append(row)
+    if find_rotary_modules(model):
+        row = pick("rotary", ("hub_rotary", "hub_liger_rotary") if capability >= 80 else ("hub_liger_rotary",))
+        if row:
+            chosen.append(row)
+    mod_names = {type(m).__module__ for m in model.modules()}
+    host_mods = [sys.modules[n] for n in sorted(mod_names) if n in sys.modules]
+    if _discover_gated_rmsnorms(model) or any(
+        hasattr(m, "chunk_gated_delta_rule") or hasattr(m, "fused_recurrent_gated_delta_rule") for m in host_mods
+    ):
+        row = pick("gdn", ("hub_fla",))
+        if row:
+            chosen.append(row)
+    if any(hasattr(m, "causal_conv1d_fn") or hasattr(m, "causal_conv1d_update") for m in host_mods):
+        row = pick("causal_conv1d", ("hub_causal_conv1d",))
+        if row:
+            chosen.append(row)
+    if capability >= 80 and any(hasattr(m, "mamba_inner_fn") or hasattr(m, "mamba_selective_scan") for m in host_mods):
+        row = pick("mamba", ("hub_mamba_ssm",))
+        if row:
+            chosen.append(row)
+    if capability >= 89 and "transformers.integrations.finegrained_fp8" in mod_names:
+        row = pick("fp8_linear", ("hub_finegrained_fp8",))
+        if row:
+            chosen.append(row)
+    return chosen
+
+
 def _published_op_arms(model, capability, versions, timings):
     names = {type(mod).__module__ for mod in model.modules()}
-    modules = [importlib.import_module(name) for name in sorted(names) if name.startswith("transformers.models.")]
+    modules = [sys.modules[name] for name in sorted(names) if name in sys.modules]
+    rotary_mods = [pm for pm, _ in find_rotary_modules(model)]
     arms = []
 
-    def add(repo, version, label, installer, hook_safe=False):
-        ident = "hub_" + repo.replace("-", "_")
+    def add(ident, repo, version, label, installer, hook_safe=False):
         arms.append(Candidate(id=ident, label=label, version=f"kernels:{versions['kernels']}|{repo}:v{version}",
                               install=installer, setup_seconds=timings.get(ident, ()),
                               hook_safe=hook_safe, targets=("host", "bytes")))
 
+    # Universal Triton liger-kernels@v4 works on both T4 (sm75) and L4 (sm89+)
+    if capability >= 75:
+        if _discover_rmsnorms(model):
+            add("hub_liger_rms", "liger-kernels", 4, "Hub liger-kernels RMSNorm",
+                _make_leaf_patcher(functools.partial(_hub_rms_builder, "liger-kernels"), None), hook_safe=True)
+        if _discover_swiglu_mlps(model):
+            add("hub_liger_swiglu", "liger-kernels", 4, "Hub liger-kernels SwiGLU (zero-copy)",
+                _make_leaf_patcher(None, _hub_liger_swiglu_builder), hook_safe=False)
+        if rotary_mods:
+            add("hub_liger_rotary", "liger-kernels", 4, "Hub liger-kernels RoPE",
+                _make_hub_symbols_installer("liger-kernels", 4, rotary_mods, {"apply_rotary_pos_emb": "liger_rotary_pos_emb"}))
+
     if capability >= 80:
         if _discover_rmsnorms(model):
             for repo in ("layer-norm", "tinygrad-rms"):
-                add(repo, 1, f"Hub {repo} RMSNorm", _make_leaf_patcher(functools.partial(_hub_rms_builder, repo), None),
-                    hook_safe=True)
-        add("flash-attn2", 4, "Hub FlashAttention-2", _make_published_flash2_installer())
+                add("hub_" + repo.replace("-", "_"), repo, 1, f"Hub {repo} RMSNorm",
+                    _make_leaf_patcher(functools.partial(_hub_rms_builder, repo), None), hook_safe=True)
+        add("hub_flash_attn2", "flash-attn2", 4, "Hub FlashAttention-2", _make_published_flash2_installer())
     if capability >= 89 and "transformers.integrations.finegrained_fp8" in names:
-        add("finegrained-fp8", 4, "Hub fine-grained FP8 GEMM", _finegrained_fp8_installer, hook_safe=True)
+        add("hub_finegrained_fp8", "finegrained-fp8", 4, "Hub fine-grained FP8 GEMM", _finegrained_fp8_installer, hook_safe=True)
     if capability == 89 and not getattr(model, "is_quantized", False):
-        add("fp8-fbgemm", 1, "Hub rowwise FP8 quantizer + CUTLASS GEMM",
+        add("hub_fp8_fbgemm", "fp8-fbgemm", 1, "Hub rowwise FP8 quantizer + CUTLASS GEMM",
             make_fp8_candidate(model, mode="hub_fbgemm").install)
+
+    # FLA (universal Triton, sm >= 75) + causal-conv1d (cu130 ABI, sm >= 75)
+    fla_map = {"chunk_gated_delta_rule": "chunk_gated_delta_rule",
+               "fused_recurrent_gated_delta_rule": "fused_recurrent_gated_delta_rule"}
+    fla_present = {k: v for k, v in fla_map.items() if any(hasattr(mod, k) for mod in modules)}
+    if capability >= 75 and (fla_present or _discover_gated_rmsnorms(model)):
+        add("hub_fla", "fla", 2, "Hub FLA GatedDeltaNet + FusedRMSNormGated",
+            _make_fla_installer(modules, fla_present))
+
+    conv_map = {"causal_conv1d_fn": "causal_conv1d_fn", "causal_conv1d_update": "causal_conv1d_update"}
+    conv_present = {k: v for k, v in conv_map.items() if any(hasattr(mod, k) for mod in modules)}
+    if capability >= 75 and conv_present:
+        add("hub_causal_conv1d", "causal-conv1d", 3, "Hub causal-conv1d",
+            _make_hub_symbols_installer("causal-conv1d", 3, modules, conv_present))
 
     symbols = (
         ("rotary", 2, {"apply_rotary_pos_emb": "apply_rotary_transformers"}),
-        ("causal-conv1d", 3, {"causal_conv1d_fn": "causal_conv1d_fn", "causal_conv1d_update": "causal_conv1d_update"}),
-        ("fla", 2, {"chunk_gated_delta_rule": "chunk_gated_delta_rule",
-                    "fused_recurrent_gated_delta_rule": "fused_recurrent_gated_delta_rule"}),
         ("mamba-ssm", 5, {"mamba_inner_fn": "mamba_inner_fn", "mamba_selective_scan": "selective_scan_fn",
                           "mamba_selective_state_update": "selective_state_update",
                           "mamba_split_conv1d_scan_combined": "mamba_split_conv1d_scan_combined",
                           "mamba_chunk_scan_combined": "mamba_chunk_scan_combined"}),
     )
     for repo, version, mapping in symbols:
-        present = {name: export for name, export in mapping.items() if any(hasattr(mod, name) for mod in modules)}
+        target_mods = rotary_mods if repo == "rotary" else modules
+        present = {name: export for name, export in mapping.items() if any(hasattr(mod, name) for mod in target_mods)}
         if capability >= 80 and present:
-            add(repo, version, f"Hub {repo}", _make_hub_symbols_installer(repo, version, modules, present))
+            add("hub_" + repo.replace("-", "_"), repo, version, f"Hub {repo}",
+                _make_hub_symbols_installer(repo, version, target_mods, present))
     return arms
 
 
@@ -922,7 +1309,17 @@ def build_cuda_candidates(
                 targets=("host",),
                 expected_reduction=0.25,
             ))
-        arms.extend(_published_op_arms(model, int((env.get("cc") or "sm_0").removeprefix("sm_")), v, timings))
+        cap_int = int((env.get("cc") or "sm_0").removeprefix("sm_"))
+        arms.extend(_published_op_arms(model, cap_int, v, timings))
+        by_id = {c.id: c for c in arms}
+        op_map = recommended_hub_op_map(model, capability=cap_int, available_ids=tuple(by_id))
+        map_parts = [by_id[row["candidate_id"]] for row in op_map if row["candidate_id"] in by_id]
+        if len(map_parts) >= 2:
+            arms.append(compose_candidates(
+                map_parts,
+                id="hub_per_op_map",
+                label="Hub per-op map (" + " + ".join(r["op"] + ":" + r["candidate_id"] for r in op_map) + ")",
+            ))
 
     if include_compile:
         arms.append(Candidate(
@@ -1519,21 +1916,42 @@ def make_fp8_candidate(
             raise RuntimeError("No FP8-aligned decoder Linear modules found")
 
         scaled_mm_mode = "tensor"
+        use_fast_accum = False
         saved_state: list[tuple[torch.nn.Linear, torch.Tensor, tuple[bool, Any], torch.device]] = []
         compile_undo: Callable[[], None] | None = None
         try:
             fp8_dtype = torch.float8_e4m3fn
-            if mode == "scaled_mm":
+            if mode in ("scaled_mm", "hub_fbgemm"):
                 probe_a = torch.zeros((1, 16), device=dev, dtype=fp8_dtype)
                 probe_b = torch.zeros((16, 16), device=dev, dtype=fp8_dtype).t()
-                s1 = torch.ones((1,), device=dev, dtype=torch.float32)
-                try:
-                    torch._scaled_mm(probe_a, probe_b, scale_a=s1, scale_b=s1, out_dtype=torch.bfloat16)
-                    scaled_mm_mode = "direct_m1"
-                except Exception:
+                s_a1 = torch.ones((1, 1) if quantize_row else (1,), device=dev, dtype=torch.float32)
+                s_b = torch.ones((1, 16) if quantize_row else (1,), device=dev, dtype=torch.float32)
+                probe_ok = False
+                for fast_acc in (True, False):
+                    try:
+                        torch._scaled_mm(probe_a, probe_b, scale_a=s_a1, scale_b=s_b, out_dtype=torch.bfloat16,
+                                         use_fast_accum=fast_acc)
+                        scaled_mm_mode = "direct_m1"
+                        use_fast_accum = fast_acc
+                        probe_ok = True
+                        break
+                    except Exception:
+                        continue
+                if not probe_ok:
                     probe_a16 = torch.zeros((16, 16), device=dev, dtype=fp8_dtype)
-                    torch._scaled_mm(probe_a16, probe_b, scale_a=s1, scale_b=s1, out_dtype=torch.bfloat16)
-                    scaled_mm_mode = "pad16"
+                    s_a16 = torch.ones((16, 1) if quantize_row else (1,), device=dev, dtype=torch.float32)
+                    for fast_acc in (True, False):
+                        try:
+                            torch._scaled_mm(probe_a16, probe_b, scale_a=s_a16, scale_b=s_b, out_dtype=torch.bfloat16,
+                                             use_fast_accum=fast_acc)
+                            scaled_mm_mode = "pad16"
+                            use_fast_accum = fast_acc
+                            probe_ok = True
+                            break
+                        except Exception:
+                            continue
+                    if not probe_ok:
+                        raise RuntimeError(f"torch._scaled_mm probe failed for mode={mode}")
 
             for mod, prev_fwd in targets:
                 orig_w = mod._parameters.pop("weight", None)
@@ -1561,6 +1979,7 @@ def make_fp8_candidate(
                         x: torch.Tensor,
                         _m: torch.nn.Linear = mod,
                         _pad16: bool = (scaled_mm_mode == "pad16"),
+                        _fast: bool = use_fast_accum,
                     ) -> torch.Tensor:
                         x_shape = x.shape
                         x_2d = x.reshape(-1, x_shape[-1])
@@ -1574,12 +1993,18 @@ def make_fp8_candidate(
                         if _pad16 and m_rows < 16:
                             pad = torch.zeros((16, x_fp8.shape[1]), device=x.device, dtype=fp8_dtype)
                             pad[:m_rows].copy_(x_fp8)
+                            if quantize_row:
+                                s_pad = torch.ones((16, 1), device=x.device, dtype=torch.float32)
+                                s_pad[:m_rows].copy_(s_a)
+                            else:
+                                s_pad = s_a
                             out_2d = torch._scaled_mm(
                                 pad,
                                 _m._fp8_weight,
-                                scale_a=s_a,
+                                scale_a=s_pad,
                                 scale_b=_m._fp8_scale,
                                 out_dtype=x.dtype,
+                                use_fast_accum=_fast,
                             )[:m_rows]
                         else:
                             out_2d = torch._scaled_mm(
@@ -1588,6 +2013,7 @@ def make_fp8_candidate(
                                 scale_a=s_a,
                                 scale_b=_m._fp8_scale,
                                 out_dtype=x.dtype,
+                                use_fast_accum=_fast,
                             )
                         if bias_ref is not None:
                             out_2d = out_2d + bias_ref
@@ -1837,15 +2263,20 @@ def build_plain_case(
 
 
 __all__ = [
+    "PER_OP_CATALOG",
     "activate",
     "build_cuda_candidates",
     "build_cuda_model_key",
     "build_plain_case",
     "choose",
+    "compose_candidates",
     "cuda_environment",
+    "find_rmsnorm_modules",
+    "find_rotary_modules",
     "make_fp8_candidate",
     "model_weight_bytes",
     "profile_cuda_replay_k2",
+    "recommended_hub_op_map",
     "replay_plain",
     "replay_prompt_lookup",
     "resolved_revision",
