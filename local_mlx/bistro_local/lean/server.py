@@ -847,6 +847,14 @@ def main():
     atexit.register(shutdown)
     from .. import agent_link, compute_remote, openrouter_free, ui_host
     from ..ui import module_settings
+    # Metal Flash Attention's isolated check belongs to app start, not to a
+    # person's first model load: start it in a child of the idle host, which
+    # never imports torch itself (D8).
+    try:
+        from ..kernels import mfa
+        mfa.probe_background_process()
+    except Exception as exc:
+        log(f"Metal Flash Attention probe unavailable: {exc}")
     module_settings.install_routes(sys.modules[__name__])
     compute_remote.install_routes(sys.modules[__name__])
     openrouter_free.install_routes(sys.modules[__name__])

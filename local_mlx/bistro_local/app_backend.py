@@ -330,8 +330,26 @@ def _host_training(demo, tw, aw):
             bf.fn=fn;bf.name=fn.__name__;bf.types_generator=inspect.isgeneratorfunction(fn)
 
 
+def _warm_metal_flash_attention():
+    """Start UMFA's isolated Metal check off the load path, once per process.
+
+    The check is a child process (an MPS stream trap kills only that child) and
+    its verdict is cached under the Torch/OS/build fingerprint. Model loads read
+    the verdict instead of running the check, so a person's first token never
+    waits on it. See bistro_local/kernels/mfa.py (D8).
+    """
+    def run():
+        try:
+            from .kernels import mfa
+            mfa.probe_async()
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True, name="bistro-umfa-probe-start").start()
+
+
 def create_demo() -> gr.Blocks:
     _patch_runtime()
+    _warm_metal_flash_attention()
     from . import statefiles
     statefiles.write(paths.SETTINGS_DIR/'model-catalog.json',{'models':list(BC.MODEL_NAMES.items())})
     blocks_kw = _filter_kw(gr.Blocks.__init__, title="SLM Bistro · local", fill_width=True, theme=T.theme(),

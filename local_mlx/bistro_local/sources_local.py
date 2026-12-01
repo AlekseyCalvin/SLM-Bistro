@@ -71,6 +71,9 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          GH + "bghira/universal-metal-flash-attention"),
         ("Philip Turner: Metal Flash Attention", "the Metal kernels Universal Metal Flash Attention builds on",
          GH + "philipturner/metal-flash-attention"),
+        ("PyTorch MPS backend: MPSStream", "the dispatch queue, command-buffer handoff and commit protocol the "
+         "in-stream UMFA encoder follows (no commit off the stream's queue)",
+         GH + "pytorch/pytorch/blob/main/aten/src/ATen/mps/MPSStream.h"),
         ("bledden: triton-msl", "Triton kernels emitted as Metal shaders; RMSNorm, int4 GEMV and decode attention "
          "benchmarked against MPS and MLX; its int4 GEMV (MIT) is the base of kernels/mps_int4.py, the 4-bit weight "
          "format for torch on MPS", GH + "bledden/triton-msl"),
