@@ -145,6 +145,11 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          GH + "jundot/omlx"),
         ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts on MLX", AX + "2211.17192"),
         ("Saxena 2023, Prompt Lookup Decoding", "n-gram drafts from the context", GH + "apoorvumang/prompt-lookup-decoding"),
+        ("MTPLX (Apache-2.0) · Powered by MTPLX", "verify-shape affine matmul, packed GQA attention, fused add+RMSNorm, "
+         "checkpoint MTP drafting and device draft chains ported to `mx.fast.metal_kernel` (`bistro_local/mlx_fast/`)",
+         GH + "youssofal/mtplx"),
+        ("DeepSeek-AI 2024, DeepSeek-V3 Technical Report", "the NextN MTP predictor's contract: from the trunk hidden at "
+         "position q and the token at q+1, predict q+2 (`mlx_fast/mtp.py`)", AX + "2412.19437"),
         ("Meister et al. 2023, Locally Typical Sampling", "typical-p as an MLX logits processor", AX + "2202.00666"),
         ("Sanchez et al. 2023, Stay on Topic with Classifier-Free Guidance", "CFG as an MLX logits processor", AX + "2306.17806"),
         ("Hugging Face Hub cache docs", "scan_cache_dir, delete_revisions, shared blob store",

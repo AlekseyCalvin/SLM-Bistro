@@ -163,6 +163,14 @@ def check_mlx_support(repo_id: str, token: str | None) -> dict:
         raise MLXUnsupported("config.json has no model_type")
     from . import mlx_models
     mlx_models.install(cfg)
+    # `mlx_fast` fork: a checkpoint whose model_type is the MTP export of a
+    # trunk family (`qwen3_5_mtp`) loads through a sys.modules alias of the
+    # trunk module; its `mtp.*` tensors are bound by `mlx_fast.mtp.attach`.
+    from . import mlx_fast
+    try:
+        mlx_fast.mtp.install_trunk_shim(cfg)
+    except Exception:
+        pass
     try:
         if not cfg.get("model_file"):
             _get_classes(cfg)
@@ -514,6 +522,15 @@ class MLXEngine:
             model, config = TW.load(snap, model_config=model_config)
         else:
             model, config = load_model(snap, lazy=True, model_config=model_config, trust_remote_code=True)
+        # opt-in fast forks (verify-shape quantized matmul, packed GQA) plus the
+        # checkpoint MTP head, bound before the weights are materialized
+        from . import mlx_fast
+        mtp_receipt = mlx_fast.install(model, config, snap).get("mtp")
+        if isinstance(mtp_receipt, dict) and mtp_receipt.get("attached"):
+            log_space("SPEC", f"MLX MTP head bound from `{repo_id}`: {mtp_receipt.get('tensors')} tensors"
+                              + (", quantized" if mtp_receipt.get("quantized") else ""))
+        elif isinstance(mtp_receipt, str):
+            log_space("SPEC", f"MLX MTP head not bound: {mtp_receipt}")
         if adapter_path:
             if adapter_path.startswith("mix:"):
                 rows = json.loads(adapter_path.removeprefix("mix:"))

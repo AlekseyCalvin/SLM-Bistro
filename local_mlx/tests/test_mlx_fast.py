@@ -101,6 +101,33 @@ class MTPConfig(unittest.TestCase):
         self.assertFalse(mtp.declares({"model_type": "qwen3_5"}))
         self.assertFalse(mtp.declares({"model_type": "llama", "mtp_num_hidden_layers": 1}))
 
+    def test_optional_mtp_attachment_error_does_not_interrupt_the_loader(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from bistro_local import mlx_engine
+
+        class TokenizerReached(Exception):
+            pass
+
+        engine = mlx_engine.MLXEngine()
+        with (
+            TemporaryDirectory() as folder,
+            patch("bistro_local.kv_growth.install"),
+            patch.object(mlx_engine, "check_mlx_support", return_value={}),
+            patch.object(mlx_engine, "local_snapshot", return_value=Path(folder)),
+            patch("bistro_local.mlx_compat.install"),
+            patch("mlx_lm.utils.load_model", return_value=(object(), {})),
+            patch("mlx_lm.utils.load_tokenizer", side_effect=TokenizerReached),
+            patch.object(mlx_fast, "install", return_value={"mtp": "ValueError: incompatible head"}),
+            patch("bistro_local.headroom.log_space") as log,
+        ):
+            with self.assertRaises(TokenizerReached):
+                engine._load("fixture", "", "auto", "none", "none", 1, None, "", ())
+
+        log.assert_any_call("SPEC", "MLX MTP head not bound: ValueError: incompatible head")
+
     def test_delta_norms_shift_only_when_both_families_agree(self):
         import mlx.core as mx
 
