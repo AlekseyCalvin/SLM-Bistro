@@ -468,6 +468,8 @@ def wire_operations(demo,linked,runtime_controls=None):
                 args=list(args);state=W.active()
                 if name in ('on_load_model','on_chat_generate','run_cpu_training') and not state.get('id'):
                     raise ValueError('Select a model from the Menu first.')
+                if name in ('on_load_model','on_chat_generate'):
+                    paths.require_download_confirmed(state.get('repo') or state.get('id'))
                 if state.get('repo'):
                     for i,c in enumerate(bf.inputs):
                         if c._id in roles and i<len(args):args[i]=state.get('id' if roles[c._id]=='inference_repo' else 'repo','')
