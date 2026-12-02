@@ -341,6 +341,31 @@ class ExpertMeasureTests(unittest.TestCase):
         self.assertEqual(usage["share"][dropped[0]], min(usage["share"]))
 
 
+class FmtTests(unittest.TestCase):
+    """The size formatters divide by the unit's power: a KB-sized value must not print as TB (2026-12-01 bug)."""
+    CASES = [(0, "0.00 B"), (500, "500.00 B"), (1023, "1023.00 B"), (1024, "1.00 KB"), (1536, "1.50 KB"),
+             (1024 ** 2, "1.00 MB"), (3 * 1024 ** 2, "3.00 MB"), (int(2.5 * 1024 ** 3), "2.50 GB"),
+             (1024 ** 4, "1.00 TB"), (7 * 1024 ** 4, "7.00 TB")]
+
+    def test_estimate_fmt(self):
+        for n, want in self.CASES:
+            with self.subTest(n=n):
+                self.assertEqual(estimate._fmt(n), want)
+
+    def test_job_fmt(self):
+        from bistro_local.prune import job
+        for n, want in self.CASES:
+            with self.subTest(n=n):
+                self.assertEqual(job._fmt(n), want)
+
+    def test_estimate_size_text_units(self):
+        with tempfile.TemporaryDirectory(prefix="prune-fmt-") as t:
+            root = Path(t)
+            tiny_llama(root / "base", layers=2)
+            e = estimate.estimate_from(estimate.survey(root / "base"), depth_n=1)
+            self.assertIn("KB", e["estimates"]["depth"]["size_text"])   # a tiny fixture is KBs, not TBs
+
+
 class RegistryTests(unittest.TestCase):
     def test_validate(self):
         spec = {"kind": "prune", "name": "x", "base": "org/model", "method": "depth", "framework": "auto"}

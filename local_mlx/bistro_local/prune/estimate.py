@@ -61,9 +61,9 @@ def _fit(size_bytes: int) -> dict:
 
 
 def _fmt(n: int) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n / 1024 ** ['B', 'KB', 'MB', 'GB', 'TB'].index(unit):.2f} {unit}"
+    for unit, div in (("B", 1), ("KB", 1024), ("MB", 1024 ** 2), ("GB", 1024 ** 3), ("TB", 1024 ** 4)):
+        if n < 1024 * div or unit == "TB":
+            return f"{n / div:.2f} {unit}"
     return f"{n} B"
 
 

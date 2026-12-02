@@ -48,9 +48,9 @@ def _size(path: Path) -> dict:
 
 
 def _fmt(n: int) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
-            return f"{n / 1024 ** ['B', 'KB', 'MB', 'GB'].index(unit):.2f} {unit}"
+    for unit, div in (("B", 1), ("KB", 1024), ("MB", 1024 ** 2), ("GB", 1024 ** 3), ("TB", 1024 ** 4)):
+        if n < 1024 * div or unit == "TB":
+            return f"{n / div:.2f} {unit}"
     return f"{n} B"
 
 
