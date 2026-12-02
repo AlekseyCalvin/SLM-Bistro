@@ -250,6 +250,11 @@ def engine_options(spec, config, capability, *, study=None):
             and "attention_backend" not in options):
         # The DFlash drafter attends over its block non-causally; z-lab's vLLM recipe names flash_attn.
         options["attention_backend"] = "FLASH_ATTN"
+    if spec_cfg and spec_cfg.get("model") and spec_cfg.get("method") in ("eagle", "eagle3", "draft_model", "dflash"):
+        # A draft inherits the target's safetensors-only loader unless told otherwise, and some published drafts
+        # ship only PyTorch .bin weights (AngelSlim/Qwen3-8B_eagle3 failed "Cannot find any model weights" on an
+        # L4, 2026-12-02). "auto" takes safetensors when present and .bin otherwise.
+        spec_cfg.setdefault("draft_load_config", {"load_format": "auto"})
     if spec_cfg:
         options["speculative_config"] = spec_cfg
         # An engine-level switch (ObservabilityConfig); vLLM ignores it on SamplingParams. It fills

@@ -169,7 +169,8 @@ class VllmPolicyTests(unittest.TestCase):
                      {"mode": "draft model", "repo": "z-lab/Qwen3-8B-DFlash-b16"}):
             block = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", speculative=spec), {}, (8, 9))
             self.assertEqual(block["speculative_config"],
-                             {"method": "dflash", "model": "z-lab/Qwen3-8B-DFlash-b16", "num_speculative_tokens": 15})
+                             {"method": "dflash", "model": "z-lab/Qwen3-8B-DFlash-b16", "num_speculative_tokens": 15,
+                              "draft_load_config": {"load_format": "auto"}})
             self.assertEqual(block["attention_backend"], "FLASH_ATTN")
         wide = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda",
                                          speculative={"mode": "eagle", "repo": "x/eagle3", "tokens": 15}), {}, (8, 9))
@@ -213,6 +214,17 @@ class VllmPolicyTests(unittest.TestCase):
         self.assertTrue(name.startswith(f"wheels/arctic_inference-{v.ARCTIC_VERSION}-{tag}-{tag}-linux_"))
         self.assertEqual(published.call_args.args[1], v.ARCTIC_REVISION)
         self.assertEqual(installed, [("install", "-q", "--no-deps", "/wheels/a.whl")])
+
+    def test_draft_checkpoints_load_safetensors_or_bin(self):
+        qwen = {"architectures": ["Qwen3ForCausalLM"]}
+        eagle = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda",
+                                          speculative={"mode": "eagle", "repo": "AngelSlim/Qwen3-8B_eagle3"}),
+                                 qwen, (8, 9))
+        self.assertEqual(eagle["speculative_config"]["draft_load_config"], {"load_format": "auto"})
+        self.assertEqual(eagle["load_format"], "safetensors")
+        lookup = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda",
+                                           speculative={"mode": "prompt lookup"}), qwen, (8, 9))
+        self.assertNotIn("draft_load_config", lookup["speculative_config"])
 
     def test_lfm3_kv800_runs_through_the_vllm_plugin(self):
         import types
@@ -353,7 +365,8 @@ class VllmPolicyTests(unittest.TestCase):
             self.assertEqual(l4["candidates"], ["dflash", "suffix", "lookup", "off"])
             opts = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", speculative=l4), {}, (8, 9))
             self.assertEqual(opts["speculative_config"],
-                             {"method": "dflash", "model": draft, "num_speculative_tokens": 15})
+                             {"method": "dflash", "model": draft, "num_speculative_tokens": 15,
+                              "draft_load_config": {"load_format": "auto"}})
             spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", {"mode": "off"},
                                      tok_s=47.0, tokens=120, prompt_tokens=40, plain=True)
             ran = {"mode": "dflash", "rung": "dflash", "auto": True, "candidates": l4["candidates"]}
