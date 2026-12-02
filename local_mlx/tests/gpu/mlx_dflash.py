@@ -8,8 +8,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
+import re
 from statistics import median
+import subprocess
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 
@@ -29,13 +33,22 @@ def main():
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--block", type=int, choices=range(2, 17))
-    parser.add_argument("--hybrid-only", action="store_true")
-    parser.add_argument("--sample-law", action="store_true",
-                        help="Check the sampled rejection law on real target and draft rows")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hybrid-only", action="store_true")
+    mode.add_argument("--parity-only", action="store_true")
+    mode.add_argument("--sampled-only", action="store_true")
+    mode.add_argument("--sample-law", action="store_true",
+                      help="Check the sampled rejection law on real target and draft rows")
+    parser.add_argument("--cooldown", type=float, default=0,
+                        help="Seconds before each benchmark arm, including the first")
+    parser.add_argument("--profile-sampled", action="store_true",
+                        help="After the timed pairs, run a separate synchronized stage profile")
     parser.add_argument("--record-verdict", action="store_true", help="Save the automatic-width A/B to Bistro's local verdicts")
     args = parser.parse_args()
-    if args.record_verdict and (args.hybrid_only or args.sample_law or args.block or args.repeats < 2):
+    if args.record_verdict and (args.hybrid_only or args.sample_law or args.parity_only or args.block or args.repeats < 2):
         parser.error("recording needs two or more pairs with the automatic block policy")
+    if args.profile_sampled and not args.sampled_only:
+        parser.error("stage profiling needs --sampled-only")
 
     lease = lock()
     try:
@@ -47,6 +60,73 @@ def main():
             compare(args)
     finally:
         lease.rmdir()
+
+
+def metal_activity():
+    driver = subprocess.check_output(("ioreg", "-r", "-c", "IOAccelerator", "-d", "1"), text=True)
+    fields = dict(re.findall(r'"(Device Utilization %|fLastSubmissionPID)"=(\d+)', driver))
+    return int(fields.get("Device Utilization %", -1)), int(fields.get("fLastSubmissionPID", 0))
+
+
+def benchmark_start(cooldown):
+    if not cooldown:
+        return {}
+    time.sleep(cooldown)
+    idle = 0
+    for _ in range(30):
+        utilization, _ = metal_activity()
+        idle = idle + 1 if utilization == 0 else 0
+        if idle == 3:
+            return dict(metal_start_percent=0, swap_before=swap_usage())
+        time.sleep(2)
+    raise RuntimeError("Could not observe an idle Metal device before the benchmark arm")
+
+
+def swap_usage():
+    return subprocess.check_output(("sysctl", "vm.swapusage"), text=True).strip()
+
+
+def observe_metal(stop, peaks):
+    while not stop.wait(2):
+        utilization, pid = metal_activity()
+        if utilization > 0 and pid not in (0, os.getpid()):
+            peaks[pid] = max(utilization, peaks.get(pid, 0))
+
+
+def external_metal(peaks):
+    external = {}
+    for pid, utilization in peaks.items():
+        proc = subprocess.run(("ps", "-p", str(pid), "-o", "comm="), capture_output=True, text=True)
+        name = Path(proc.stdout.strip()).name
+        if name != "WindowServer":
+            external[pid] = dict(process=name or "exited", peak_device_percent=utilization)
+    return external
+
+
+def profile_stages(dflash, ops, stream, consume):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    import mlx.core as mx
+
+    stages = Counter()
+
+    def timed(name, fn, evaluate):
+        def call(*args, **kwargs):
+            start = time.perf_counter()
+            result = fn(*args, **kwargs)
+            if evaluate:
+                mx.eval(result)
+            stages[name] += time.perf_counter() - start
+            return result
+        return call
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(dflash, "_propose", timed("draft", dflash._propose, True)))
+        stack.enter_context(patch.object(ops, "verify_block", timed("target", ops.verify_block, True)))
+        stack.enter_context(patch.object(dflash, "_verify", timed("rejection", dflash._verify, False)))
+        consume(stream)
+    return dict(stages)
 
 
 def compare(args):
@@ -70,7 +150,6 @@ def compare(args):
     if draft_path is None:
         raise RuntimeError(f"Draft {draft_repo} is missing in {paths.download_cache(draft_repo)}")
     model, tok = load(rev)
-    draft = dflash.load(model, TARGET, draft_repo, draft_path)
     ids = tok.apply_chat_template([{"role": "user", "content": PROMPT}], add_generation_prompt=True, tokenize=True)
     generation_config = rev / "generation_config.json"
     # The MLX conversion omits Qwen's generation_config.json.
@@ -79,7 +158,12 @@ def compare(args):
     assert isinstance(ids, list)
     device = mx.device_info()
 
-    def run(mode, temperature, n, *, compressed=False):
+    def run(mode, temperature, n, *, compressed=False, benchmark=False, profile=False):
+        draft = dflash.load(model, TARGET, draft_repo, draft_path) if mode == "dflash" else None
+        mx.synchronize()
+        hardware = benchmark_start(args.cooldown) if benchmark else {}
+        if hardware:
+            print(json.dumps(dict(starting=mode, profile=profile, **hardware)), flush=True)
         mx.random.seed(42)
         mx.reset_peak_memory()
         sampler = make_sampler(temp=temperature, top_p=config["top_p"], top_k=config["top_k"],
@@ -109,14 +193,41 @@ def compare(args):
             stream = generate_step(mx.array(ids), model, sampler=sampler, prompt_cache=cache,
                                    max_tokens=n, prefill_step_size=512)
         output, ttft = [], 0.0
-        for token, _ in stream:
-            output.append(int(token))
-            if len(output) == 1:
-                ttft = time.perf_counter()
-        seconds = time.perf_counter() - ttft
+        def consume(stream):
+            nonlocal ttft
+            for token, _ in stream:
+                output.append(int(token))
+                if len(output) == 1:
+                    ttft = time.perf_counter()
+
+        peaks, finished = {}, Event()
+        observer = Thread(target=observe_metal, args=(finished, peaks)) if hardware else None
+        if observer is not None:
+            observer.start()
+        try:
+            stages = profile_stages(dflash, draft.ops, stream, consume) if profile else None
+            if stages is None:
+                consume(stream)
+        finally:
+            finished.set()
+            end = time.perf_counter()
+            if observer is not None:
+                observer.join()
+        seconds = end - ttft
+        if hardware:
+            hardware["swap_after"] = swap_usage()
+            hardware["other_metal_peaks"] = peaks
+            hardware["external_metal"] = external_metal(peaks)
+        if mode == "dflash":
+            stats["tokens_per_verify"] = (n - 1) / stats["rounds"]
+            stats["accepted_per_verify"] = stats["accepted"] / stats["rounds"]
+            stats["acceptance"] = stats["accepted"] / max(1, stats["drafted"])
+        if stages is not None:
+            stats["stage_seconds"] = {name: round(value, 4) for name, value in stages.items()}
+            stats["unattributed_seconds"] = round(seconds - sum(stages.values()), 4)
         result = dict(mode=mode, n=len(output), temperature=temperature, compressed=compressed,
                       tok_s=round((len(output) - 1) / seconds, 3), ttft=round(ttft - t0, 3),
-                      peak_gib=round(mx.get_peak_memory() / (1 << 30), 3), **stats)
+                      peak_gib=round(mx.get_peak_memory() / (1 << 30), 3), **hardware, **stats)
         print(json.dumps(result), flush=True)
         assert len(output) == n
         return output, result
@@ -124,20 +235,31 @@ def compare(args):
     parity = {}
     rows = []
     parity_tokens = min(256, args.tokens)
-    for use_compressed in (False, True):
+    for use_compressed in (() if args.sampled_only else (False, True)):
         left, _ = run("plain", 0, parity_tokens, compressed=use_compressed)
         right, row = run("dflash", 0, parity_tokens, compressed=use_compressed)
         difference = next((i for i, pair in enumerate(zip(left, right)) if pair[0] != pair[1]), None)
+        assert row["accepted"] > 0, "Parity must exercise accepted drafts"
         row["first_mismatch"] = difference
         print(f"GREEDY PARITY compressed={use_compressed}: first mismatch {difference}", flush=True)
         parity["affine-4bit" if use_compressed else "full"] = difference
+    if args.parity_only:
+        assert all(first is None for first in parity.values()), parity
+        return
+    temperatures = (float(config["temperature"]),) if args.sampled_only else (0, float(config["temperature"]))
     long_mismatches = []
-    for temperature in (0, float(config["temperature"])):
+    for temperature in temperatures:
         for rep in range(args.repeats):
             order = ("plain", "dflash") if rep % 2 == 0 else ("dflash", "plain")
             outputs = {}
             for mode in order:
-                outputs[mode], row = run(mode, temperature, args.tokens)
+                for _ in range(3):
+                    outputs[mode], row = run(mode, temperature, args.tokens, benchmark=True)
+                    if not row.get("external_metal"):
+                        break
+                    print(f"Discarding {mode} arm with activity from another process", flush=True)
+                else:
+                    raise RuntimeError(f"Could not obtain an uncontended {mode} timing arm")
                 rows.append(row)
             if temperature == 0:
                 diff = next((i for i, pair in enumerate(zip(outputs["plain"], outputs["dflash"]))
@@ -145,7 +267,7 @@ def compare(args):
                 long_mismatches.append(diff)
                 print(f"GREEDY A/B first mismatch: {diff}", flush=True)
     rates = {}
-    for temperature in (0, float(config["temperature"])):
+    for temperature in temperatures:
         plain, accelerated = [median(row["tok_s"] for row in rows
                                      if row["mode"] == mode and row["temperature"] == temperature)
                               for mode in ("plain", "dflash")]
@@ -153,10 +275,11 @@ def compare(args):
     quant = json.loads((rev / "config.json").read_text())["quantization"]
     candidate = SimpleNamespace(path=rev, quant_mode=f"stored {quant.get('mode', 'affine')} {quant['bits']}-bit g{quant['group_size']}")
     verdicts = {}
-    for temperature in (0, float(config["temperature"])):
+    for temperature in temperatures:
         scope = spec_auto.dflash_scope(candidate, {"greedy": not temperature, "max_new": args.tokens}, len(ids))
         verdict = dict(scope=scope, **rates[str(temperature)])
-        if args.record_verdict and parity["full"] is None:
+        if args.record_verdict and parity.get("full") is None:
+            verdict["previous"] = spec_auto.get(TARGET, rev.name, "mlx", scope=scope)
             for i in range(0, len(rows), 2):
                 ab = {row["mode"]: row for row in rows[i:i + 2] if row["temperature"] == temperature}
                 if not ab:
@@ -172,10 +295,14 @@ def compare(args):
                    prompt=PROMPT, prompt_tokens=len(ids), runtime=spec_auto._dflash_machine(),
                    memory=device["memory_size"], greedy_first_mismatch=parity, long_greedy_first_mismatch=long_mismatches,
                    verdicts=verdicts, runs=rows)
-    print(json.dumps(receipt, indent=2), flush=True)
     if args.receipt:
         args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
-    assert parity["full"] is None, "Full-cache greedy output differs from plain decode"
+    if args.profile_sampled:
+        _, receipt["synchronized_profile"] = run("dflash", temperatures[0], args.tokens, benchmark=True, profile=True)
+        if args.receipt:
+            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt, indent=2), flush=True)
+    assert parity.get("full") is None, "Full-cache greedy output differs from plain decode"
 
 
 def check_hybrid():
@@ -280,6 +407,7 @@ def check_sample_law():
     from bistro_local.dory_selfspec import make_mlx_probs_fn
     from bistro_local.engine import spec_auto
     from bistro_local.mlx_fast import dflash, spec
+    from bistro_local.tuner import alignment_receipt, compare_alignment
 
     model, tok = load(spec_auto.snapshot(TARGET))
     draft_repo = dflash.find_pair(TARGET).draft_ref
@@ -289,6 +417,11 @@ def check_sample_law():
     draw_count = 4000
     verify = dflash._verify
     mx.random.seed(42)
+
+    def filtered_support(probabilities, top_k):
+        ids = mx.argpartition(-probabilities, top_k - 1)[:top_k]
+        return {i: mass for i, mass in zip(ids.tolist(), probabilities[ids].tolist(), strict=True) if mass > 0}
+
     for temperature in (0.6, 1.0):
         settings = dict(temp=temperature, top_k=20, top_p=0.95)
         sampler = make_sampler(**settings)
@@ -296,15 +429,16 @@ def check_sample_law():
         row = {}
 
         def capture(logits, proposals, qi, qp, history, *args):
-            if qp is not None:
+            if qp is not None and not row:
                 p = probs(dflash._logp(logits[:1], (), ()))[0]
                 q = spec._q_vector(qi[0], qp[0], 1.0, int(p.size))
                 overlap = float(mx.minimum(p, q).sum().item())
                 if 0.2 < overlap < 0.85 and float(p.max().item()) < 0.98:
-                    row.update(p=p, q=q, overlap=overlap, history=history)
+                    row.update(p=p, q=q, overlap=overlap, history=history,
+                               logits=logits[:1], width=logits.shape[0])
             return verify(logits, proposals, qi, qp, history, *args)
 
-        with mx.stream(generation_stream), patch.object(dflash, "_verify", side_effect=capture):
+        with mx.stream(generation_stream), patch.object(dflash, "_verify", new=capture):
             session = dflash.Session(
                 model, draft, make_prompt_cache(model), prompt, max_new=96, step=512, stop=lambda: False,
                 sampler=sampler, processors=(), greedy=False, temperature=temperature, top_k=20, stats={},
@@ -320,8 +454,32 @@ def check_sample_law():
         model(mx.array([prompt[:-1]]), cache=cache)
         for token in history[len(prompt) - 1:]:
             logits = model(mx.array([[token]]), cache=cache)[:, -1]
-        plain_p = probs(dflash._logp(logits, (), ()))[0]
-        row_drift = float(mx.abs(plain_p - row["p"]).sum().item()) / 2
+        plain_logp = dflash._logp(logits, (), ())
+        batch_logp = dflash._logp(row["logits"], (), ())
+        plain_p = probs(plain_logp)[0]
+        batch_p = row["p"]
+        row_drift = float(mx.abs(plain_p - batch_p).sum().item()) / 2
+        aligned = compare_alignment(logits, row["logits"])
+        alignment = alignment_receipt(aligned)
+        plain_support = filtered_support(plain_p, settings["top_k"])
+        batch_support = filtered_support(batch_p, settings["top_k"])
+        shared = mx.array(sorted(plain_support.keys() & batch_support.keys()), dtype=mx.int32)
+        common_tv = None
+        if shared.size:
+            common_plain = mx.softmax((plain_logp[0, shared] * (1 / temperature)).astype(mx.float32))
+            common_batch = mx.softmax((batch_logp[0, shared] * (1 / temperature)).astype(mx.float32))
+            common_tv = float(mx.abs(common_plain - common_batch).sum().item()) / 2
+        serial_only = {i: plain_support[i] for i in sorted(plain_support.keys() - batch_support.keys())}
+        batch_only = {i: batch_support[i] for i in sorted(batch_support.keys() - plain_support.keys())}
+        top_p_probs = make_mlx_probs_fn(temp=temperature, top_p=0.95)
+        unfiltered = make_mlx_probs_fn(temp=temperature)
+        print(json.dumps(dict(temperature=temperature, prefix_tokens=len(history), width=row["width"],
+                              alignment=alignment, max_abs_logit_delta=aligned.max_abs_diff,
+                              unfiltered_tv=float(mx.abs(unfiltered(plain_logp) - unfiltered(batch_logp)).sum().item()) / 2,
+                              top_p_only_tv=float(mx.abs(top_p_probs(plain_logp) - top_p_probs(batch_logp)).sum().item()) / 2,
+                              common_support_tv=common_tv,
+                              serial_only=serial_only, batch_only=batch_only)), flush=True)
+        assert alignment["aligned"], alignment
 
         # Restrict the repeated draws to the union of their supports. The
         # registered target and draft still supply every nonzero probability.

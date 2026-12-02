@@ -94,3 +94,52 @@ The draws follow the batched verifier’s target law at both temperatures. The l
 - `python -m unittest tests.test_mlx_dflash tests.test_spec_auto tests.test_spec_flags tests.test_mlx_dory_selfspec` from `local_mlx/` covers the ladder, scoped fallback, resident-page boundary and sampler law.
 - `tests/gpu/mlx_dflash.py --hybrid-only` and `tests/gpu/mlx_fast_mtp.py` exercised Metal under the shared GPU lock.
 - `packaging/build_notes.py` reported `PASS 1128 notes; deterministic JSON built`. Each commit was checked for credential patterns and imported `bistro_local` and `bistro_local.lean.server` from a detached worktree with `PYTHONPATH=.:..`.
+
+## Correctness follow-up (Codex, 2026-12-02)
+
+Same cached 62-token Qwen3-4B math workload and revisions as the locked comparison above. Hardware and runtime were Apple M3, 16 GiB, MLX 0.32.4, MLX-LM 0.32.2 and DFlash MLX 0.1.10.
+
+### Affine 4-bit KV
+
+The original check reproduced its first mismatch at generated token 49. The verifier was already quantizing both the cached prefix and the newly appended K/V before attention once the packed cache converted. Quantization groups are on the head dimension. With identical projected input rows, batched append and trim retain the same codes, scales and biases as serial append. The delayed packed-cache path lands at position 70 in a width-one call, so position 69 is the first input to read the new representation. Legacy MLX-LM conversion happens after the forward that reaches the threshold. Its block cap allows that final full-precision row and calls the stock converter on the retained cache. The append/trim fixture preserved the serial storage state at both boundaries.
+
+The stock block changes the arithmetic that produces the next layer's K/V. The small causal SDPA dispatch and quantized weight projections can both round differently when the token axis is wider. Once those differences change the affine encoding of a retained row, the difference lives in the cache for later blocks. Keeping serial-shaped attention alone moved the first mismatch to 101. Keeping single-row quantized projections alone also moved it to 101. Both together reached 256/256 with drafts still accepted.
+
+For stock Qwen3 with the resident, unwindowed packed affine K4/V4 cache, Bistro keeps one target layer traversal and batch-encodes its K/V writes. It gives each attention row the same causal prefix length as serial decode and groups the stock quantized vector matmuls in MLX's batch dimension, including the tied output projection when present. This route covers pre-conversion decode as well, so an early block cannot seed a different cache before conversion. Prefill uses the same shapes as plain. The decode-shape route is scoped to the target verify call. A CPU regression checks the conversion and packed append/rollback bytes for identical input K/V.
+
+The locked generation check matched 256/256 greedy tokens under both full KV and affine K4/V4. The corrected affine run accepted 152 of 452 proposals across 103 verifies, or 1.48 accepted and 2.48 emitted tokens per verify. Bistro's actual decode job gave the same 256/256 result and acceptance counts for the affine cache. In a 16-position teacher-forced block starting at offset 70, stock batch verify changed the retained packed state in all 36 layers after keeping three rows. Its raw maximum logit delta was 2.6875 and worst-row KL was 0.22711. The corrected path matched all retained codes, scales and biases and all 16 raw logit rows exactly.
+
+The affine route prioritizes matching serial arithmetic. Decode-shape vector matmuls forgo the stock verifier's small-batch matrix tiling. The contended decode-job run was slower than plain, and standalone timing of the corrected affine route remains open. These results cover the stock Qwen3 resident affine K4/V4 path. They do not validate different target implementations, cached representations or a wrapped sliding window.
+
+The upstream DFlash Qwen adapter supports optional stock MLX-LM 8-bit group-64 target KV and uses its quantized SDPA route for ordinary block verify. Upstream tree verify and its target attention window exclude that mode. MLX-LM uses packed K/V directly in the score and value matmuls and trims its logical offset. Bistro's affine cache returns dequantized rows to ordinary attention. MTPLX can read compressed pages directly through its Q4 packed or Q8 paged kernels, and latches its request-level numerics route. Those paths informed the comparison. Switching Bistro's verifier alone to either of them would change what it reads relative to Bistro plain.
+
+### Temperature 1.0 sampled law
+
+The original filter-separated probe now reports raw-logit alignment and support membership as well as TV. Both rows had the same filter support at both temperatures. The temperature-1.0 row was the first row of a 16-position block after 66 prefix tokens. The temperature-0.6 row used width 4 after 83 prefix tokens.
+
+| Temperature | Raw forward KL | Raw max absolute logit delta | TV before filters | TV after top-p 0.95 and top-k 20 |
+|---|---:|---:|---:|---:|
+| 0.6 | 1.35e-10 | 0.203125 | <1e-15 | 0 |
+| 1.0 | 0.0065953 | 0.28125 | 0.0518743 | 0.0518799 |
+
+At 1.0, top-p alone and renormalization on the shared filtered support both gave TV 0.0518799. The TV comes from changing probability mass among the same tokens. The measured row passes the tuner's mean KL ≤ 0.08 and worst-row KL ≤ 0.12. The original 4,000-draw rejection-law results reproduced.
+
+Replaying the same serial prefix and feeding the same 16 inputs isolated dispatch from prefix differences. The stock block had KL 0.0065950 and max delta 0.3125. Changing attention alone gave KL 0.0065951 and max delta 0.28125. Changing projections alone gave KL 0.0065974 and max delta 0.3125. All three had the same filtered TV of 0.0518799. Changing both gave identical first-row logits and zero TV with the original inputs, RoPE positions and causal prefix extents. Qwen's stock attention applies RoPE at the layer cache's starting offset and adds the row position. MLX Metal sends Qwen3's width-16 affine-weight projections through quantized matrix dispatch and sends its one-token projections through vector dispatch. Stock SDPA uses full attention for width 16 and vector attention for width 1.
+
+The full-KV sampler keeps its existing target row and filters. The measured disagreement is admitted under the requested alignment criterion, and recomputing the filters alone would leave it in place. Exact serial-equivalent sampling on the general full-KV path remains open. The sampled rejection algorithm still targets the probabilities computed from its verifier row.
+
+### Sampled speed and saved verdict
+
+The earlier 16.30 → 16.45 tok/s (1.01×) was the reported median over two pairs. The actual old app row retains the most recent pair, 15.665 → 16.221 tok/s (1.0355×), accepting 691 of 1,696 proposals. The owner settings still report that row.
+
+The first locked 1,024-token attempt at temperature 0.6, top-p 0.95 and top-k 20 was interrupted before it could save a verdict. IOAccelerator repeatedly showed work from Chrome for Testing while the benchmark was active. The retry acquired the lock and cooled for 45 seconds, then failed to establish an idle start. Samples during the wait showed 29–49% device utilization, with Chrome for Testing, Claude Helper and WindowServer among the recent submitters. The hardware check observed 6,625.5 MiB of used swap after the retry. An uncontended three-pair result, synchronized 1,024-token stage timings and a new saved verdict remain open.
+
+The driver can run just the three alternating sampled pairs, cool before each arm, check Metal occupancy, log swap and reject contaminated arms before saving the workload verdict through `observe_dflash`. It reports draft acceptance per proposal and per verify, emitted tokens per verify, and rounds with a first rejection. The optional synchronized profile separately measures proposal, target verify and rejection work. A short smoke run exercised those timers without writing a verdict.
+
+The upstream README reports 53.80 → 182.87 tok/s (3.40×) for 1,024-token greedy Qwen3.5-4B on M5 Max with MLX 0.31.1. Its 86.43% draft share uses emitted tokens as the denominator. A comparison for this sampled Qwen3-4B workload needs both its accepted-per-proposal figure and its accepted-per-emitted figure, plus the cooled rates. The hardware, model family and sampling differ.
+
+### Follow-up checks
+
+- The four requested unit modules passed 43 tests. The locked hybrid test matched all 64 greedy tokens and exercised GDN rollback.
+- The stock Qwen3 affine-KV decode job and the dedicated locked checkpoint test both exercised rejected and accepted draft tokens. The full-KV 256-token regression still passed.
+- The runtime commit and the harness/receipt commit were checked for credential patterns and imported from detached worktrees.
