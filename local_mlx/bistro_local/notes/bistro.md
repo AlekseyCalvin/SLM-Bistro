@@ -2668,6 +2668,8 @@ torchao replaces each linear's weight with a quantized tensor subclass that dequ
 
 A torchao-quantized checkpoint stores tensor subclasses that need a compatible torchao to reload, so the deck treats torchao as an on-load conversion; to keep a portable quantized file, save through a format such as safetensors with a scheme the loader recognises.
 
+On an Apple GPU the app converts the model after it moves, in bfloat16: in float16 the INT8 linear overflowed and the model answered end-of-text at once. In one case on a 16 GB M3 (SmolLM2-360M-Instruct, torch 2.16 nightly, torchao 0.18.0), INT8 gave the same greedy reply as the bfloat16 model, with a teacher-forced KL of 0.0007 on average. It ran at 42.7 tok/s against 85.6, so there it halved weight memory at the cost of speed. Larger models and other chips may differ; compare against the unquantized load on your own machine.
+
 Typical: int8 weight-only for a half-size copy with almost no quality change; int4 with torch.compile on CUDA for fast decoding.
 Source: pytorch/ao (README, quantization API); PyTorch blog, "Accelerating Generative AI with PyTorch II: GPT, Fast" (2023).
 

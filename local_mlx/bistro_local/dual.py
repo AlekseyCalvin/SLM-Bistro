@@ -150,17 +150,21 @@ def _torch_load_and_free_mlx(*a, **k):
         kw["dtype_choice"] = "float16"   # the kernel reads half activations
     if str(kw.get("quant_choice", "")).startswith("mlx"):
         kw["quant_choice"] = "none"
-    # Quantizers that work on the GPU (measured on MPS, SmolLM2-135M, 2026-11-30): HQQ quantizes the float model
-    # after it moves, as the 4-bit MPS kernel does; NF4 is quantized while loading and its layers move whole
-    # (101 tok/s on MPS). LLM.int8 keeps state on the CPU when moved, so it stays a CPU scheme.
+    # Quantizers that work on the GPU (measured on MPS, SmolLM2-135M, 2026-11-30): HQQ and torchao INT8 quantize
+    # the float model after it moves, as the 4-bit MPS kernel does; NF4 is quantized while loading and its layers
+    # move whole (101 tok/s on MPS). LLM.int8 keeps state on the CPU when moved, so it stays a CPU scheme.
     asked = str(kw.get("quant_choice", "none") or "none")
-    after_move = asked if dev != "cpu" and asked in ("hqq_int4", "hqq_int8") else ""
+    after_move = asked if dev != "cpu" and asked in ("hqq_int4", "hqq_int8", "torchao_int8") else ""
     # Post-placement HQQ mutates the cached float load in place. A different quantizer
     # or a return to floating weights must start with fresh tensors.
     if after_move != getattr(TORCH.current, "_bistro_placement_quant", ""):
         kw["force_reload"] = True
     if after_move:
-        kw["quant_choice"], kw["dtype_choice"] = "none", "float16"
+        # torchao's INT8 weight-only linear gave NaN logits in float16 on MPS and matched the float model in
+        # bfloat16 (SmolLM2-360M-Instruct, torchao 0.18.0: 32/32 greedy tokens, KL mean 0.0007; 2026-12-02).
+        half = "bfloat16" if after_move.startswith("torchao") and (dev == "mps" or torch.cuda.is_bf16_supported()) \
+            else "float16"
+        kw["quant_choice"], kw["dtype_choice"] = "none", half
     movable = dev != "cpu" and asked == "bitsandbytes_nf4"
     plain = str(kw.get("quant_choice", "none") or "none") in ("none", "") or bool(mps4) or movable
     if dev != "cpu" and plain and str(kw.get("dtype_choice", "auto") or "auto") == "auto":

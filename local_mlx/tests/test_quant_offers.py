@@ -33,7 +33,8 @@ class QuantOffers(unittest.TestCase):
         self.assertIn("bitsandbytes_nf4", got)
         self.assertTrue({"hqq_int4", "hqq_int8"} <= got)
         self.assertNotIn("bitsandbytes_int8", got)
-        self.assertFalse({"torchao_int8", "torchao_int4"} & got)
+        self.assertIn("torchao_int8", got)        # quantized after the move, in bfloat16
+        self.assertNotIn("torchao_int4", got)     # needs mslk, which has no macOS build
 
     def test_cpu_offers_int8_paths(self):
         got = offered(ALL, "torch-cpu")

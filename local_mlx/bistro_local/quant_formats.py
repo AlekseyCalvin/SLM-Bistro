@@ -287,9 +287,9 @@ def _torch_extra(c: dict, backend: str) -> list[tuple[str, str, float, str, str]
                      "8-bit weights with outlier columns kept in float.", "bitsandbytes")]
     if c["torchao_int4"] and family in ("cpu", "cuda"):
         out += [("torchao_int4", "torchao INT4", 4.5, "torchao's int4 weight-only linear (group 128).", "torchao")]
-    # On MPS torchao's int8 path loads but a whole fp16 model answers end-of-text at once (SmolLM2-135M,
-    # 2026-11-30), so it is offered on CPU and CUDA only.
-    if c["torchao"] and family in ("cpu", "cuda"):
+    # On MPS torchao's INT8 linear overflows in float16 (end-of-text at once, NaN logits; SmolLM2-135M and -360M),
+    # so the loader quantizes it after the move in bfloat16, where it matched the float model (dual.py).
+    if c["torchao"] and family in ("cpu", "cuda", "mps"):
         out += [("torchao_int8", "torchao INT8", 8.2, "torchao's int8 weight-only linear.", "torchao")]
     # HQQ runs on MPS through plain torch ops: SmolLM2-135M int8 matched fp16 greedy for 48/48 tokens, int4
     # for 20/48 (a near-tie), measured 2026-11-30.
