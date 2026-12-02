@@ -269,6 +269,13 @@ class Session:
 
         self.target, self.draft = model, draft
         self.cache = recurrent_cache(model, cache, draft.ops)
+        self.verify_rows = None
+        if any(getattr(entry, "codec", None) == "affine"
+               and entry.kbits == entry.vbits == 4 and not entry.window for entry in self.cache):
+            from . import dflash_affine
+
+            if dflash_affine.install(model):
+                self.verify_rows = dflash_affine.verification
         self.prompt = prompt
         self.stats = stats
         self.step, self.stop, self.max_new = step, stop, max_new
@@ -282,7 +289,8 @@ class Session:
         sink, window = resolve_draft_window(None, draft.model)
         self.dcache = self.backend.make_cache(draft_model=draft.model, sink_size=sink, window_size=window)
         self.block = min(int(draft.model.block_size), block_tokens or int(draft.model.block_size))
-        self.stats.update(rounds=0, drafted=0, accepted=0, block_tokens=self.block, verify_widths={})
+        self.stats.update(rounds=0, drafted=0, accepted=0, rejected_rounds=0,
+                          block_tokens=self.block, verify_widths={})
         self.policy = None if block_tokens else _AdaptiveBlockPolicy.from_runtime(
             runtime_config=SimpleNamespace(verify_mode="adaptive"), effective_block_tokens=self.block,
             verify_len_cap=self.block, prompt_len=len(prompt),
@@ -361,10 +369,14 @@ class Session:
                 self.backend.advance_context(draft_model=self.draft.model, draft_cache=self.dcache,
                                              draft_context=self.context)
                 inputs, armed = y, None
-            logits, features = self.draft.ops.verify_block(
-                target_model=self.target, verify_ids=inputs[None], target_cache=self.cache,
-                capture_layer_ids=self.capture,
-            )
+            verify = self.draft.ops.verify_block
+            verify_args = dict(target_model=self.target, verify_ids=inputs[None],
+                               target_cache=self.cache, capture_layer_ids=self.capture)
+            if self.verify_rows is not None and width > 1:
+                with self.verify_rows():
+                    logits, features = verify(**verify_args)
+            else:
+                logits, features = verify(**verify_args)
             out, accepted = _verify(logits[0], inputs[1:], qi, qp, history,
                                     self.sampler, self.processors, self.greedy, self.lens)
             keep = accepted + 1
@@ -379,6 +391,7 @@ class Session:
                                    cycle_cost_ns=time.perf_counter_ns() - cycle_start)
             self.stats["rounds"] += 1
             self.stats["drafted"] += width - 1
+            self.stats["rejected_rounds"] += int(accepted < width - 1)
             verify_widths[width] = verify_widths.get(width, 0) + 1
             for i, token in enumerate(out):
                 if self.stop():

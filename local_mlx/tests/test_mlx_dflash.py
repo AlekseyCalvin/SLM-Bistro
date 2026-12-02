@@ -73,6 +73,39 @@ class SampledVerification(TestCase):
             cache.offset = offset
             self.assertEqual(block_width([cache], offset, 16), width)
 
+    def test_affine_conversion_and_rejection_keep_the_serial_packed_rows(self):
+        import mlx.core as mx
+
+        from bistro_local.engine.mlx_cache import PackedMLXCache
+        from bistro_local.mlx_fast.dflash import arm_cache, block_width, commit_cache
+
+        settings = dict(group=64, k_bits=4, v_bits=4, start=5, codec="affine")
+        plain, verify = PackedMLXCache(settings), PackedMLXCache(settings)
+        with mx.stream(mx.cpu):
+            data = mx.sin(mx.arange(8 * 64, dtype=mx.float32)).reshape(1, 1, 8, 64)
+
+            def append(cache, start, end):
+                keys = data[..., start:end, :]
+                return cache.update_and_fetch(keys, keys * 0.3)
+
+            for cache in (plain, verify):
+                append(cache, 0, 4)
+                self.assertFalse(cache.converted)
+                self.assertEqual(block_width([cache], 4, 4), 1)
+                append(cache, 4, 5)
+                self.assertTrue(cache.converted)
+
+            armed = arm_cache([verify])
+            batch_k, batch_v = append(verify, 5, 8)
+            serial_k, serial_v = append(plain, 5, 6)
+            for batch, serial in ((batch_k, serial_k), (batch_v, serial_v)):
+                self.assertTrue(mx.array_equal(batch[..., :6, :], serial).item())
+
+            commit_cache(armed, 3, 1)
+            self.assertEqual(verify.offset, plain.offset)
+            for actual, expected in zip((*verify.keys, *verify.values), (*plain.keys, *plain.values), strict=True):
+                self.assertTrue(mx.array_equal(actual, expected).item())
+
     def test_the_emitted_token_and_acceptance_follow_the_target_law(self):
         import mlx.core as mx
 
