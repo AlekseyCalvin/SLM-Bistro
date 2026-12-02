@@ -46,6 +46,11 @@ function formatContextCount(n) {
   return String(v);
 }
 
+function dflashUsage(usage) {
+  const stats = usage?.runtime?.dflash;
+  return stats ? `DFlash accepted ${stats.accepted || 0}/${stats.drafted || 0} drafted` : (usage?.runtime?.dflash_fallback || '');
+}
+
 function formatFactsLine(facts, status) {
   if (!facts) return '';
   const bits = [];
@@ -797,6 +802,7 @@ export function mountConversation(host, {
     const who = role === 'user' ? 'YOU' : (state.modelLabel || 'ASSISTANT');
     const metaParts = [formatShortTime(ts)];
     if (usage?.tps) metaParts.push(`${Number(usage.tps).toFixed(1)} tok/s`);
+    if (dflashUsage(usage)) metaParts.push(dflashUsage(usage));
     if (usage?.completion_tokens) metaParts.push(`${usage.completion_tokens} tok`);
 
     let rawMarkdown = String(content || '');
@@ -944,6 +950,7 @@ export function mountConversation(host, {
       setUsage(u) {
         const parts = [formatShortTime(Date.now() / 1000)];
         if (u?.tps) parts.push(`${Number(u.tps).toFixed(1)} tok/s`);
+        if (dflashUsage(u)) parts.push(dflashUsage(u));
         if (u?.completion_tokens) parts.push(`${u.completion_tokens} tok`);
         metaEl.textContent = parts.filter(Boolean).join(' · ');
         const providerUsage = UI.turnUsage?.(u);
@@ -1223,7 +1230,8 @@ export function mountConversation(host, {
             window.dispatchEvent(new CustomEvent('bistro:candidates', { detail: ev }));
           } else if (ev.type === 'usage') {
             asstNode.setUsage(ev);
-            if (ev.tps) statusLine.textContent = `${ev.completion_tokens || 0} tok · ${Number(ev.tps).toFixed(1)} tok/s`;
+            if (ev.tps) statusLine.textContent = [`${ev.completion_tokens || 0} tok`,
+              `${Number(ev.tps).toFixed(1)} tok/s`, dflashUsage(ev)].filter(Boolean).join(' · ');
           }
         },
       });

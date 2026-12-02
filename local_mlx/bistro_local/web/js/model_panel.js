@@ -15,6 +15,11 @@ import { menu } from './ui.js';
 import { machineButton, noteRestoredBackend, watchCompute } from './compute.js';
 
 const GB = 1024 ** 3;
+function dflashStatus(chosen) {
+  if (chosen?.rung !== 'dflash') return '';
+  if (chosen.pending) return 'DFlash · fetching draft';
+  return chosen.dflash_state === 'loaded' ? 'DFlash · draft loaded' : 'DFlash';
+}
 const count = n => (n == null ? '' : n >= 1e9 ? (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + 'B' : n >= 1e6 ? Math.round(n / 1e6) + 'M' : String(n));
 const byElemId = eid => +Object.keys(S.comps).find(k => S.comps[k].p.elem_id === eid);
 const POW2 = Array.from({ length: 24 }, (_, i) => 2 ** (i + 8));   // 256 … 2^31
@@ -770,6 +775,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         if (dt && mode !== 'prompt lookup') st.append(dial({ label: 'Draft tokens', note: note('speculative.tokens'), min: dt.min || 1, max: dt.max || 16, step: 1,
           value: +val('speculative.tokens') || 4, mark: dt.default, onCommit: v => setv('speculative.tokens', v) }).el);
       }
+      const dflash = mode === 'auto' ? dflashStatus(live?.execution?.speculative) : '';
+      if (dflash) st.append(h('div', { class: 'dk-note has-info', 'data-note': 'bistro.speculation-live' }, dflash));
     }
     for (const k of ['offload.gpu_layers', 'offload.resident_blocks', 'offload.expert_slots']) {
       const o = D.rows[k];

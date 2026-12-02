@@ -351,9 +351,14 @@ Typical: Start with Automatic. Four proposed tokens is this deck’s starting po
 
 #### auto
 
-Choose among checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.
+Choose among DFlash, checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.
 
-Automatic can begin with lookup while a matching draft is prepared. It tracks accepted tokens and decode speed against plain generation and can step down after repeated losses. A saved result applies to the same revision, runtime and machine. Use Automatic across mixed workloads. Pin a method for a controlled experiment, or when a dedicated drafter consistently helps your own prompts.
+On MLX, Automatic starts with DFlash for a checkpoint that has a registered draft. The draft reads intermediate features from the target and proposes up to 15 more tokens beside the current one. The target checks the block in one pass. At temperature zero it checks token identity. With sampling it accepts a proposed token $d$ with probability $\min(1,p(d)/q(d))$, where $p$ is the target’s sampling distribution and $q$ is the draft’s. After rejection it draws from the positive part of $p-q$. Temperature, sampling filters and the selected compatible KV format still apply.
+
+The DFlash MLX project reports 53.80 → 182.87 tok/s for Qwen3.5-4B and 30.95 → 135.34 tok/s for Qwen3.5-9B at 1,024 generated tokens on a 64 GB Apple M5 Max. These are published greedy comparisons with stock MLX-LM. During chat, read accepted out of drafted alongside tok/s. A repeated loss against Off steps down for the same model revision, chip, memory, runtime version, sampling class and KV setup.
+
+While the draft downloads, the next available method can answer immediately. Use Off during a comparison with the same model, prompt, sampler and cache.
+Source: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Speculative decoding](https://arxiv.org/abs/2211.17192)
 
 #### off
 
@@ -411,7 +416,7 @@ Alias: bistro.speculative-decoding
 
 Shows the method automatic chose for this model, its measured acceptance and speed, and why it stepped down.
 
-Automatic starts with the checkpoint's own MTP heads, a matched draft model or block drafter, self-speculation, or n-gram prompt lookup, in that order. Generation never waits for a better drafter: prompt lookup runs at once and the chosen method switches when the candidate is ready. Every reply records acceptance and decode speed against this machine's plain rate. A method that loses twice steps one rung down; lookup keeps a gate that stops drafting on stretches with no repetition. A verdict is kept per machine, runtime, repository and revision, so a later load starts where this one ended. A cache format that quantizes inside the turn runs plain decoding, because the verify pass would not quantize it the same way. Pin a method to override it; Off returns to plain decoding.
+On MLX, a registered DFlash draft takes first place. While it downloads, the next available method can answer. Other candidates include checkpoint MTP, a separate draft model, self-speculation and prompt lookup. The DFlash line reports tokens accepted out of tokens drafted. Tok/s measures how the draft, target and cache work together. Use Off to measure the plain rate under the same settings. After two measured losses, Automatic steps down for that hardware, runtime, revision and workload.
 
 Typical: Automatic; pin a method only to compare it.
 

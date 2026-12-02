@@ -162,16 +162,19 @@ def _split_cache(cache):
 def block_width(cache, position, limit, legacy_bits=None, legacy_start=0):
     """Do the cache's format transition at the same token boundary as plain decode."""
     from ..mlx_engine import can_rollback_cache
+    from ..engine.kv_store import PAGE_TOKENS
 
     attention, _ = _split_cache(cache)
     if attention and not can_rollback_cache(attention):
         return 1
     for entry in attention:
-        if getattr(entry, "resident_tokens", None) is not None:
-            # A verification block can spill a page containing rejected positions.
-            return 1
+        resident = getattr(entry, "resident_tokens", None)
+        converted = getattr(entry, "converted", True)
+        if resident is not None and converted:
+            # A verification block can use the resident cache up to the next spill.
+            limit = min(limit, max(1, max(PAGE_TOKENS, resident) - entry.offset))
         start = getattr(entry, "start", 0)
-        if not getattr(entry, "converted", True) and start > position:
+        if not converted and start > position:
             limit = min(limit, max(1, start - position - 1))
         if legacy_bits and hasattr(entry, "to_quantized"):
             limit = min(limit, max(1, legacy_start - position))

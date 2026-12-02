@@ -219,7 +219,8 @@ def configure(request, backend):
     if request.compile and backend not in ("torch-cpu", "torch-cuda"):
         why["compile"] = "This kernel has no verified whole-model compile route."
     resolved = dict(mode=mode, repo=repo, tokens=draft_tokens, skip=spec.get("skip", .5))
-    for key in ("auto", "rung", "best", "candidates", "reason", "guard", "pending", "repo_kind"):
+    for key in ("auto", "rung", "best", "candidates", "reason", "guard", "pending", "repo_kind",
+                "dflash_repo", "dflash_state"):
         if key in spec:
             resolved[key] = spec[key]
     resolved["auto"] = bool(resolved.get("auto", auto))
@@ -362,6 +363,18 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         if speculative["mode"] == "draft model" and kv.bits:
             why["speculative.cache"] = "The separate MLX draft loop uses its own cache."
         from . import spec_auto
+        if speculative["mode"] == "dflash":
+            from ..mlx_engine import on_mlx
+
+            draft_repo = speculative["dflash_repo"]
+            if on_mlx(spec_auto.ensure_dflash, bundle, speculative):
+                detail = f"Loaded DFlash draft {draft_repo}"
+            elif speculative.get("dflash_error"):
+                detail = f"DFlash draft {draft_repo}: {speculative['dflash_error']}"
+                why["speculative.dflash"] = detail
+            else:
+                detail = f"Fetching DFlash draft {draft_repo}"
+            progress.stage("draft", detail=detail)
         spec_auto.finalize("mlx", bundle, speculative, why, kv=kv.describe())
         if speculative["mode"] == "draft model" and getattr(bundle, "draft", None) is None:
             # the drafter was not on disk at load; the next turn loads it on the MLX thread and switches then

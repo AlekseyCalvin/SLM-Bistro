@@ -96,27 +96,38 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
         t0 = time.perf_counter()
         from .engine import spec_auto
         spec_cfg = getattr(b, "_engine_speculation", {}) or {}
+        revision = str((getattr(b, "_engine_spec", {}) or {}).get("revision") or "")
+        dflash_target = getattr(b, "_library_id", "") or b.repo_id
+        scope = spec_auto.dflash_scope(b, g, len(ids)) if (
+            spec_cfg.get("dflash_repo") or (
+                spec_cfg.get("mode") == "off" and spec_auto.dflash_pair(dflash_target) is not None
+            )
+        ) else ""
+        dflash_rev = spec_auto.dflash_revision(b, revision) if scope else ""
+        if not g.get("plain"):
+            spec_cfg = spec_auto.dflash_for_turn(b, spec_cfg, scope, dflash_rev)
+        use_dflash = spec_cfg.get("mode") == "dflash" and not g.get("plain")
         if (str(spec_cfg.get("mode") or "") == "draft model" and getattr(b, "draft", None) is None
                 and (spec_cfg.get("pending") or spec_cfg.get("repo"))):
             spec_auto.ensure_mlx_draft(b)
             spec_cfg = getattr(b, "_engine_speculation", {}) or {}
-        kv_active = spec_auto.kv_quantized(getattr(b, "_engine_kv", {}), len(ids) + int(g["max_new"]),
-                                           int(getattr(b, "_engine_context", 0) or 0))
-        if kv_active:
+        kv_active = MS.kv_bits or spec_auto.kv_quantized(
+            getattr(b, "_engine_kv", {}), len(ids) + int(g["max_new"]), int(getattr(b, "_engine_context", 0) or 0))
+        if kv_active and not use_dflash:
             g["plain"] = True
             g.setdefault("plain_reason", "quantized cache")
         spec = (str(spec_cfg.get("mode") or "") == "draft model" and b.draft is not None
                 and not g.get("plain"))
         kvb = MS.kv_bits or None
         cache, reused, tier = (None, 0, "off")
-        if MS.kv_tiers and not spec:
+        if MS.kv_tiers and not spec and not use_dflash:
             cache, reused, tier = KV.fetch(b.sig, ids)
         t_kv = time.perf_counter()
         if cache is None and not spec:
             cache = _make_cache(model, MS.max_kv)
         trim_ok = (not spec) and can_trim_prompt_cache(cache)
         rollback_ok = (not spec) and can_rollback_cache(cache)
-        pld_k = int(g["pld"]) if (g["pld"] > 0 and rollback_ok and not spec) else 0
+        pld_k = int(g["pld"]) if (g["pld"] > 0 and rollback_ok and not spec and not g.get("plain")) else 0
         if not spec and not g.get("plain") and str(spec_cfg.get("mode") or "") == "prompt lookup":
             pld_k = max(1, int(spec_cfg.get("tokens") or MS.num_draft or 4)) if rollback_ok else 0
             if not rollback_ok:
@@ -128,6 +139,8 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
         n_from_draft = 0
         draft_src, k_draft = "lookup", 0
         self_spec_k = int(g.get("self_spec") or 0)
+        if spec_cfg.get("dflash_fallback") and spec_cfg.get("mode") == "self · early exit":
+            self_spec_k = int(spec_cfg.get("tokens") or MS.num_draft or 4)
         use_self_spec = False
         self_stats: dict[str, Any] = {}
         pld_stats: dict[str, Any] = {}
@@ -136,8 +149,7 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
 
             use_self_spec = dory_selfspec.supports_dory_loop0(b)[0]
         # checkpoint MTP drafting (mlx_fast): needs the head bound at load, a
-        # pure-attention trunk (a recurrent state cannot roll a reject back
-        # exactly) and an unquantized cache
+        # rollback-capable trunk and an unquantized cache
         mtp_ok = bool(spec_cfg.get("mode") == "mtp" and not spec and not g.get("plain") and not kvb)
         mtp_k = 0
         # `prefill` feeds a list minus its last token, so the suffix starts at
@@ -156,7 +168,29 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
             else:
                 mtp_k = max(1, int(spec_cfg.get("tokens") or MS.num_draft or 4))
         off0 = _offload_counters(b)
-        if spec:
+        dflash_stats: dict[str, Any] = {}
+        if use_dflash:
+            from .mlx_fast.dflash import Session
+
+            if constraint is not None:
+                constraint.prompt_length = len(ids)
+            session = Session(model, b._engine_dflash, cache, ids, max_new=g["max_new"],
+                              step=int(MS.prefill_step), stop=stop_ev.is_set, sampler=sampler,
+                              processors=procs, greedy=g["greedy"], temperature=g.get("temp") or 1.0,
+                              top_k=int(g.get("top_k") or 0), stats=dflash_stats, eos=g["eos"],
+                              lens=g.get("lens"), legacy_kv=(kvb, MS.kv_group, MS.kv_start))
+            with mx.stream(generation_stream):
+                ready = session.prefill()
+            t_pf = time.perf_counter()
+            if not ready:
+                return
+            draft_src = "dflash"
+            def dflash_tokens():
+                with mx.stream(generation_stream):
+                    yield from session.generate()
+
+            it = dflash_tokens()
+        elif spec:
             if constraint is not None:
                 constraint.prompt_length = len(ids)
             it = ((t, a) for t, _lp, a in speculative_generate_step(
@@ -176,13 +210,14 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
                 return
             if MS.kv_tiers and not trim_ok:
                 KV.insert(b.sig, ids[:-1], cache, copy_cache=True)
+            mtp_rollback = MFM.recurrent_rollback(model, cache)
             k_draft, draft_src = mtp_k, "mtp"
             it = MFS.generate(model, MFM.head_of(model), cache, ids[-1], hidden,
                               MFM.head_of(model).cache(len(ids) - 1), k=mtp_k,
                               sampler=None if g["greedy"] else sampler, greedy=g["greedy"], processors=procs,
                               max_new=g["max_new"], stop=stop_ev.is_set, temperature=g.get("temp") or 1.0,
                               top_k=int(g.get("top_k") or 0), top_p=float(g.get("top_p") or 1.0),
-                              hist=ids, stats=self_stats)
+                              hist=ids, stats=self_stats, recurrent_rollback=mtp_rollback)
         elif use_self_spec:
             part = dory_selfspec.DoryCachePartition.from_model(model)
             draft_out = dory_selfspec.build_draft_out_caches(part, cache)
@@ -278,6 +313,10 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
             "kv_load_s": KV.last.get("load_s", 0.0),
             "kv_mb": sum(int(getattr(c, "nbytes", 0) or 0) for c in cache) / (1 << 20) if cache else 0.0,
         }
+        if use_dflash:
+            stats["dflash"] = dflash_stats
+        elif spec_cfg.get("dflash_fallback"):
+            stats["dflash_fallback"] = spec_cfg["dflash_fallback"]
         if self_stats:
             stats["mtp" if draft_src == "mtp" else "self_spec"] = self_stats
         if pld_stats:
@@ -291,8 +330,20 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
         stats["share"] = stats["tps"] / stats["ceiling_tps"] if stats["ceiling_tps"] else 0.0
         if g.get("lens") is not None and fed:
             stats["sampler_lens"] = g["lens"].result(b.tokenizer, len(fed) - 1)
+        if use_dflash and not stop_ev.is_set():
+            measurement = spec_auto.observe_dflash(dflash_target, dflash_rev, scope,
+                tok_s=stats["tps"], tokens=n_out, drafted=dflash_stats.get("drafted", 0),
+                accepted=dflash_stats.get("accepted", 0))
+            if measurement.get("dflash_lost"):
+                stats["spec_step_down"] = measurement["dflash_reason"]
+        elif scope and (getattr(b, "_engine_speculation", {}) or {}).get("mode") == "off" and not stop_ev.is_set():
+            spec_auto.observe_dflash(dflash_target, dflash_rev, scope, tok_s=stats["tps"], tokens=n_out, plain=True)
         q.put(("end", stats))
-        if MS.kv_tiers and not spec:
+        if MS.kv_tiers and use_dflash and not stop_ev.is_set() and trim_ok:
+            seq = ids + fed
+            if session.cached_tokens <= len(seq):
+                KV.insert(b.sig, seq[:session.cached_tokens], cache)
+        if MS.kv_tiers and not spec and not use_dflash:
             end_trim_ok = can_trim_prompt_cache(cache)
             seq = ids + fed
             off = max((int(getattr(c, "offset", 0) or 0) for c in cache), default=0)
@@ -304,10 +355,9 @@ def _decode_job(b: MLXBundle, ids: list[int], g: dict, q: queue.Queue):
                 KV.insert(b.sig, seq, cache)
             elif trim_ok and 0 < off <= len(seq):
                 KV.insert(b.sig, seq[:off], cache)
-        revision = str((getattr(b, "_engine_spec", {}) or {}).get("revision") or "")
         if str(spec_cfg.get("mode") or "off") == "off":
             spec_auto.observe_plain("mlx", b.repo_id, revision, tok_s=stats["tps"], tokens=n_out)
-        else:
+        elif not use_dflash and not (getattr(b, "_engine_speculation", {}) or {}).get("dflash_repo"):
             if draft_src in ("mtp", "loop-0"):
                 drafted = int(self_stats.get("drafted", self_stats.get("draft_proposed", 0)) or 0)
                 accepted = int(self_stats.get("accepted", self_stats.get("draft_accepted", 0)) or 0)
@@ -355,6 +405,9 @@ def _stat_line(s: dict) -> str:
         sp = f" · draft accepted {s['from_draft']}/{s['n']}"
     elif s["pld"]:
         sp = f" · drafts ({s.get('draft_src', 'lookup')}, k≤{s['pld']}) accepted {s['from_draft']}/{s['n']}"
+    if s.get("draft_src") == "dflash":
+        dflash = s.get("dflash") or {}
+        sp = f" · DFlash accepted {dflash.get('accepted', 0)}/{dflash.get('drafted', 0)} drafted"
     mt = s.get("mtp") or {}
     if mt:
         sp += (f" · MTP drafted {mt.get('drafted', 0)} accepted {mt.get('accepted', 0)}"
@@ -437,7 +490,8 @@ def stream_response(user_message: str, raw_history: list, show_reasoning: bool, 
     eos = _eos_ids(b)
     min_new = max(0, int(min_new_tokens))
     procs = make_logits_processors(repetition_penalty=eff_rep if eff_rep != 1.0 else None, repetition_context_size=1024)
-    procs.append(min_tokens_processor(eos, min_new))
+    if min_new:
+        procs.append(min_tokens_processor(eos, min_new))
     if not greedy and float(typical_p) < 1.0:
         procs.append(typical_processor(float(typical_p)))
     if eff_ng > 0:
@@ -460,13 +514,9 @@ def stream_response(user_message: str, raw_history: list, show_reasoning: bool, 
          "top_p": float(top_p or 1.0)}
     # Controls that make the verify pass disagree with plain decoding (or that need the plain path) run
     # plain: speculation stays on in principle but never changes this turn's output.
-    from .engine import spec_auto as _spec_auto
-    kv_active = _spec_auto.kv_quantized(getattr(b, "_engine_kv", {}), len(ids) + int(max_new_tokens),
-                                        int(getattr(b, "_engine_context", 0) or 0))
-    if torch_only or MS.kv_bits or kv_active or float(guidance_scale) > 1.0:
+    if torch_only or float(guidance_scale) > 1.0:
         g["plain"] = True
-        g["plain_reason"] = (", ".join(torch_only) if torch_only else
-                             "guidance" if float(guidance_scale) > 1.0 else "quantized cache")
+        g["plain_reason"] = ", ".join(torch_only) if torch_only else "guidance"
     if (not min_new and not eff_ng and float(guidance_scale) <= 1.0 and not MS.kv_bits
             and spec_cfg.get("mode") == "self · early exit" and not int(prompt_lookup_num_tokens)):
         g["self_spec"] = int(spec_cfg.get("tokens") or MS.num_draft or 4)

@@ -205,7 +205,7 @@ def can_speculate(model) -> tuple[bool, str]:
 
         try:
             recurrent_ops(model)
-        except (ImportError, ValueError) as exc:
+        except (ImportError, NotImplementedError, ValueError) as exc:
             return False, str(exc)
     return True, ""
 

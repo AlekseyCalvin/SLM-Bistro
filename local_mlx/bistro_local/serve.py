@@ -349,7 +349,8 @@ def _mlx_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new: 
     procs = make_logits_processors(repetition_penalty=rp if rp and rp != 1.0 else None, repetition_context_size=256,
                                    presence_penalty=req.presence_penalty or None, frequency_penalty=req.frequency_penalty or None)
     g = {"sampler": sampler, "procs": procs, "max_new": max_new, "eos": _eos_ids(b), "pld": 0, "greedy": greedy,
-         "temp": 0.0 if greedy else temp, "stop": stop, "constraint": req.constraint, "seed": req.seed}
+         "temp": 0.0 if greedy else temp, "top_k": top_k, "stop": stop, "constraint": req.constraint, "seed": req.seed}
+    spec = getattr(b, "_engine_speculation", {})
     if req.settings is not None:
         from .engine.samplers import MlxLens, mlx_pipeline
 
@@ -358,15 +359,10 @@ def _mlx_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new: 
             g["lens"] = MlxLens()
         g["pipeline"] = lambda: mlx_pipeline(req.settings, b.tokenizer, g["eos"], model=b.model,
                                              max_kv=MS.max_kv, max_new=max_new, lens=g.get("lens"))
+        capture_plain = req.settings.sampler_lens and spec.get("mode") != "dflash"
         g["plain"] = bool(req.settings.min_new_tokens or req.settings.guidance_scale > 1 or req.settings.mirostat_mode
-                          or req.settings.sampler_lens or req.settings.banned_strings or req.settings.ignore_eos
-                          or req.settings.xtc_probability or MS.kv_bits)
-    spec = getattr(b, "_engine_speculation", {})
-    from .engine import spec_auto as _spec_auto
-    if _spec_auto.kv_quantized(getattr(b, "_engine_kv", {}), len(ids) + max_new,
-                               int(getattr(b, "_engine_context", 0) or 0)):
-        g["plain"] = True
-        g["plain_reason"] = "quantized cache"
+                          or capture_plain or req.settings.banned_strings or req.settings.ignore_eos
+                          or req.settings.xtc_probability)
     if not g.get("plain") and spec.get("mode") == "prompt lookup":
         g["pld"] = spec["tokens"]
         g["adaptive_lookup"] = True

@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import json
 import platform
+import subprocess
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 import threading
 import time
 from pathlib import Path
@@ -27,10 +30,11 @@ from typing import Any
 
 from .. import paths, statefiles
 
-RUNGS = ("mtp", "drafter", "self", "lookup", "off")
+RUNGS = ("dflash", "mtp", "drafter", "self", "lookup", "off")
 AUTO = "auto"
 
 LABELS = {
+    "dflash": "DFlash",
     "mtp": "checkpoint MTP",
     "drafter": "draft model",
     "self": "self-speculation",
@@ -38,6 +42,7 @@ LABELS = {
     "off": "off",
 }
 MODE_RUNG = {
+    "dflash": "dflash",
     "mtp": "mtp",
     "draft model": "drafter",
     "block drafter": "drafter",
@@ -46,7 +51,7 @@ MODE_RUNG = {
     "prompt lookup": "lookup",
     "off": "off",
 }
-RUNG_MODE = {"mtp": "mtp", "drafter": "draft model", "self": "self · early exit",
+RUNG_MODE = {"dflash": "dflash", "mtp": "mtp", "drafter": "draft model", "self": "self · early exit",
              "lookup": "prompt lookup", "off": "off"}
 
 # Draft models whose text law matches a local target's exactly (same family,
@@ -81,18 +86,18 @@ def _file() -> Path:
     return paths.SETTINGS_DIR / "spec-verdicts.json"
 
 
-def _key(repo: str, revision: str, runtime: str) -> str:
-    return "|".join((machine(), str(runtime), str(repo), str(revision or "")))
+def _key(repo: str, revision: str, runtime: str, scope: str = "") -> str:
+    return "|".join((scope or machine(), str(runtime), str(repo), str(revision or "")))
 
 
-def get(repo: str, revision: str = "", runtime: str = "mlx") -> dict:
+def get(repo: str, revision: str = "", runtime: str = "mlx", *, scope: str = "") -> dict:
     with _LOCK:
-        row = (statefiles.read(_file()).get("models") or {}).get(_key(repo, revision, runtime))
+        row = (statefiles.read(_file()).get("models") or {}).get(_key(repo, revision, runtime, scope))
     return dict(row or {})
 
 
-def _put(repo: str, revision: str, runtime: str, fn) -> dict:
-    key = _key(repo, revision, runtime)
+def _put(repo: str, revision: str, runtime: str, fn, *, scope: str = "") -> dict:
+    key = _key(repo, revision, runtime, scope)
 
     def update(doc):
         models = dict(doc.get("models") or {})
@@ -101,7 +106,7 @@ def _put(repo: str, revision: str, runtime: str, fn) -> dict:
 
     with _LOCK:
         statefiles.update(_file(), update)
-    return get(repo, revision, runtime)
+    return get(repo, revision, runtime, scope=scope)
 
 
 def _entry(repo, revision, runtime, **values) -> dict:
@@ -185,22 +190,24 @@ def snapshot(repo: str) -> Path | None:
     p = _path(repo)
     if p is not None:
         return p if (p / "config.json").is_file() else None
-    try:
-        from huggingface_hub import try_to_load_from_cache
-        hit = try_to_load_from_cache(str(repo), "config.json")
-    except Exception:
-        return None
-    if not isinstance(hit, str):
-        return None
-    root = Path(hit).parent
-    if (root / "model.safetensors.index.json").is_file():
+    from huggingface_hub import try_to_load_from_cache
+
+    for cache_dir in paths.hub_caches():
         try:
-            shards = set(json.loads((root / "model.safetensors.index.json").read_text())["weight_map"].values())
-            return root if all((root / s).is_file() for s in shards) else None
-        except Exception:
-            return None
-    complete = any(root.glob("model*.safetensors")) or any(root.glob("pytorch_model*.bin")) or any(root.glob("*.gguf"))
-    return root if complete else None
+            hit = try_to_load_from_cache(str(repo), "config.json", cache_dir=cache_dir)
+            if not isinstance(hit, str):
+                continue
+            root = Path(hit).parent
+            index = root / "model.safetensors.index.json"
+            if index.is_file():
+                shards = set(json.loads(index.read_text())["weight_map"].values())
+                if shards and all((root / shard).is_file() for shard in shards):
+                    return root
+            elif any(root.glob("model*.safetensors")) or any(root.glob("pytorch_model*.bin")) or any(root.glob("*.gguf")):
+                return root
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _size(repo: str, timeout: float = 10.0) -> int | None:
@@ -239,7 +246,11 @@ def start_fetch(repo: str) -> bool:
         reason = ""
         try:
             from huggingface_hub import snapshot_download
-            snapshot_download(repo, allow_patterns=_ALLOW, max_workers=4, etag_timeout=15)
+            from ..progress import without_load_updates
+
+            with without_load_updates():
+                snapshot_download(repo, cache_dir=paths.download_cache(repo), allow_patterns=_ALLOW,
+                                  max_workers=4, etag_timeout=15)
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
         with _FETCH_LOCK:
@@ -292,6 +303,12 @@ def _block_drafter(repo: str) -> str:
     return ""
 
 
+def dflash_pair(repo):
+    from ..mlx_fast.dflash import find_pair
+
+    return find_pair(repo)
+
+
 def draft_candidate(repo: str, facts: dict, runtime: str, *, fetch: bool) -> dict:
     """The matched drafter for this target, cached or small enough to fetch."""
 
@@ -304,6 +321,14 @@ def draft_candidate(repo: str, facts: dict, runtime: str, *, fetch: bool) -> dic
             state = "ready" if cached else "absent"
         return {"repo": candidate, "kind": kind, "cached": cached, "state": state}
 
+    if runtime == "mlx":
+        pair = dflash_pair(repo)
+        if pair is not None:
+            candidate = pair.draft_ref
+            state = fetch_state(candidate)
+            if state == "absent" and fetch and start_fetch(candidate):
+                state = "fetching"
+            return {"repo": candidate, "kind": "dflash", "cached": state == "ready", "state": state}
     if runtime == "torch":
         block = _block_drafter(repo)
         if block:
@@ -356,6 +381,13 @@ def available(kind: str, bundle, spec: dict, facts: dict | None = None, kv: dict
     facts = facts or {}
     out: list[dict] = []
     refused: dict[str, str] = {}
+    dflash_repo = str(spec.get("dflash_repo") or "")
+    if kind == "mlx" and dflash_repo:
+        state = str(spec.get("dflash_state") or fetch_state(dflash_repo))
+        if state in ("ready", "fetching", "loaded"):
+            out.append({"rung": "dflash", "mode": "dflash", "repo": dflash_repo, "why": ""})
+        else:
+            refused["dflash"] = spec.get("dflash_error") or "The DFlash draft has not downloaded."
     ok_mtp, why_mtp = (False, "")
     try:
         ok_mtp, why_mtp = _mtp_gate(kind, bundle)
@@ -366,7 +398,7 @@ def available(kind: str, bundle, spec: dict, facts: dict | None = None, kv: dict
     else:
         refused["mtp"] = why_mtp or "This checkpoint declares no MTP head the runtime can use."
     repo = str(spec.get("repo") or "")
-    if repo:
+    if repo and repo != dflash_repo:
         if kind == "mlx":
             snap = snapshot(repo)
             plain_lm = snap is not None and not _config(snap).get("speculators_config")
@@ -434,6 +466,7 @@ def resolve(runtime: str, repo: str, revision: str, facts: dict, *, tokens: int 
     runtime = _runtime_name(runtime)
     fetch = bool(fetch and paths.settings().get("spec_fetch", True))
     candidates: list[dict] = []
+    dflash = {}
     if runtime == "llama.cpp":
         flags = build or {}
         if facts.get("mtp") and flags.get("mtp"):
@@ -445,7 +478,12 @@ def resolve(runtime: str, repo: str, revision: str, facts: dict, *, tokens: int 
         if facts.get("mtp"):
             candidates.append({"rung": "mtp", "mode": "mtp"})
         draft = draft_candidate(repo, facts, runtime, fetch=fetch)
-        if draft:
+        if draft.get("kind") == "dflash":
+            dflash = {"dflash_repo": draft["repo"], "dflash_state": draft["state"]}
+            if draft["state"] in ("ready", "fetching"):
+                candidates.insert(0, {"rung": "dflash", "mode": "dflash", "repo": draft["repo"],
+                                      "repo_kind": "dflash", "state": draft["state"]})
+        elif draft:
             candidates.append({"rung": "drafter", "mode": "draft model", "repo": draft["repo"],
                                "repo_kind": draft["kind"], "state": draft["state"]})
         if runtime == "mlx":
@@ -466,10 +504,10 @@ def resolve(runtime: str, repo: str, revision: str, facts: dict, *, tokens: int 
     # Only a measured verdict (or a recorded loss) overrides the capability order; the provisional
     # choice written by this resolver is not evidence.
     vetted = bool(entry.get("samples") or entry.get("lost"))
-    start = entry.get("rung") if (vetted and entry.get("rung") in rungs) else best
+    start = entry.get("rung") if (best != "dflash" and vetted and entry.get("rung") in rungs) else best
     chosen = next(c for c in candidates if c["rung"] == start)
     guard = bool(entry.get("guard")) and start == "lookup"
-    pending = ""
+    pending = dflash.get("dflash_repo", "") if dflash.get("dflash_state") == "fetching" else ""
     if start == "drafter" and not chosen.get("state", "ready") == "ready":
         waiting, repo_kind = chosen.get("repo") or "", chosen.get("repo_kind") or ""
         state = chosen.get("state") or (fetch_state(waiting) if waiting else "absent")
@@ -488,10 +526,10 @@ def resolve(runtime: str, repo: str, revision: str, facts: dict, *, tokens: int 
     reason = _reason(best, start, entry, chosen)
     record_choice(repo, revision, runtime, rung=start, mode=mode, reason=reason, best=best,
                   candidates=rungs, pending=pending)
-    return dict(mode=mode, repo=str(chosen.get("repo") or "") if start == "drafter" else "",
+    return dict(mode=mode, repo=str(chosen.get("repo") or "") if start in ("dflash", "drafter") else "",
                 tokens=int(tokens), auto=True, rung=start, best=best, candidates=rungs,
                 reason=reason, guard=guard, pending=pending or "",
-                repo_kind=str(chosen.get("repo_kind") or "") if start == "drafter" else "")
+                repo_kind=str(chosen.get("repo_kind") or ""), **dflash)
 
 
 def _reason(best: str, start: str, entry: dict, chosen: dict) -> str:
@@ -527,6 +565,8 @@ def finalize(kind: str, bundle, spec: dict, why: dict, facts: dict | None = None
             spec.update(mode="off", rung="off", reason=reason, auto=False)
         return spec
     order = [r for r in (spec.get("candidates") or [r["rung"] for r in rows]) if r in by]
+    if "dflash" in order and "mtp" in by and "mtp" not in order:
+        order.insert(order.index("dflash") + 1, "mtp")
     start = current if current in order else (order[0] if order else "off")
     row = by.get(start) or by.get("off") or rows[-1]
     if row["rung"] in ("off",) and start != "off" and "lookup" in by:
@@ -539,7 +579,7 @@ def finalize(kind: str, bundle, spec: dict, why: dict, facts: dict | None = None
             moved = f"{LABELS.get(start, start)} took over: {LABELS.get(current, current)} could not run ({refusal})."
         reason = f"Automatic: {moved}"
     spec.update(mode=row["mode"], rung=row["rung"], auto=True, reason=reason or row.get("why") or "",
-                repo=(spec.get("repo") or "") if row["rung"] == "drafter" else "",
+                repo=row.get("repo", ""),
                 candidates=order or [r["rung"] for r in rows])
     if row.get("why") and row["rung"] != "off":
         spec["reason"] = row["why"]
@@ -547,10 +587,13 @@ def finalize(kind: str, bundle, spec: dict, why: dict, facts: dict | None = None
         spec["reason"] = by["lookup"]["why"]
     if row["rung"] == "off":
         why["speculative"] = spec.get("reason") or "No lossless proposer is available for this cache."
-    if getattr(bundle, "repo_id", ""):
-        record_choice(bundle.repo_id, str((getattr(bundle, "_engine_spec", {}) or {}).get("revision") or ""),
+    repo_id = getattr(bundle, "repo_id", "")
+    if spec.get("dflash_repo"):
+        repo_id = getattr(bundle, "_library_id", "") or repo_id
+    if repo_id:
+        record_choice(repo_id, str((getattr(bundle, "_engine_spec", {}) or {}).get("revision") or ""),
                       _runtime_name(kind), rung=row["rung"], mode=row["mode"], reason=spec["reason"],
-                      best=spec.get("best") or "", candidates=spec.get("candidates") or [])
+                      best=spec.get("best") or "", candidates=spec.get("candidates") or [], pending=spec.get("pending") or "")
     return spec
 
 
@@ -679,6 +722,127 @@ def torch_stream(stream, kw: dict, bundle):
         return
     gain = (tokens / max(1, passes)) if passes else None
     observe("torch", bundle.repo_id, revision, spec, tok_s=tokens / elapsed, tokens=tokens, gain=gain)
+
+
+def ensure_dflash(bundle, spec: dict) -> bool:
+    """Bind the registered draft on the MLX thread after its Hub snapshot is complete."""
+    repo = spec.get("dflash_repo")
+    if not repo:
+        return False
+    if spec.get("dflash_error"):
+        return False
+    if getattr(bundle, "_engine_dflash", None) is None:
+        state = fetch_state(repo)
+        spec["dflash_state"] = state
+        spec["pending"] = repo if state == "fetching" else ""
+        if state != "ready":
+            if state == "failed":
+                spec["dflash_error"] = _FETCHED.get(repo) or "The DFlash draft download failed."
+            return False
+        try:
+            from ..mlx_fast.dflash import load
+
+            target = getattr(bundle, "_library_id", "") or bundle.repo_id
+            bundle._engine_dflash = load(bundle.model, target, repo, snapshot(repo))
+        except Exception as exc:
+            spec.update(dflash_state="failed", dflash_error=f"{type(exc).__name__}: {exc}")
+            return False
+    spec.update(dflash_state="loaded", pending="", reason=f"Automatic: DFlash draft {repo} is loaded.")
+    return True
+
+
+@lru_cache(maxsize=1)
+def _dflash_machine():
+    try:
+        chip, memory = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string", "hw.memsize"], text=True, timeout=2,
+        ).splitlines()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        chip, memory = platform.processor() or machine(), "unknown-memory"
+    try:
+        runtime = "-".join(f"{name}={version(name)}" for name in ("mlx", "mlx-lm", "dflash-mlx"))
+    except PackageNotFoundError:
+        runtime = "MLX runtime version unavailable"
+    return f"{chip}|{memory}|{runtime}"
+
+
+def dflash_revision(bundle, requested: str = "") -> str:
+    from ..quant_store import revision_of
+
+    path = getattr(bundle, "path", "")
+    revision = revision_of(path)
+    if revision or not path:
+        return revision or requested
+    from ..library import _entries
+
+    return next((row["revision"] for row in _entries() if row.get("path") == path and row.get("revision")), requested)
+
+
+def dflash_scope(bundle, generation: dict, prompt_tokens: int) -> str:
+    kv = getattr(bundle, "_engine_kv", {}) or {}
+    task = "structured" if generation.get("constraint") is not None else "chat"
+    budget = "brief" if generation.get("max_new", 1024) < 256 else "extended"
+    sampling = "greedy" if generation.get("greedy") else "sampled"
+    precision = getattr(bundle, "quant_mode", "") or getattr(bundle, "dtype_str", "")
+    context = "long" if prompt_tokens >= 4096 else "short"
+    cache = str(kv.get("format", ""))
+    if not kv.get("bits") and kv.get("k_bits", 16) == kv.get("v_bits", 16) == 16:
+        cache = "full"
+    start = 0 if cache == "full" else kv.get("start", 0)
+    return "|".join((_dflash_machine(), task, budget, sampling, context, str(precision),
+                     cache, str(start), str(kv.get("window", 0))))
+
+
+def dflash_for_turn(bundle, spec: dict, scope: str, revision: str) -> dict:
+    if spec.get("mode") != "dflash":
+        return spec
+    target = getattr(bundle, "_library_id", "") or bundle.repo_id
+    row = get(target, revision, "mlx", scope=scope)
+    if not row.get("dflash_lost"):
+        previous = spec.get("dflash_state")
+        ready = ensure_dflash(bundle, spec)
+        if previous != spec.get("dflash_state"):
+            from . import state
+
+            live = state.read()
+            if live.get("loaded") and live.get("repo") == target:
+                live["execution"]["speculative"] = dict(spec)
+                live["effective"]["speculative"] = dict(spec)
+                state.write(live)
+        if ready:
+            return spec
+    # A pending download or a loss only steps this turn down. A different task
+    # or cache format still starts from the registered pair.
+    reason = row.get("dflash_reason") if row.get("dflash_lost") else spec.get("dflash_error")
+    if not reason:
+        reason = f"DFlash draft {spec['dflash_repo']} is {spec.get('dflash_state', 'pending')}."
+    lower = dict(spec)
+    demote("mlx", bundle, lower, {}, reason=reason)
+    lower["dflash_fallback"] = reason
+    return lower
+
+
+def observe_dflash(repo, revision, scope, *, tok_s, tokens, drafted=0, accepted=0, plain=False):
+    """Record like-for-like decode measurements and retain the winning rung for this scope."""
+    if tokens < 24 or tok_s <= 0 or (not plain and not drafted):
+        return {}
+
+    def record(row):
+        key = "plain_tok_s" if plain else "dflash_tok_s"
+        # Use the latest rate of each arm, and require repeated losses from chat.
+        out = dict(row, **{key: round(tok_s, 3)}, at=time.time())
+        if not plain:
+            out.update(drafted=drafted, accepted=accepted, acceptance=accepted / drafted)
+        if out.get("plain_tok_s") and out.get("dflash_tok_s"):
+            ratio = out["dflash_tok_s"] / out["plain_tok_s"]
+            losses = int(out.get("losses", 0))
+            if not plain:
+                losses = losses + 1 if ratio < .97 else 0
+            out.update(gain=round(ratio, 4), losses=losses, dflash_lost=losses >= 2,
+                       dflash_reason=f"DFlash ran at {ratio:.2f}× the plain decode rate for this workload.")
+        return out
+
+    return _put(repo, revision, "mlx", record, scope=scope)
 
 
 def ensure_mlx_draft(bundle) -> bool:

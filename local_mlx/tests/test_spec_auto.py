@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(tempfile.gettempdir()) / "bistro_test_spec_auto"
 os.environ.setdefault("BISTRO_LOCAL_ROOT", str(_ROOT / "root"))
@@ -35,7 +36,8 @@ class Resolve(unittest.TestCase):
         self.assertTrue(plan["reason"].startswith("Automatic:"))
 
     def test_torch_puts_lookup_before_self(self):
-        plan = spec_auto.resolve("torch", "local/smol", "", dict(SPARK, family="smollm2", vocab=49152), fetch=False)
+        with patch.object(spec_auto, "draft_candidate", return_value={}):
+            plan = spec_auto.resolve("torch", "local/smol", "", dict(SPARK, family="smollm2", vocab=49152), fetch=False)
         self.assertEqual(plan["rung"], "lookup")
         self.assertEqual(plan["candidates"], ["lookup", "self"])
 

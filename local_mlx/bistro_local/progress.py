@@ -30,7 +30,7 @@ STAGE_LABELS = {
     "resolve": "Resolve", "wait": "Wait for accelerator", "download": "Download",
     "config": "Read configuration", "build": "Build model", "weights": "Load weights",
     "placement": "Place weights in memory", "quantize": "Quantize", "convert": "Convert",
-    "attention": "Attention", "kernel": "Kernels", "warmup": "Warm-up", "ready": "Ready",
+    "attention": "Attention", "draft": "Speculative draft", "kernel": "Kernels", "warmup": "Warm-up", "ready": "Ready",
     "measure": "Measure", "setup": "Prepare runtime", "execution": "Configure execution",
     "machine": "Start machine",
 }
