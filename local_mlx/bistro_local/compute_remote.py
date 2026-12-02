@@ -129,14 +129,22 @@ def _cu_hr(model, shape):
     return COLAB_CU_PER_HR.get((model, shape), 0.0), 'estimate'
 
 
+def _assignment_rate_key(assignment):
+    model = str(assignment.get('accelerator') or '').upper()
+    if model == 'NONE':
+        model = 'cpu'
+    shape = str(assignment.get('shape') or '').upper()
+    return model, ('single' if model in COLAB_SINGLE_SHAPE else 'high-ram' if shape == 'HIGH_RAM' else 'standard')
+
+
 def _note_rate(rate, assignments):
     """With exactly one machine assigned to the account, the account's hourly consumption is that machine's rate."""
     if not rate or not isinstance(assignments, list) or len(assignments) != 1:
         return
-    live = [s for s in _load()['sessions'] if s.get('provider') == 'colab' and s.get('state') in ('ready', 'busy')]
-    if len(live) != 1 or not live[0].get('accelerator'):
+    model, shape = _assignment_rate_key(assignments[0])
+    if not model:
         return
-    key = f"{live[0]['accelerator']}:{live[0].get('shape') or 'standard'}"
+    key = f'{model}:{shape}'
     d = _measured_rates()
     if (d.get(key) or {}).get('cu_hr') == rate:
         return
@@ -1131,11 +1139,15 @@ def _unit_share(sid, sessions):
     """This machine's share of the account's paid consumption among the assigned, metered Colab machines."""
     live = [s for s in sessions if s.get('provider') == 'colab' and s.get('state') in LIVE and _track_units(s)
             and (s.get('assignment_id') or s.get('id') == sid)]
-    if len(live) <= 1:
-        return 1.0
     weights = {s['id']: _cu_hr(s.get('accelerator'), s.get('shape'))[0] for s in live}
-    total = sum(weights.values())
-    return weights.get(sid, 0.0) / total if total > 0 else 1.0 / len(live)
+    ids = {s['assignment_id'] for s in live if s.get('assignment_id')}
+    names = {s['resource'] for s in live if s.get('resource')}
+    external = [a for a in _COLAB_ASSIGNMENTS if a['id'] not in ids and a.get('local_name') not in names]
+    count = len(live) + len(external)
+    if count <= 1:
+        return 1.0
+    total = sum(weights.values()) + sum(_cu_hr(*_assignment_rate_key(a))[0] for a in external)
+    return weights.get(sid, 0.0) / total if total > 0 else 1.0 / count
 
 
 def _meter(sid):

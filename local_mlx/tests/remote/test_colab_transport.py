@@ -329,6 +329,19 @@ class BillingTests(TestCase):
             rows = {s["id"]: s for s in compute_remote._load()["sessions"]}
         self.assertAlmostEqual(rows["l4"]["units_used"], 0.24)
 
+    def test_account_meter_includes_assignments_started_outside_this_app(self):
+        t4 = {"id": "t4", "provider": "colab", "state": "ready", "track_units": True,
+              "assignment_id": "a-t4", "accelerator": "T4", "shape": "standard"}
+        assignments = [{"id": "a-t4", "accelerator": "T4", "shape": "STANDARD"},
+                       {"id": "a-l4", "accelerator": "L4", "shape": "STANDARD"}]
+        rates = {("T4", "standard"): 1.32, ("L4", "single"): 2.73}
+        with (patch.object(compute_remote, "_COLAB_ASSIGNMENTS", assignments),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda *key: (rates[key], "measured")),
+              patch.object(compute_remote, "RATES_FILE", compute_remote.FILE.with_name("rates.json"))):
+            self.assertAlmostEqual(compute_remote._unit_share("t4", [t4]) * 4.05, 1.32)
+            compute_remote._note_rate(2.73, [assignments[1]])
+            self.assertEqual(compute_remote._measured_rates()["L4:single"]["cu_hr"], 2.73)
+
     def test_declined_assignment_ends_the_session_without_a_release(self):
         # A 412 means Colab allocated nothing; the session stops with Colab's reason instead of "release pending".
         session = {"id": "second", "name": "Colab T4", "provider": "colab", "state": "starting", "hardware": {},
