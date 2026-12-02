@@ -106,13 +106,33 @@ class VllmPolicyTests(unittest.TestCase):
             self.assertTrue(inlined[0]["content"][0]["image"].startswith("data:image/png;base64,"))
 
     def test_deck_speculative_fp8_kv_cuda_graphs_and_batching(self):
-        # Auto speculation chooses ngram on standard models and mtp when checkpoint has MTP heads.
+        # Auto speculation chooses vLLM's n-gram lookup (3-gram floor) on standard models and mtp when the
+        # checkpoint has MTP heads; per-request acceptance metrics are switched on at the engine.
         auto_std = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
                                              speculative={"mode": "auto", "tokens": 4}),
                                     {"quantization_config": {"quant_method": "awq"}}, (7, 5))
         self.assertEqual(auto_std["speculative_config"]["method"], "ngram")
+        self.assertEqual(auto_std["speculative_config"]["prompt_lookup_min"], 3)
         self.assertEqual(auto_std["speculative_config"]["num_speculative_tokens"], 4)
-        self.assertEqual(auto_std["compilation_config"]["cudagraph_capture_sizes"], [5, 10, 20, 40])
+        self.assertEqual(auto_std["per_request_spec_decode_metrics"], "summary")
+        guarded = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
+                                            speculative={"mode": "auto", "tokens": 4, "min_n": 4}),
+                                   {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+        self.assertEqual(guarded["speculative_config"]["prompt_lookup_min"], 4)
+        stepped_down = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
+                                                 speculative={"mode": "auto", "resolved_mode": "off"}),
+                                        {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+        self.assertNotIn("speculative_config", stepped_down)
+        self.assertNotIn("per_request_spec_decode_metrics", stepped_down)
+        self.assertEqual(auto_std["compilation_config"]["cudagraph_mode"], "FULL")
+        self.assertEqual(auto_std["compilation_config"]["cudagraph_capture_sizes"], [1, 2, 3, 4, 5, 8, 10, 20, 40])
+
+        # Explicit prompt lookup sets prompt_lookup_min >= 3 so 1-token matches never fire on long prompts.
+        pinned_ngram = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
+                                                 speculative={"mode": "prompt lookup", "tokens": 4}),
+                                        {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+        self.assertEqual(pinned_ngram["speculative_config"]["method"], "ngram")
+        self.assertGreaterEqual(pinned_ngram["speculative_config"]["prompt_lookup_min"], 3)
 
         auto_mtp = v.engine_options(LoadSpec("Qwen/Qwen3.5-9B", backend="torch-cuda",
                                              speculative={"mode": "auto", "tokens": 4}),
@@ -141,6 +161,110 @@ class VllmPolicyTests(unittest.TestCase):
         eager = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", cuda_graphs="off"), {}, (7, 5))
         self.assertTrue(eager["enforce_eager"])
         self.assertEqual(eager["compilation_config"]["cudagraph_mode"], "NONE")
+
+    def test_adaptive_proposer_and_remote_spec_auto_verdicts(self):
+        import numpy as np
+        from bistro_local import paths
+        from bistro_local.engine import spec_auto, vllm_spec
+
+        cfg = SimpleNamespace(
+            speculative_config=SimpleNamespace(num_speculative_tokens=4, prompt_lookup_min=3, prompt_lookup_max=5),
+            model_config=SimpleNamespace(max_model_len=4096),
+        )
+        proposer = vllm_spec.AdaptiveNgramProposer(cfg)
+
+        # 1. Repetitive text immediately matches and proposes full 4 tokens after first acceptance.
+        buf = np.zeros((1, 4096), dtype=np.int32)
+        phrase = [10, 20, 30, 40, 50, 60, 70, 80]
+        seq = phrase + phrase[:4]
+        buf[0, :len(seq)] = seq
+        draft1 = proposer.propose([[seq[-1]]], np.array([len(seq)], dtype=np.int32), buf)
+        self.assertEqual(draft1[0], [50, 60, 70, 80])
+
+        # 2. Non-repetitive 1,828-token prompt produces 0 spurious drafts.
+        buf2 = np.zeros((1, 4096), dtype=np.int32)
+        long_prompt = list(range(100, 1928))
+        buf2[0, :len(long_prompt)] = long_prompt
+        draft_long = proposer.propose([[long_prompt[-1]]], np.array([len(long_prompt)], dtype=np.int32), buf2)
+        self.assertEqual(draft_long[0], [])
+
+        # 3. Repeated misses trip the per-request gate, returning [] until probe ungates.
+        buf3 = np.zeros((1, 4096), dtype=np.int32)
+        trick = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4]
+        buf3[0, :len(trick)] = trick
+        d_a = proposer.propose([[4]], np.array([len(trick)], dtype=np.int32), buf3)
+        self.assertEqual(d_a[0], [5, 6, 7, 1])
+        # Miss #1 (only 1 bonus token returned -> 0 accepted), append another match.
+        trick2 = trick + [99, 1, 2, 3, 4]
+        buf3[0, :len(trick2)] = trick2
+        d_b = proposer.propose([[99]], np.array([len(trick2)], dtype=np.int32), buf3)
+        self.assertTrue(len(d_b[0]) > 0)
+        # Miss #2 -> should gate on next step!
+        trick3 = trick2 + [88, 1, 2, 3, 4]
+        buf3[0, :len(trick3)] = trick3
+        d_c = proposer.propose([[88]], np.array([len(trick3)], dtype=np.int32), buf3)
+        self.assertEqual(d_c[0], [])
+
+        # 4. Remote spec_auto learns plain baseline + repetitive win + low-acceptance guard per GPU scope.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "SETTINGS_DIR", Path(tmp)):
+            spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "rev1", "Tesla T4", {"mode": "off"},
+                                     tok_s=29.2, tokens=120, prompt_tokens=1828, plain=True)
+            spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "rev1", "Tesla T4",
+                                     {"mode": "prompt lookup", "rung": "lookup", "auto": True},
+                                     tok_s=133.0, tokens=120, prompt_tokens=40, drafted=96, accepted=92, drafts=24)
+            cold_ok = spec_auto.resolve_remote("Qwen/Qwen3-8B-AWQ", "rev1", "Colab T4 Standard")
+            self.assertTrue(cold_ok["learned"])
+            self.assertFalse(cold_ok["guard"])
+            # Now simulate a loss on a long prompt -> guard flips True and persists for cold sessions!
+            obs = spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "rev1", "Tesla T4",
+                                           {"mode": "prompt lookup", "rung": "lookup", "auto": True},
+                                           tok_s=25.0, tokens=120, prompt_tokens=1828, drafted=40, accepted=1, drafts=10)
+            self.assertTrue(obs["guard"])
+            cold_guarded = spec_auto.resolve_remote("Qwen/Qwen3-8B-AWQ", "", "Tesla T4")
+            self.assertTrue(cold_guarded["guard"])
+            self.assertEqual(cold_guarded["min_n"], 4)
+            # Separate L4 GPU scope stays unaffected by T4 verdict!
+            l4_cold = spec_auto.resolve_remote("Qwen/Qwen3-8B-AWQ", "rev1", "NVIDIA L4")
+            self.assertFalse(l4_cold["learned"])
+            self.assertFalse(l4_cold["guard"])
+            # The T4 has a repetitive win on record, so further long-prompt losses keep guarded lookup.
+            for _ in range(3):
+                kept = spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "rev1", "Tesla T4",
+                                                {"mode": "prompt lookup", "rung": "lookup", "auto": True},
+                                                tok_s=25.0, tokens=120, prompt_tokens=1828, drafted=40, accepted=1)
+            self.assertEqual(kept["rung"], "lookup")
+
+        # 5. Guarded lookup that keeps losing, with no workload where it won, steps down to plain decoding.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "SETTINGS_DIR", Path(tmp)):
+            spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "", "NVIDIA L4", {"mode": "off"},
+                                     tok_s=45.4, tokens=120, prompt_tokens=1828, plain=True)
+            lookup = {"mode": "prompt lookup", "rung": "lookup", "auto": True}
+            for _ in range(3):
+                obs = spec_auto.observe_remote("Qwen/Qwen3-8B-AWQ", "", "NVIDIA L4", lookup,
+                                               tok_s=40.0, tokens=120, prompt_tokens=1828, drafted=40, accepted=2)
+            self.assertEqual(obs["rung"], "off")
+            cold_off = spec_auto.resolve_remote("Qwen/Qwen3-8B-AWQ", "", "NVIDIA L4")
+            self.assertEqual(cold_off["resolved_mode"], "off")
+            self.assertIn("plain decoding", cold_off["reason"])
+
+    def test_launch_plan_l4_fp8_weight_projection_and_gpu_detection(self):
+        from bistro_local.engine import launch_plan as lp
+
+        self.assertTrue(lp._is_fp8_gpu("NVIDIA L4"))
+        self.assertTrue(lp._is_fp8_gpu("Colab L4"))
+        self.assertTrue(lp._is_fp8_gpu("NVIDIA H100"))
+        self.assertTrue(lp._is_fp8_gpu("NVIDIA RTX PRO 6000"))
+        self.assertFalse(lp._is_fp8_gpu("Tesla T4"))
+        self.assertFalse(lp._is_fp8_gpu("NVIDIA A100-SXM4-40GB"))
+        # Linear module in BF16 (2 bytes/param) shrinks to 1 byte/param + 4B/row scale under fp8_per_channel.
+        lin = {"name": "model.layers.0.mlp.gate_proj", "params": 4096 * 12288, "bytes": 4096 * 12288 * 2,
+               "in": 4096, "out": 12288, "layer": 0, "weight_dtype": "BF16"}
+        fp8_b = lp._module_bytes(lin, "mlp", "fp8", 36, 2)
+        self.assertEqual(fp8_b, 4096 * 12288 + 12288 * 4)
+        # Embeddings stay in BF16 (stored bytes).
+        emb = {"name": "model.embed_tokens", "params": 151936 * 4096, "bytes": 151936 * 4096 * 2,
+               "in": 151936, "out": 4096, "layer": None, "weight_dtype": "BF16"}
+        self.assertEqual(lp._module_bytes(emb, "embeddings", "fp8", 36, 2), emb["bytes"])
 
     def test_sampling_maps_backend_ranges(self):
         params = v.sampling_kwargs(GenSettings(temperature=9, top_p=0., min_new_tokens=9, seed=-1,

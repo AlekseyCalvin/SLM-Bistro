@@ -18,6 +18,16 @@ MIB = 1 << 20
 _FLOAT = {"fp16": 2, "bf16": 2, "fp32": 4}
 
 
+_FP8_GPU_TOKENS = ("l4", "g4", "h100", "h200", "b200", "rtx pro 6000", "rtx 40", "rtx 50", "ada", "hopper", "blackwell")
+
+
+def _is_fp8_gpu(gpu_name: str) -> bool:
+    low = str(gpu_name or "").lower()
+    if "t4" in low or "a100" in low or "v100" in low:
+        return False
+    return any(tok in low for tok in _FP8_GPU_TOKENS)
+
+
 def _compute_bytes(model, precision, backend):
     if precision in _FLOAT:
         return _FLOAT[precision]
@@ -89,6 +99,8 @@ def _module_bytes(module, group, value, layer_count, dtype):
     if value in ("bnb_nf4", "bnb_fp4") and not module.get("replicas"):
         return ceil(matrix * 0.55) + extras
     if value in ("bnb_int8", "torchao_int8", "hqq_int8") and not module.get("replicas"):
+        return matrix + outside * 4 + extras
+    if value == "fp8" and group not in ("embeddings", "per_layer_embeddings", "lm_head", "vision_audio") and not module.get("replicas"):
         return matrix + outside * 4 + extras
     if value in ("torchao_int4", "hqq_int4") and not module.get("replicas"):
         return ceil(matrix / 2) + ceil(matrix / 128) * 4 + extras
@@ -648,7 +660,14 @@ def plan(repo, spec):
     catalogue = [dict(row, loads_directly=row["value"] in copies or row["value"] == "keep" and bool(saved or
                       Path(model["source_path"]).exists()), artifact=copies.get(row["value"])) for row in
                  _catalogue(repo, revision or None, backend, epoch)]
-    weights = weight_projection(model, precision, backend)
+    effective_fp8_weights = False
+    if remote_vllm and remote:
+        _gpu_name = str((remote.get("hardware") or {}).get("gpu") or remote_label)
+        if _is_fp8_gpu(_gpu_name) and not model.get("quantized") and precision in ("keep", "auto", "fp8"):
+            effective_fp8_weights = True
+    weights = weight_projection(model, "fp8" if effective_fp8_weights else precision, backend)
+    if effective_fp8_weights:
+        weights = dict(weights, basis="vLLM online FP8 per-channel (CUTLASS SM89 GEMM)")
     if precision.startswith("mlx turbo"):
         # The codec shrinks the folder, not the model: loading decodes every matrix into float weights. Fit and the
         # memory readout must use the float size; the catalogue row keeps the smaller stored size.
@@ -753,9 +772,10 @@ def plan(repo, spec):
         req_fmt = str((request.get("kv") or {}).get("format") or "auto").lower()
         gpu_name = str((remote.get("hardware") or {}).get("gpu") or remote_label)
         is_t4 = "t4" in gpu_name.lower()
-        if req_fmt in ("fp8", "torch-fp8") and not is_t4:
+        is_fp8_gpu = _is_fp8_gpu(gpu_name)
+        if req_fmt in ("fp8", "torch-fp8") and is_fp8_gpu:
             fmt = kv_formats.get("torch-fp8") or kv_formats.FULL
-            kv_dtype_label = "FP8"
+            kv_dtype_label = "FP8 e4m3"
         else:
             fmt = kv_formats.FULL
             kv_dtype_label = "FP16" if is_t4 else "BF16"
@@ -763,8 +783,9 @@ def plan(repo, spec):
         kv_settings.k_bits, kv_settings.v_bits = fmt.k_bits, fmt.v_bits
         kv_settings.start = 0
         kv_settings.disk = False
+        weight_tag = "FP8 per-channel weights (CUTLASS SM89) · " if effective_fp8_weights else ""
         verdict = dict(mode="fp8" if fmt.id == "torch-fp8" else "exact", source="vllm",
-                       reason=f"vLLM paged KV cache ({kv_dtype_label}) in {remote_label} VRAM; no disk spill.")
+                       reason=f"{weight_tag}vLLM paged KV cache ({kv_dtype_label}) in {remote_label} VRAM; no disk spill.")
         startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
                                    source_tokens)
         required = (weights["bytes"] + startup["peak_bytes"] + runtime
@@ -835,7 +856,7 @@ def plan(repo, spec):
     return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(
                 repo, {"scheme": precision} if precision != "keep" else model.get("quantized")),
                 context=context, max_context=ceiling, memory_safe_context=safe_context,
-                requested=request, effective=dict(backend=effective_backend, precision=precision, context=context, kv=kv,
+                requested=request, effective=dict(backend=effective_backend, precision="fp8" if effective_fp8_weights else precision, context=context, kv=kv,
                                                   engine="vllm" if remote_vllm else ("llama.cpp" if backend in kv_formats.GGUF else "transformers" if remote else backend)),
                 weights=weights, precisions=catalogue,
                 saved_copies=list(copies.values()), kv=kv, runtime=dict(bytes=runtime, basis="Prefill activations and 128 MiB scratch estimate"),

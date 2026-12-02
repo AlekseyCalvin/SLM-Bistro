@@ -714,6 +714,16 @@ def load(settings, stop, transport=None):
             model = facts(settings.repo, settings.revision or None)
             spec["_checkpoint_scheme"] = str((model.get("quantized") or {}).get("scheme") or "").lower()
         gpu = session.get("hardware", {}).get("gpu") or session["name"]
+        if spec["backend"] == "torch-cuda":
+            from . import spec_auto
+            raw_spec = dict(spec.get("speculative") or {})
+            if str(raw_spec.get("mode") or "auto").strip().lower() == "auto":
+                learned = spec_auto.resolve_remote(
+                    settings.repo, settings.revision or "", str(gpu),
+                    tokens=int(raw_spec.get("tokens") or 4),
+                    mtp=bool(model.get("mtp")) if not use_gguf else False,
+                )
+                spec["speculative"] = {**raw_spec, **learned}
         archive = _triton_archive(settings.repo, settings.revision, gpu)
         if spec["backend"] == "torch-cuda" and archive.is_file():
             try:
@@ -743,6 +753,19 @@ def load(settings, stop, transport=None):
         if triton and compile_cache.is_key(triton.get("key")):
             transport.vllm_cache = archive, triton["key"]
         device = str(gpu if isinstance(gpu, str) else session["name"])
+        if result.get("backend") == "vllm-cuda":
+            from . import spec_auto
+            spec_rep = (result.get("execution") or {}).get("speculative") or {}
+            if spec_rep.get("auto"):
+                spec_auto.record_choice(
+                    settings.repo, settings.revision or "", "vllm-cuda",
+                    rung=str(spec_rep.get("rung") or "lookup"),
+                    mode=str(spec_rep.get("mode") or "prompt lookup"),
+                    reason=str(spec_rep.get("reason") or ""),
+                    best=str((spec.get("speculative") or {}).get("best") or spec_rep.get("rung") or "lookup"),
+                    candidates=tuple((spec.get("speculative") or {}).get("candidates") or ("lookup", "off")),
+                    scope=spec_auto.remote_scope(device),
+                )
         result["remote"] = dict(session_id=sid, backend=result["backend"], device=device,
                                 label=session['name'].removesuffix(' · Standard'),
                                 hardware=session.get("hardware", {}), deadline=session["deadline"])

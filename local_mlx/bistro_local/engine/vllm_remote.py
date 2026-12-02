@@ -39,7 +39,8 @@ LOOP_FILES = (
 _LOOP_ARCH = "SenseNovaLoopForConditionalGeneration"
 _VISION_IGNORE = ["*.visual.*", "visual.*", "*.vision_tower.*", "vision_tower.*",
                   "*.vision_model.*", "vision_model.*", "*.multi_modal_projector.*", "multi_modal_projector.*"]
-_VLLM_SPEC_MODES = frozenset(("", "off", "auto", "prompt lookup", "ngram", "mtp", "eagle", "draft model", "dflash"))
+_VLLM_SPEC_MODES = frozenset(("", "off", "auto", "prompt lookup", "ngram", "suffix", "custom_class", "mtp", "eagle", "draft model", "dflash"))
+_ADAPTIVE_PROPOSER = "bistro_local.engine.vllm_spec.AdaptiveNgramProposer"
 FATURING_WHEELS = {
     (3, 12): ("https://github.com/AlekseyCalvin/FATuring_v2_bistro/releases/download/"
               "Flash_attn_turing_V2.3.2_linux_cu130_torch2.14/"
@@ -110,11 +111,27 @@ def _resolve_speculative(spec, config, loop, study):
     tokens = max(1, min(8, int(raw.get("tokens") or 4)))
     mtp_n = _mtp_layers(config)
     if mode == "auto":
-        if mtp_n > 0:
+        resolved = str(raw.get("resolved_mode") or "").strip().lower()
+        if resolved == "off":
+            return None
+        if mtp_n > 0 and resolved != "prompt lookup":
             return {"method": "mtp", "num_speculative_tokens": min(tokens, mtp_n)}
-        return {"method": "ngram", "num_speculative_tokens": min(tokens, 4), "prompt_lookup_max": 4}
+        # vLLM's own n-gram proposer with a 3-gram floor (4 once guarded). On a Colab L4 with
+        # Qwen3-8B-AWQ (2026-12-02) it ran 117.4 tok/s on a repeat-edit prompt against 47.5 plain and
+        # 43.7 against 45.4 on a 1.8K-token prompt; the custom_class AdaptiveNgramProposer ran 64.3 and
+        # 19.8 there, so it stays an explicit choice (mode "custom_class") until that cost is understood.
+        min_n = max(2, int(raw.get("min_n") or 3))
+        return {"method": "ngram", "num_speculative_tokens": min(tokens, 4),
+                "prompt_lookup_min": min_n, "prompt_lookup_max": max(min_n, int(raw.get("max_n") or 5))}
     if mode in ("prompt lookup", "ngram"):
-        return {"method": "ngram", "num_speculative_tokens": tokens, "prompt_lookup_max": 4}
+        min_n = max(2, int(raw.get("min_n") or 3))
+        max_n = max(min_n, int(raw.get("max_n") or 5))
+        return {"method": "ngram", "num_speculative_tokens": tokens,
+                "prompt_lookup_min": min_n, "prompt_lookup_max": max_n}
+    if mode == "suffix":
+        return {"method": "suffix", "num_speculative_tokens": tokens}
+    if mode == "custom_class":
+        return {"method": "custom_class", "model": repo or _ADAPTIVE_PROPOSER, "num_speculative_tokens": tokens}
     if mode == "mtp":
         out = {"method": "mtp", "num_speculative_tokens": min(tokens, mtp_n or 2)}
         if repo:
@@ -122,7 +139,8 @@ def _resolve_speculative(spec, config, loop, study):
         return out
     if mode == "eagle":
         if not repo:
-            return {"method": "ngram", "num_speculative_tokens": min(tokens, 4), "prompt_lookup_max": 4}
+            return {"method": "ngram", "num_speculative_tokens": min(tokens, 4), "prompt_lookup_min": 3,
+                    "prompt_lookup_max": 5}
         method = "eagle3" if "eagle3" in repo.lower() else "eagle"
         return {"method": method, "model": repo, "num_speculative_tokens": tokens}
     if mode == "dflash" and repo:
@@ -209,19 +227,32 @@ def engine_options(spec, config, capability, *, study=None):
     spec_cfg = _resolve_speculative(spec, config, loop, study)
     if spec_cfg:
         options["speculative_config"] = spec_cfg
+        # An engine-level switch (ObservabilityConfig); vLLM ignores it on SamplingParams. It fills
+        # CompletionOutput.spec_decode_metrics on finish for each single-sequence request.
+        options["per_request_spec_decode_metrics"] = "summary"
+    variable_spec = bool(spec_cfg and spec_cfg.get("method") in ("custom_class", "ngram", "suffix"))
     if study.get("minimal_graphs"):
-        _decode_graph_sizes(options, (1, options["max_num_seqs"]))
+        _decode_graph_sizes(options, (1, options["max_num_seqs"]), variable=variable_spec)
     elif spec_cfg and cuda_graphs != "off" and not study.get("eager"):
-        _decode_graph_sizes(options, batches)
+        # Variable-length proposers emit 0..K tokens per step. Under FULL_DECODE_ONLY, a 0-draft step
+        # (num_tokens=1 != 1+K) misses all decode graphs and runs eager (~2.7x slower). Backends with
+        # AttentionCGSupport.ALWAYS (FATuring / TRITON_ATTN) run FULL CUDA graphs for every size 1..width.
+        if (variable_spec and cuda_graphs == "auto"
+                and (capability < (8, 0) or options.get("attention_backend") == "TRITON_ATTN")):
+            options["compilation_config"]["cudagraph_mode"] = "FULL"
+        _decode_graph_sizes(options, batches, variable=variable_spec)
     if study.get("eager") or cuda_graphs == "off":
         options["enforce_eager"] = True
         options["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
     return options
 
 
-def _decode_graph_sizes(options, batches):
+def _decode_graph_sizes(options, batches, *, variable=False):
     width = 1 + options.get("speculative_config", {}).get("num_speculative_tokens", 0)
-    options["compilation_config"]["cudagraph_capture_sizes"] = [n * width for n in batches]
+    sizes = [n * width for n in batches]
+    if variable and width > 1:
+        sizes = sorted({*sizes, *batches, *range(1, width + 1)})
+    options["compilation_config"]["cudagraph_capture_sizes"] = sizes
 
 
 def _uv():
@@ -644,13 +675,21 @@ def _flashinfer_cache(capability, torch):
 
 
 class WorkerFacts:
-    """vLLM worker extension: measurements read the worker's facts by method name.
+    """vLLM worker extension: measurements read the worker's facts and live spec state by method name.
 
     vLLM serializes RPCs with msgspec, so a function can't be sent to the worker.
     """
 
     def bistro_worker_facts(self):
         return _worker_facts(self)
+
+    def bistro_spec_state(self, update=None):
+        drafter = getattr(getattr(self, "model_runner", None), "drafter", None)
+        if drafter is None:
+            return None
+        if update is not None and hasattr(drafter, "update_state"):
+            return drafter.update_state(update)
+        return drafter.snapshot() if hasattr(drafter, "snapshot") else None
 
 
 def _plugin_entry(root):
@@ -1169,10 +1208,24 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         # embedding and head from the trunk after loading the predictor.
         options["speculative_config"]["draft_load_config"] = {
             "load_format": "safetensors", "model_loader_extra_config": {"enable_weights_track": False}}
-    if (options.get("speculative_config", {}).get("method") in ("mtp", "ngram", "eagle", "eagle3", "draft_model", "dflash")
+    if (options.get("speculative_config", {}).get("method") in ("mtp", "ngram", "suffix", "custom_class", "eagle", "eagle3", "draft_model", "dflash")
             and not options.get("enforce_eager")):
         max_b = options.get("max_num_seqs", 8)
-        _decode_graph_sizes(options, (1, max_b) if study.get("minimal_graphs") else _batch_sizes(max_b))
+        variable_spec = options.get("speculative_config", {}).get("method") in ("custom_class", "ngram", "suffix")
+        _decode_graph_sizes(options, (1, max_b) if study.get("minimal_graphs") else _batch_sizes(max_b),
+                            variable=variable_spec)
+    if options.get("speculative_config", {}).get("method") == "custom_class":
+        raw_spec = spec.speculative or {}
+        spec_state = {
+            "adaptive": bool(raw_spec.get("adaptive", True)),
+            "guard": bool(raw_spec.get("guard", False)),
+            "min_n": int(raw_spec.get("min_n") or (4 if raw_spec.get("guard") else 3)),
+            "max_n": int(raw_spec.get("max_n") or 5),
+            "tokens": int(options["speculative_config"].get("num_speculative_tokens") or 4),
+        }
+        os.environ["BISTRO_VLLM_SPEC_STATE"] = json.dumps(spec_state)
+    else:
+        os.environ.pop("BISTRO_VLLM_SPEC_STATE", None)
     cache_started = time.monotonic()
     cache = _triton_cache(root, runtime, capability, torch, options, spec.repo, spec.revision,
                           replay=bool(study.get("artifact_replay")), seed=study.get("triton_seed"))
@@ -1226,7 +1279,9 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
     setup_s = time.monotonic() - started
     attn_label = "FATuring" if faturing_active else options.get("attention_backend", "auto")
     spec_opt = options.get("speculative_config") or {}
-    spec_label = (f"{spec_opt['method']}({spec_opt.get('num_speculative_tokens', '')})" if spec_opt else "off")
+    spec_method_raw = spec_opt.get("method", "")
+    spec_label_name = "adaptive lookup" if spec_method_raw == "custom_class" else spec_method_raw
+    spec_label = (f"{spec_label_name}({spec_opt.get('num_speculative_tokens', '')})" if spec_opt else "off")
     quant_planned = options.get("quantization") or (cfg.get("quantization_config") or {}).get("quant_method") or "none"
     graph_label = options["compilation_config"]["cudagraph_mode"]
     kv_planned = options.get("kv_cache_dtype", "auto")
@@ -1250,12 +1305,21 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
     kernel_routes = options.get("kernel_config", {}).get("linear_backend_per_quant", {})
     quant = options.get("quantization") or config.model_config.quantization or "none"
     spec_method = spec_opt.get("method", "")
-    spec_rung = {"mtp": "mtp", "ngram": "lookup", "eagle": "drafter", "eagle3": "drafter",
-                 "draft_model": "drafter", "dflash": "drafter"}.get(spec_method, "off")
-    spec_reported = (dict(spec_opt, mode="prompt lookup" if spec_method == "ngram" else spec_method,
-                          rung=spec_rung, tokens=spec_opt.get("num_speculative_tokens"),
-                          auto=str((spec.speculative or {}).get("mode") or "").strip().lower() == "auto")
-                     if spec_opt else {"mode": "off", "rung": "off"})
+    spec_rung = {"mtp": "mtp", "ngram": "lookup", "suffix": "lookup", "custom_class": "lookup",
+                 "eagle": "drafter", "eagle3": "drafter", "draft_model": "drafter", "dflash": "drafter"}.get(spec_method, "off")
+    raw_spec = spec.speculative or {}
+    spec_auto_on = str(raw_spec.get("mode") or "").strip().lower() == "auto"
+    spec_reported = (dict(spec_opt,
+                          mode="prompt lookup" if spec_method in ("ngram", "suffix", "custom_class") else spec_method,
+                          rung=spec_rung,
+                          tokens=spec_opt.get("num_speculative_tokens"),
+                          auto=spec_auto_on,
+                          adaptive=spec_method == "custom_class",
+                          guard=bool(raw_spec.get("guard", False)),
+                          learned=bool(raw_spec.get("learned", False)),
+                          reason=str(raw_spec.get("reason") or ""))
+                     if spec_opt else {"mode": "off", "rung": "off", "auto": spec_auto_on,
+                                       "reason": str(raw_spec.get("reason") or "")})
     lora_request = None
     if lora_info:
         from vllm.lora.request import LoRARequest
@@ -1325,6 +1389,29 @@ def _structured_outputs(constraint):
     return None
 
 
+def _summarize_spec_metrics(spec_metrics, spec_cfg):
+    k = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+    method = str(getattr(spec_cfg, "method", "") or "")
+    if spec_metrics is None:
+        return {"method": method, "drafts": 0, "drafted": 0, "accepted": 0, "acceptance": None, "histogram": []}
+    hist = list(getattr(spec_metrics, "histogram", None) or ())
+    drafts = int(getattr(spec_metrics, "num_drafts", None) or sum(hist))
+    num_acc = getattr(spec_metrics, "num_accepted_tokens", None)
+    accepted = int(num_acc if num_acc is not None else sum(i * visits for i, visits in enumerate(hist)))
+    num_draft = getattr(spec_metrics, "num_draft_tokens", None)
+    drafted = int(num_draft if num_draft is not None else drafts * k)
+    acceptance = (accepted / drafted) if drafted > 0 else None
+    return {
+        "method": method,
+        "drafts": drafts,
+        "drafted": drafted,
+        "accepted": accepted,
+        "acceptance": None if acceptance is None else round(acceptance, 4),
+        "accepted_per_draft": round(accepted / drafts, 3) if drafts > 0 else None,
+        "histogram": hist,
+    }
+
+
 async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=None):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
@@ -1354,9 +1441,11 @@ async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=
         else:
             constraint_skipped = "This constraint type is unavailable on vLLM"
     params = SamplingParams(**kwargs, output_kind=RequestOutputKind.DELTA)
+    spec_cfg = getattr(getattr(engine, "vllm_config", None), "speculative_config", None)
     request_id = uuid4().hex
     finished, finish, ttft, count = False, "stop", 0., 0
     stop_sequence = None
+    spec_metrics = None
     gen_kwargs = {"lora_request": lora_request} if lora_request is not None else {}
     engine_input = mm_input if mm_input is not None else {"prompt_token_ids": ids}
     async with aclosing(engine.generate(engine_input, params, request_id, **gen_kwargs)) as stream:
@@ -1373,6 +1462,8 @@ async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=
                     if completion.token_ids and not ttft:
                         ttft = time.perf_counter() - start
                     count += len(completion.token_ids)
+                    if getattr(completion, "spec_decode_metrics", None) is not None:
+                        spec_metrics = completion.spec_decode_metrics
                     for kind, value in split.feed(completion.text):
                         if kind != "tool":
                             _write(out, kind, value)
@@ -1398,8 +1489,10 @@ async def _generate(engine, tokenizer, context, data, cancel, out, lora_request=
     effective = dict(asdict(settings), max_new_tokens=max_new)
     effective.update(temperature=kwargs["temperature"], top_p=kwargs["top_p"])
     effective.update(dict.fromkeys(skipped))
+    spec_stats = _summarize_spec_metrics(spec_metrics, spec_cfg) if spec_cfg is not None else None
     _write(out, "stats", dict(prompt_tokens=len(ids), completion_tokens=count, finish=finish, total_s=elapsed,
                               ttft=ttft, tps=(count-1)/(elapsed-ttft) if count > 1 and elapsed > ttft else 0.,
+                              speculative=spec_stats,
                               unavailable=skipped, requested=asdict(requested), effective=effective))
     _write(out, "done", dict(text=split.text, reasoning=split.reasoning, calls=split.calls, finish=finish,
                              prompt_tokens=len(ids), completion_tokens=count, ttft=ttft, total_s=elapsed,
@@ -1436,8 +1529,6 @@ async def _measure(engine, tokenizer, context, data, cancel):
                                 output_kind=RequestOutputKind.DELTA)
         rid, first, count, cached = uuid4().hex, None, 0, 0
         spec = None
-        if engine.vllm_config.speculative_config is not None:
-            params.per_request_spec_decode_metrics = "summary"
         async with aclosing(engine.generate({"prompt_token_ids": prompt}, params, rid)) as stream:
             async for step in stream:
                 if cancel.exists():
@@ -1500,8 +1591,6 @@ async def _greedy(engine, tokenizer, data, cancel):
     ids = _prompt(tokenizer, messages, settings)[0]
     params = SamplingParams(temperature=0, max_tokens=data["tokens"], ignore_eos=True, detokenize=False,
                             output_kind=RequestOutputKind.FINAL_ONLY)
-    if engine.vllm_config.speculative_config is not None:
-        params.per_request_spec_decode_metrics = "summary"
     rid = uuid4().hex
     async with aclosing(engine.generate({"prompt_token_ids": ids}, params, rid)) as stream:
         async for row in stream:

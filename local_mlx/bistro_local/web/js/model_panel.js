@@ -697,8 +697,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }
 
   const SPEC_LABEL = { dflash: 'DFlash', mtp: 'checkpoint MTP', drafter: 'draft model', self: 'self-speculation', lookup: 'prompt lookup', off: 'off' };
-  const SPEC_PIN = { 'mtp': 'mtp', 'draft model': 'drafter', 'block drafter': 'drafter', 'self · early exit': 'self',
-    'self · layer skip': 'self', 'prompt lookup': 'lookup' };
+  const SPEC_PIN = { 'mtp': 'mtp', 'draft model': 'drafter', 'block drafter': 'drafter', 'eagle': 'drafter',
+    'self · early exit': 'self', 'self · layer skip': 'self', 'prompt lookup': 'lookup' };
   function dflashStatus(chosen) {
     if (chosen?.rung !== 'dflash') return '';
     if (chosen.pending) return 'DFlash · fetching draft';
@@ -706,14 +706,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }
   function specReadout(mode, live) {
     const v = D.specStatus || {};
-    const chosen = live?.execution?.speculative || {};
+    const chosen = live?.execution?.speculative || v.chosen || {};
     const auto = mode === 'auto';
     const rung = auto ? (((v.rung && v.samples) ? v.rung : chosen.rung) || v.rung || '') : (SPEC_PIN[mode] || 'off');
+    // `adaptive` marks the explicit custom_class proposer; Automatic on vLLM runs vLLM's own n-gram lookup.
+    const isAdaptive = !!chosen.adaptive;
+    const onVllm = v.runtime === 'vllm-cuda' || chosen.method === 'ngram';
+    const rungLabel = (rung === 'lookup' && isAdaptive) ? 'adaptive lookup' : (SPEC_LABEL[rung] || chosen.mode || v.mode || 'Resolving');
     const parts = [];
     if (auto) {
       if (!live && !chosen.rung && !v.rung) parts.push('Chooses on load');
       else if (rung === 'dflash' && dflashStatus(chosen)) parts.push(dflashStatus(chosen));
-      else parts.push(SPEC_LABEL[rung] || chosen.mode || v.mode || 'Resolving');
+      else parts.push(rungLabel);
       if (rung !== 'dflash' && chosen.pending) parts.push('draft model fetching · prompt lookup meanwhile');
       else if (chosen.repo && rung !== 'drafter' && rung !== 'dflash') parts.push('draft model loading at the next reply');
     } else {
@@ -723,15 +727,19 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const same = !v.rung || v.rung === rung;
     if (same && v.samples) {
       if (v.acceptance != null) parts.push(`${Math.round(100 * v.acceptance)}% accepted`);
-      else if (v.drafted === 0) parts.push('acceptance pending');
+      else if (v.drafted === 0) parts.push(isAdaptive ? '0 spurious drafts' : 'acceptance pending');
       if (v.tok_s) parts.push(`${v.tok_s.toFixed(1)} tok/s` + (v.plain_tok_s ? ` · plain ${v.plain_tok_s.toFixed(1)}` : ''));
-      if (v.guard) parts.push('gated until acceptance returns');
+      if (v.guard || chosen.guard) parts.push(onVllm ? '4-gram matches only' : isAdaptive ? 'gated on plain prompts' : 'gated until acceptance returns');
       const lost = (v.lost || []).map(x => SPEC_LABEL[x] || x);
       if (lost.length) parts.push('stepped down from ' + lost.join(', '));
+    } else if (auto && (v.guard || chosen.guard)) {
+      parts.push(onVllm ? '4-gram matches only, from an earlier run' : isAdaptive ? 'guarded from prior run' : 'gated until acceptance returns');
     } else if (!auto && v.mode) {
       parts.push(`last measured as ${SPEC_LABEL[v.rung] || v.rung}`);
     }
-    return h('div', { class: 'dk-note dk-spec-live has-info', 'data-note': 'bistro.speculation-live' }, parts.join(' · '));
+    const liveNote = chosen.reason || v.reason || '';
+    return h('div', { class: 'dk-note dk-spec-live has-info', 'data-note': 'bistro.speculation-live',
+      ...(liveNote ? { 'data-note-live': liveNote } : {}) }, parts.join(' · '));
   }
 
   function liveExecution() {

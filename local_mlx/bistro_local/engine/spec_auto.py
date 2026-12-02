@@ -114,11 +114,29 @@ def _entry(repo, revision, runtime, **values) -> dict:
     return _put(repo, revision, runtime, lambda row: dict(row, **values))
 
 
+def remote_scope(gpu_name: str = "") -> str:
+    """Stable machine scope for a remote CUDA GPU class (shared across cold sessions on the same GPU)."""
+    raw = " ".join(str(gpu_name or "").split()).strip()
+    if not raw:
+        return "cuda:remote"
+    low = raw.lower()
+    for token, canonical in (
+        ("h100", "NVIDIA H100"),
+        ("a100", "NVIDIA A100"),
+        ("rtx pro 6000", "NVIDIA RTX PRO 6000"),
+        ("l4", "NVIDIA L4"),
+        ("t4", "Tesla T4"),
+    ):
+        if token in low:
+            return f"cuda:{canonical}"
+    return f"cuda:{raw}"
+
+
 def record_choice(repo, revision, runtime, *, rung, mode, reason="", best="", candidates=(), pending="",
-                  explicit=False) -> dict:
+                  explicit=False, scope: str = "") -> dict:
     """Remember what an `auto` load resolved to (never a person's pinned mode)."""
     if explicit:
-        return get(repo, revision, runtime)
+        return get(repo, revision, runtime, scope=scope)
 
     def row(r):
         out = dict(r, rung=rung, mode=mode, reason=reason, at=time.time())
@@ -128,15 +146,15 @@ def record_choice(repo, revision, runtime, *, rung, mode, reason="", best="", ca
             out["candidates"] = list(candidates)
         out["pending"] = pending or ""
         return out
-    return _put(repo, revision, runtime, row)
+    return _put(repo, revision, runtime, row, scope=scope)
 
 
-def status(repo: str, backend: str = "", revision: str = "") -> dict:
+def status(repo: str, backend: str = "", revision: str = "", *, scope: str = "") -> dict:
     """The deck's readout: what auto chose, what it measured, and why it stepped down."""
     runtime = _runtime_name(backend)
-    row = get(repo, revision, runtime) if repo else {}
+    row = get(repo, revision, runtime, scope=scope) if repo else {}
     return {
-        "machine": machine(), "runtime": runtime, "repo": repo,
+        "machine": scope or machine(), "runtime": runtime, "repo": repo,
         "rung": row.get("rung") or "", "mode": row.get("mode") or "",
         "label": LABELS.get(row.get("rung") or "", ""),
         "best": row.get("best") or "", "reason": row.get("reason") or "",
@@ -146,6 +164,7 @@ def status(repo: str, backend: str = "", revision: str = "") -> dict:
         "tokens": row.get("tokens", 0), "drafted": row.get("drafted", 0),
         "accepted": row.get("accepted", 0), "losses": row.get("losses", 0),
         "lost": list(row.get("lost") or []), "at": row.get("at"),
+        "workloads": dict(row.get("workloads") or {}),
         "history": list(row.get("history") or [])[-6:],
     }
 
@@ -169,6 +188,8 @@ def kv_quantized(kv: dict, tokens: int = 0, context: int = 0) -> bool:
 
 def _runtime_name(backend: str) -> str:
     b = str(backend or "").lower()
+    if b.startswith("vllm"):
+        return "vllm-cuda"
     if b.startswith("mlx"):
         return "mlx"
     if b.startswith("llama") or b == "gguf":
@@ -983,3 +1004,231 @@ def observe_plain(kind: str, repo: str, revision: str, *, tok_s: float, tokens: 
 def plain_rate(kind: str, repo: str, revision: str = "") -> float | None:
     value = get(repo, revision, _runtime_name(kind)).get("plain_tok_s")
     return float(value) if value else None
+
+
+# ── remote vLLM adaptive speculation ──────────────────────────────────────────────────────────────────────────
+
+def _remote_workload(prompt_tokens: int, acceptance: float | None, drafted: int) -> str:
+    if drafted >= 8 and acceptance is not None and acceptance >= 0.40:
+        return "repetitive"
+    return "long" if int(prompt_tokens or 0) >= 512 else "short"
+
+
+def _remote_lookup_won(entry: dict) -> bool:
+    """True when some workload measured lookup faster than plain decoding by more than 2%."""
+    plain_all = float(entry.get("plain_tok_s") or 0)
+    for wb in (entry.get("workloads") or {}).values():
+        base = float(wb.get("plain_tok_s") or plain_all or 0)
+        if base and wb.get("tok_s") and float(wb["tok_s"]) / base > 1.02:
+            return True
+    return False
+
+
+def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, mtp: bool = False) -> dict:
+    """Resolve the learned Automatic speculation policy for a remote vLLM GPU before engine start.
+
+    Applies persisted verdicts from `spec-verdicts.json` on cold sessions with zero warmup or tuning
+    before the first token.
+    """
+    scope = remote_scope(gpu_name)
+    entry = get(repo, revision or "", "vllm-cuda", scope=scope)
+    if not entry and revision:
+        # Also honor a repo-level verdict when a cold load has not resolved the commit SHA yet.
+        entry = get(repo, "", "vllm-cuda", scope=scope)
+    vetted = bool(entry.get("samples") or entry.get("lost") or entry.get("guard"))
+    candidates = ["mtp", "lookup", "off"] if mtp else ["lookup", "off"]
+    best = candidates[0]
+    lost = list(entry.get("lost") or [])
+    rung = entry.get("rung") if (vetted and entry.get("rung") in candidates) else best
+    if rung in lost:
+        rung = next((c for c in candidates if c not in lost), "off")
+    guard = bool(entry.get("guard")) and rung == "lookup"
+    min_n = 4 if guard else int(entry.get("min_n") or 3)
+    mode = "mtp" if rung == "mtp" else ("prompt lookup" if rung == "lookup" else "off")
+    if vetted and entry.get("reason"):
+        reason = str(entry["reason"])
+    elif guard:
+        reason = f"Automatic ({gpu_name or 'CUDA'}): prompt lookup on 4-gram matches, guarded by an earlier measured loss."
+    elif rung == "mtp":
+        reason = f"Automatic ({gpu_name or 'CUDA'}): checkpoint MTP head selected."
+    else:
+        reason = f"Automatic ({gpu_name or 'CUDA'}): prompt lookup (vLLM n-gram, 3-gram matches or longer)."
+    return {
+        "mode": "auto",
+        "resolved_mode": mode,
+        "rung": rung,
+        "best": best,
+        "candidates": candidates,
+        "tokens": max(1, min(8, int(tokens or 4))),
+        "min_n": min_n,
+        "max_n": 5,
+        "adaptive": False,
+        "guard": guard,
+        "learned": vetted,
+        "reason": reason,
+        "scope": scope,
+    }
+
+
+def observe_remote(repo: str, revision: str, gpu_name: str, spec: dict, *, tok_s: float, tokens: int,
+                   prompt_tokens: int = 0, drafted: int = 0, accepted: int = 0, drafts: int = 0,
+                   plain: bool = False) -> dict:
+    """Record one remote vLLM reply per workload and update the persistent verdict for that GPU class."""
+    if tokens < 4 or not tok_s or tok_s <= 0:
+        return {}
+    scope = remote_scope(gpu_name)
+    runtime = "vllm-cuda"
+    mode = str((spec or {}).get("mode") or "off").strip().lower()
+    rung = str((spec or {}).get("rung") or MODE_RUNG.get(mode, "lookup" if mode in ("adaptive lookup", "ngram") else "off"))
+    auto = bool((spec or {}).get("auto"))
+    acceptance = (accepted / drafted) if drafted > 0 else None
+    bucket = _remote_workload(prompt_tokens, acceptance, drafted)
+
+    if plain or mode == "off" or rung == "off":
+        def record_plain(r):
+            workloads = dict(r.get("workloads") or {})
+            wb = dict(workloads.get(bucket) or {})
+            wb["plain_tok_s"] = round(float(tok_s), 3)
+            wb["plain_samples"] = int(wb.get("plain_samples", 0)) + 1
+            workloads[bucket] = wb
+            return dict(
+                r,
+                plain_tok_s=round(float(tok_s), 3),
+                plain_tokens=int(r.get("plain_tokens", 0)) + int(tokens),
+                workloads=workloads,
+                at=time.time(),
+            )
+        entry = _put(repo, revision or "", runtime, record_plain, scope=scope)
+        if revision:
+            _put(repo, "", runtime, record_plain, scope=scope)
+        return {"changed": False, "entry": entry, "bucket": bucket}
+
+    def record_spec(r):
+        samples = int(r.get("samples", 0)) + 1
+        hist = list(r.get("history") or [])
+        hist.append({
+            "at": round(time.time(), 3),
+            "rung": rung,
+            "workload": bucket,
+            "prompt_tokens": int(prompt_tokens),
+            "tok_s": round(float(tok_s), 3),
+            "acceptance": None if acceptance is None else round(acceptance, 4),
+            "drafted": int(drafted),
+            "accepted": int(accepted),
+            "tokens": int(tokens),
+        })
+        workloads = dict(r.get("workloads") or {})
+        wb = dict(workloads.get(bucket) or {})
+        wb["samples"] = int(wb.get("samples", 0)) + 1
+        wb["tok_s"] = round(float(tok_s), 3)
+        wb["drafted"] = int(wb.get("drafted", 0)) + int(drafted)
+        wb["accepted"] = int(wb.get("accepted", 0)) + int(accepted)
+        if wb["drafted"] > 0:
+            wb["acceptance"] = round(wb["accepted"] / wb["drafted"], 4)
+        workloads[bucket] = wb
+        total_drafted = int(r.get("drafted", 0)) + int(drafted)
+        total_accepted = int(r.get("accepted", 0)) + int(accepted)
+        out = dict(
+            r,
+            rung=rung,
+            mode=RUNG_MODE.get(rung, mode),
+            samples=samples,
+            tokens=int(r.get("tokens", 0)) + int(tokens),
+            drafted=total_drafted,
+            accepted=total_accepted,
+            drafts=int(r.get("drafts", 0)) + int(drafts),
+            tok_s=round(float(tok_s), 3),
+            workloads=workloads,
+            history=hist[-10:],
+            at=time.time(),
+        )
+        if acceptance is not None:
+            out["acceptance"] = round(acceptance, 4)
+        elif total_drafted > 0:
+            out["acceptance"] = round(total_accepted / total_drafted, 4)
+        out.setdefault("best", (spec or {}).get("best") or rung)
+        out.setdefault("candidates", list((spec or {}).get("candidates") or [rung, "off"]))
+        return out
+
+    entry = _put(repo, revision or "", runtime, record_spec, scope=scope)
+    if revision:
+        _put(repo, "", runtime, record_spec, scope=scope)
+    if not auto:
+        return {"changed": False, "entry": entry, "bucket": bucket}
+
+    wb = (entry.get("workloads") or {}).get(bucket) or {}
+    baseline = float(wb.get("plain_tok_s") or entry.get("plain_tok_s") or 0) or None
+    ratio = (float(tok_s) / baseline) if baseline else None
+    losses = int(entry.get("losses", 0))
+    wins = int(entry.get("wins", 0))
+    if ratio is not None and tokens >= 24:
+        losses = losses + 1 if ratio < 0.97 else 0
+        wins = wins + 1 if ratio > 1.02 else 0
+    starved = drafted >= 16 and acceptance is not None and acceptance < 0.10
+    guard = bool(entry.get("guard"))
+    changed = False
+    reason = str(entry.get("reason") or "")
+    lost = list(entry.get("lost") or [])
+    new_rung = rung
+
+    if rung == "lookup":
+        if bucket == "repetitive" and acceptance is not None and acceptance >= 0.40:
+            # A high-acceptance workload shows lookup paying; keep it.
+            reason = (f"Automatic ({gpu_name or 'CUDA'}): prompt lookup accepted {acceptance:.0%} "
+                      f"at {tok_s:.1f} tok/s on repetitive text"
+                      + (f" ({ratio:.2f}× plain)" if ratio else "") + ".")
+        elif guard and losses >= 2 and not _remote_lookup_won(entry):
+            # Already on 4-gram matches and still measurably slower than plain, with no workload where
+            # lookup won: speculation is off for this model on this GPU class until conditions change.
+            if "lookup" not in lost:
+                lost.append("lookup")
+            new_rung = "off"
+            changed = True
+            reason = (f"Automatic ({gpu_name or 'CUDA'}): stepped down from prompt lookup to plain decoding"
+                      + (f" ({ratio:.2f}× plain on {bucket} prompts" if ratio else " (")
+                      + ", and no prompt where lookup won).")
+        elif starved or (ratio is not None and tokens >= 24 and ratio < 0.97):
+            if not guard:
+                changed = True
+            guard = True
+            reason = (f"Automatic ({gpu_name or 'CUDA'}): prompt lookup limited to 4-gram matches"
+                      + (f" ({ratio:.2f}× plain on {bucket} prompt)" if ratio else f" ({acceptance:.0%} accepted on {bucket} prompt)")
+                      + "; repetitive text still matches.")
+        elif not reason:
+            reason = (f"Automatic ({gpu_name or 'CUDA'}): prompt lookup running at {tok_s:.1f} tok/s"
+                      + (f" ({acceptance:.0%} accepted)" if acceptance is not None else " (0 spurious drafts)") + ".")
+    elif losses >= 2 or starved:
+        if rung not in lost:
+            lost.append(rung)
+        new_rung = "lookup"
+        changed = True
+        reason = (f"Automatic ({gpu_name or 'CUDA'}): stepped down from {LABELS.get(rung, rung)} to prompt lookup"
+                  + (f" ({ratio:.2f}× plain)" if ratio else "")
+                  + (f", acceptance {acceptance:.0%}" if acceptance is not None else "") + ".")
+
+    def finalize_row(r):
+        return dict(
+            r,
+            rung=new_rung,
+            mode=RUNG_MODE.get(new_rung, mode),
+            losses=0 if changed else losses,
+            wins=wins,
+            guard=guard,
+            min_n=4 if guard else int(r.get("min_n") or 3),
+            lost=lost,
+            reason=reason,
+            at=time.time(),
+        )
+
+    updated = _put(repo, revision or "", runtime, finalize_row, scope=scope)
+    if revision:
+        _put(repo, "", runtime, finalize_row, scope=scope)
+    return {
+        "changed": changed,
+        "entry": updated,
+        "rung": new_rung,
+        "mode": updated.get("mode"),
+        "guard": guard,
+        "reason": reason,
+        "bucket": bucket,
+    }

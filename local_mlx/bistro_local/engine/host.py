@@ -404,22 +404,41 @@ def generation_fields(repo="", backend="auto"):
 def spec_status(repo="", backend="auto", revision=""):
     """The automatic speculation verdict for this model on this machine, and its measured acceptance."""
     from . import spec_auto, state
+    from .. import compute_remote
 
     live = read()
     runtime = backend
+    scope = ""
     if backend in ("", "auto") and live.get("repo") == repo:
         runtime = live.get("backend") or "mlx"
-    if backend in ("", "auto") and not live.get("loaded"):
+    if str(runtime).startswith("remote:"):
+        sid = str(runtime).removeprefix("remote:")
+        gpu_name = ""
+        if live.get("repo") == repo and (live.get("remote") or {}).get("session_id") == sid:
+            gpu_name = str((live.get("remote") or {}).get("device") or "")
+        if not gpu_name:
+            try:
+                sess = compute_remote._get(sid)
+                gpu_name = str((sess.get("hardware") or {}).get("gpu") or sess.get("name") or "")
+            except (ValueError, KeyError):
+                gpu_name = ""
+        scope = spec_auto.remote_scope(gpu_name)
+        runtime = "vllm-cuda"
+    elif backend in ("", "auto") and not live.get("loaded"):
         # before a load, show the verdict this repository already earned on any runtime of this machine
         for candidate in ("mlx", "torch", "llama.cpp"):
             if spec_auto.get(repo, revision or "", candidate):
                 runtime = candidate
                 break
-    row = spec_auto.status(repo, runtime, revision or "")
+    row = spec_auto.status(repo, runtime, revision or "", scope=scope)
+    if not row.get("samples") and revision and scope:
+        fallback = spec_auto.status(repo, runtime, "", scope=scope)
+        if fallback.get("samples") or fallback.get("rung"):
+            row = fallback
     chosen = ((live.get("execution") or {}).get("speculative") or {}) if live.get("repo") == repo else {}
     if chosen:
         row["chosen"] = {key: chosen.get(key) for key in
-                         ("mode", "rung", "repo", "tokens", "auto", "reason", "guard", "pending", "candidates")}
+                         ("mode", "rung", "repo", "tokens", "auto", "adaptive", "learned", "reason", "guard", "pending", "candidates")}
     return row
 
 

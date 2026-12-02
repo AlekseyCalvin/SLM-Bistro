@@ -43,11 +43,42 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
             try:
                 for event, value in bundle.transport.request("generate",
                         dict(messages=inline_local_media(messages), tools=tools or [], settings=asdict(settings)), stop):
-                    if event == "stats" and (measurement := (value.get("runtime") or {}).get("compile_measurement")):
-                        from . import state
+                    if event == "stats":
+                        if measurement := (value.get("runtime") or {}).get("compile_measurement"):
+                            from . import state
 
-                        bundle.receipt["execution"]["compile_measurement"] = measurement
-                        state.write(bundle.receipt)
+                            bundle.receipt["execution"]["compile_measurement"] = measurement
+                            state.write(bundle.receipt)
+                        if (bundle.receipt.get("remote") or {}).get("backend") == "vllm-cuda":
+                            from . import spec_auto, state
+
+                            spec_info = value.get("speculative") or {}
+                            exec_spec = dict((bundle.receipt.get("execution") or {}).get("speculative") or {})
+                            rev = str((bundle.receipt.get("spec") or {}).get("revision") or "")
+                            gpu_dev = str((bundle.receipt.get("remote") or {}).get("device") or bundle.runtime or "")
+                            obs = spec_auto.observe_remote(
+                                bundle.repo_id, rev, gpu_dev, exec_spec,
+                                tok_s=float(value.get("tps") or 0.0),
+                                tokens=int(value.get("completion_tokens") or 0),
+                                prompt_tokens=int(value.get("prompt_tokens") or 0),
+                                drafted=int(spec_info.get("drafted") or 0),
+                                accepted=int(spec_info.get("accepted") or 0),
+                                drafts=int(spec_info.get("drafts") or 0),
+                                plain=str(exec_spec.get("mode") or "off").lower() == "off",
+                            )
+                            if obs and obs.get("entry"):
+                                updated_spec = dict(exec_spec)
+                                if obs.get("reason"):
+                                    updated_spec["reason"] = obs["reason"]
+                                if "guard" in obs:
+                                    updated_spec["guard"] = bool(obs["guard"])
+                                if obs.get("changed") and obs.get("rung"):
+                                    updated_spec["rung"] = obs["rung"]
+                                    updated_spec["mode"] = obs.get("mode") or updated_spec.get("mode")
+                                if updated_spec != exec_spec:
+                                    bundle.receipt.setdefault("execution", {})["speculative"] = updated_spec
+                                    bundle.receipt.setdefault("effective", {})["speculative"] = updated_spec
+                                    state.write(bundle.receipt)
                     if event == "done":
                         value = serve.GenOut(**value)
                     if event != "end":
