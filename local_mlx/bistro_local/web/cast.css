@@ -68,3 +68,5 @@ html.nx-still .gl.orn-turn, html.nx-still #telem .tl-act.busy::before { animatio
 .a-chart svg .a-river.live { animation-name: a-river-drift; animation-timing-function: linear; animation-iteration-count: infinite; }
 html.nx-calm .a-chart svg .a-river.live, html.nx-still .a-chart svg .a-river.live { animation: none; }
 @media (prefers-reduced-motion: reduce) { .a-chart svg .a-river.live { animation: none; } }
+/* the automatic-speculation readout carries method, acceptance and speed together: let it wrap instead of clipping */
+.dk-note.dk-spec-live { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.35; }
