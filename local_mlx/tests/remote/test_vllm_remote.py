@@ -26,6 +26,12 @@ LOOP = {"architectures": ["SenseNovaLoopForConditionalGeneration"],
 
 
 class VllmPolicyTests(unittest.TestCase):
+    def setUp(self):
+        # Engine options install suffix decoding or the KV800 plugin on the worker; unit tests never install.
+        self.suffix_patch = patch.object(v, "_ensure_suffix_decoding", return_value="present")
+        self.suffix_patch.start()
+        self.addCleanup(patch.stopall)
+
     def test_capability_uses_real_fp8_only_from_ada(self):
         spec = LoadSpec("fixture/model", backend="torch-cuda")
         t4 = v.engine_options(spec, ORNITH, (7, 5))
@@ -188,6 +194,7 @@ class VllmPolicyTests(unittest.TestCase):
 
     def test_suffix_decoding_installs_the_published_wheel_for_this_python(self):
         import types
+        self.suffix_patch.stop()
         tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
         installed = []
 
@@ -216,6 +223,13 @@ class VllmPolicyTests(unittest.TestCase):
         self.assertTrue(opts["enforce_eager"])
         self.assertFalse(opts["enable_prefix_caching"])
         self.assertEqual(opts["compilation_config"]["cudagraph_mode"], "NONE")
+        # With the full cache the plugin's LFM3 model still keeps conv state only without prefix caching, and
+        # it runs no speculative decoding; graphs stay on.
+        full = v.engine_options(LoadSpec("LiquidAI/LFM3-1.7B", backend="torch-cuda",
+                                         speculative={"mode": "prompt lookup"}), lfm3, (7, 5))
+        self.assertFalse(full["enable_prefix_caching"])
+        self.assertNotIn("speculative_config", full)
+        self.assertNotEqual(full["compilation_config"]["cudagraph_mode"], "NONE")
         with self.assertRaises(v.Unsupported):
             v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", kv={"format": "lfm3-kv800"}),
                              {"architectures": ["Qwen3ForCausalLM"]}, (8, 9))
@@ -333,23 +347,35 @@ class VllmPolicyTests(unittest.TestCase):
         draft = "z-lab/Qwen3-8B-DFlash-b16"
         with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "SETTINGS_DIR", Path(tmp)):
             t4 = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "Tesla T4", dflash=draft)
-            self.assertEqual(t4["resolved_mode"], "prompt lookup")
+            self.assertEqual((t4["resolved_mode"], t4["candidates"]), ("suffix", ["suffix", "lookup", "off"]))
             l4 = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", dflash=draft)
             self.assertEqual((l4["resolved_mode"], l4["repo"], l4["tokens"]), ("dflash", draft, 15))
-            self.assertEqual(l4["candidates"], ["dflash", "lookup", "off"])
+            self.assertEqual(l4["candidates"], ["dflash", "suffix", "lookup", "off"])
             opts = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", speculative=l4), {}, (8, 9))
             self.assertEqual(opts["speculative_config"],
                              {"method": "dflash", "model": draft, "num_speculative_tokens": 15})
             spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", {"mode": "off"},
                                      tok_s=47.0, tokens=120, prompt_tokens=40, plain=True)
-            ran = {"mode": "dflash", "rung": "dflash", "auto": True}
+            ran = {"mode": "dflash", "rung": "dflash", "auto": True, "candidates": l4["candidates"]}
             for _ in range(2):
                 obs = spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", ran,
                                                tok_s=30.0, tokens=120, prompt_tokens=40, drafted=150, accepted=20)
-            self.assertEqual(obs["rung"], "lookup")
+            self.assertEqual(obs["rung"], "suffix")
             again = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", dflash=draft)
-            self.assertEqual(again["resolved_mode"], "prompt lookup")
-            self.assertIn("stepped down from DFlash", again["reason"])
+            self.assertEqual(again["resolved_mode"], "suffix")
+            self.assertIn("stepped down from DFlash to suffix decoding", again["reason"])
+            # Suffix runs with full graphs on Triton attention, so steps that draft nothing stay on a graph.
+            suffix_opts = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda", speculative=again),
+                                           {"quantization_config": {"quant_method": "awq"}}, (8, 9))
+            self.assertEqual(suffix_opts["speculative_config"], {"method": "suffix", "num_speculative_tokens": 16})
+            self.assertEqual(suffix_opts["attention_backend"], "TRITON_ATTN")
+            self.assertEqual(suffix_opts["compilation_config"]["cudagraph_mode"], "FULL")
+            # Two measured losses step suffix down to lookup.
+            ran = {"mode": "suffix", "rung": "suffix", "auto": True, "candidates": again["candidates"]}
+            for _ in range(2):
+                obs = spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", ran,
+                                               tok_s=30.0, tokens=120, prompt_tokens=40, drafted=40, accepted=4)
+            self.assertEqual(obs["rung"], "lookup")
 
     def test_launch_plan_l4_fp8_weight_projection_and_gpu_detection(self):
         from bistro_local.engine import launch_plan as lp

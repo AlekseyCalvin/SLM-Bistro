@@ -338,6 +338,7 @@ def options(repo="", backend="auto"):
               *([choice("mtp", "Checkpoint MTP")]
                 if model.get("mtp") and (llama or mlx_text or str(effective).startswith("torch")) else []),
               *([choice("eagle", "EAGLE")] if effective == "torch-cuda" else []),
+              *([choice("suffix", "Suffix decoding")] if remote and effective == "torch-cuda" else []),
               *([choice("self · early exit", "Self · early exit")]
                 if (mlx_text and model.get("recurrent_loop_spec")) or str(effective).startswith("torch") else []),
               *([choice("self · layer skip", "Self · layer skip"),

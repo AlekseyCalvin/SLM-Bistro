@@ -156,10 +156,30 @@ The custom proposer halves every rate. Its cause is not yet known. Automatic the
 - The no-corpus row is the fair comparison with n-gram lookup, and it halves the plain rate even though suffix drafts rarely. The pattern matches the `custom_class` row above (21.0 / 64.3 / 19.8). Both proposers draft a variable number of tokens, often none. Under `FULL_DECODE_ONLY`, vLLM's FLASH_ATTN builder replays a full graph only for uniform steps of 1+K tokens per request, so a step with no draft runs eager. On the T4 the same code path already switches to `FULL` graphs, because FATuring and Triton attention support graphs at any shape (`vllm_remote.engine_options`). It does not do so on FLASH_ATTN.
 - Test under way (`graphs_loop.sh`, `--vary`): Off, lookup, suffix with corpus and suffix without corpus, each on FLASH_ATTN and on Triton attention with `FULL` graphs. If Triton with full graphs restores the plain rate on zero-draft steps, the fix is to use it (or capture `FULL` graphs some other way) whenever a variable-length proposer runs on sm80+. The `custom_class` mystery would then be the same fault.
 
+**Graphs and varied prompts on the L4** (13:33–13:52, Claude). Same L4 machine type, model and driver with `--vary`: the warm-up and each timed run use a different wording of the prompt, so the corpus can't replay an identical greedy reply. Median tok/s of 2 warm runs. Receipt: `scratchpad/runs/spec-suffix-graphs-L4.json`.
+
+| Arm | Attention, graphs | Prose | Repeat edit | 1.8K-token prompt |
+| --- | --- | ---: | ---: | ---: |
+| Off | FLASH_ATTN, decode-only | 47.5 | 47.4 | 45.5 |
+| Off | Triton, decode-only | 48.1 | 47.8 | 45.9 |
+| n-gram lookup | FLASH_ATTN, decode-only | 50.6 | 113.5 | 43.6 |
+| n-gram lookup | Triton, full | 49.2 | 113.2 | 45.0 |
+| Suffix, 16, corpus | FLASH_ATTN, decode-only | 26.8 | 84.5 | 24.0 |
+| Suffix, 16, corpus | Triton, full | 48.1 | 163.0 | 43.7 |
+| Suffix, 16, no corpus | Triton, full | 44.9 | 132.8 | 39.3 |
+
+- The graph hypothesis holds. With Triton attention and `FULL` graphs, suffix decoding runs level with Off on prose, 3.4× Off on the repeated edit and 1.44× n-gram lookup there, and 5% under Off after the long prompt. On FLASH_ATTN with decode-only graphs it ran about half as fast on prose and the long prompt, because its zero-draft steps run eager. Plain decoding is level on both backends (48.1 vs 47.5 prose).
+- With reworded prompts the corpus of earlier replies still helps: 163.0 vs 132.8 on the edit, 48.1 vs 44.9 on prose. That is the intended use (agent loops and repeated work), now measured without identical replays.
+- Changed (`vllm_remote.engine_options`): a variable-length proposer (suffix, n-gram, `custom_class`) on sm80+ with CUDA graphs on Automatic and attention on Automatic or Triton now gets `TRITON_ATTN` and `FULL` graphs. The T4 already ran full graphs on FATuring. An explicit FLASH_ATTN choice is left as chosen.
+- Changed (`spec_auto.resolve_remote`): Automatic on vLLM now tries DFlash (where a registered draft and a FlashAttention-capable GPU exist), then suffix decoding, then n-gram lookup, then Off. Two measured losses step a rung down to the next untried candidate, not straight to lookup. The setup deck offers "Suffix decoding" explicitly on a Compute GPU, with its hover note.
+- Not measured yet: suffix decoding on the T4 (FATuring, full graphs). Automatic picks it there by design, from the L4 figures and the shared graph behaviour, and the learner steps it down after two measured losses. A T4 run is queued behind the one-machine account limit.
+
+**LFM3 on vLLM** (13:45–13:58, Claude). The first T4 attempt with the plugin's LFM3 model failed at engine start: `Lfm3ShortConv supports mamba_cache_mode 'none' only, got 'align'`. vLLM switches hybrid models to `align` when prefix caching is on, and the vendored model (`lfm3_kv800/vllm_model.py`) keeps its short-convolution state only without prefix caching and runs no speculative decoding. `engine_options` now turns both off for `Lfm3ForCausalLM`, with graphs left on for the full-cache arm. The KV800 loop retries with this fix.
+
 **Open:**
 
-- Suffix decoding with full graphs and varied prompts, then Automatic's choice.
-- Why `custom_class` costs about 26 ms per step (probably the zero-draft graph miss described under the L4 suffix table).
+- Suffix decoding on the T4.
+- Why `custom_class` costs about 26 ms per step. It is probably the same zero-draft graph miss, now avoided by the Triton switch; re-measure it there before promoting it.
 - The L4 FP8 weights + FP8 KV arm against FP16 KV and AWQ.
 
 ## Several Colab machines at once (Claude, 2026-12-02)

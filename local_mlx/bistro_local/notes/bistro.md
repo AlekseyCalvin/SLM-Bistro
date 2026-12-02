@@ -351,7 +351,7 @@ Typical: Start with Automatic. Four proposed tokens is this deck’s starting po
 
 #### auto
 
-Choose among DFlash, checkpoint MTP, a matched drafter, self-speculation and prompt lookup using the model’s capabilities and measured replies.
+Choose among DFlash, checkpoint MTP, a matched drafter, self-speculation, suffix decoding and prompt lookup using the model’s capabilities and measured replies.
 
 On MLX, Automatic starts with DFlash for a checkpoint that has a registered draft. The draft reads intermediate features from the target and proposes up to 15 more tokens beside the current one. The target checks the block in one pass. At temperature zero it checks token identity. With sampling it accepts a proposed token $d$ with probability $\min(1,p(d)/q(d))$, where $p$ is the target’s sampling distribution and $q$ is the draft’s. After rejection it draws from the positive part of $p-q$. Temperature, sampling filters and the selected compatible KV format still apply.
 
@@ -359,8 +359,8 @@ The DFlash MLX project reports 53.80 → 182.87 tok/s for Qwen3.5-4B and 30.95 �
 
 While the draft downloads, the next available method can answer immediately. Use Off during a comparison with the same model, prompt, sampler and cache.
 
-On a Colab or other CUDA machine served by vLLM, Automatic also leads with the registered DFlash draft, through vLLM's own `dflash` method with a 15-token block, on GPUs whose FlashAttention backend the draft's block attention needs: the L4, A100, H100 and G4. The DFlash authors report up to 6.17× lossless for `Qwen/Qwen3-8B` with thinking off, about 2.5× faster than EAGLE-3. Their draft was trained against the unquantized model, so a pre-quantized target such as an AWQ build may accept fewer tokens. On a T4, and for models with no registered draft, Automatic starts with vLLM's n-gram lookup on 3-token matches. On one Colab T4 (`Qwen/Qwen3-8B-AWQ`, greedy, thinking off, 2026-12-02) that lookup ran a repeated code edit at 94.0 tok/s against 40.0 for Off, left original prose flat (39.6 vs 40.9) and lost some rate after a 1,800-token prompt (26.6 vs 33.0). The same learner steps any method down after two measured losses on that GPU class.
-Source: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Qwen3-8B DFlash draft and vLLM recipe](https://huggingface.co/z-lab/Qwen3-8B-DFlash-b16) · [Speculative decoding](https://arxiv.org/abs/2211.17192)
+On a Colab or other CUDA machine served by vLLM, Automatic also leads with the registered DFlash draft, through vLLM's own `dflash` method with a 15-token block, on GPUs whose FlashAttention backend the draft's block attention needs: the L4, A100, H100 and G4. The DFlash authors report up to 6.17× lossless for `Qwen/Qwen3-8B` with thinking off, about 2.5× faster than EAGLE-3. Their draft was trained against the unquantized model, so a pre-quantized target such as an AWQ build may accept fewer tokens. On a T4, and for models with no registered draft, Automatic starts with suffix decoding and steps down to vLLM's n-gram lookup, then Off. Suffix decoding matches the reply so far against suffix trees built from the prompt and from earlier replies, and drafts as many tokens as the match predicts, often none. On one Colab L4 (`Qwen/Qwen3-8B-AWQ`, greedy, thinking off, a different prompt wording each run, 2026-12-02) it ran a repeated code edit at 163.0 tok/s against 47.8 for Off and 113.2 for lookup, kept original prose level (48.1 vs 48.1) and gave up a little after a 1,800-token prompt (43.7 vs 45.9). Bistro runs it with Triton attention and full CUDA graphs, because with FlashAttention the steps that draft nothing fell off the decode graphs and the same runs dropped to 26.8, 84.5 and 24.0. Earlier, on one Colab T4, n-gram lookup ran the code edit at 94.0 tok/s against 40.0 for Off. The same learner steps any method down after two measured losses on that GPU class.
+Source: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Qwen3-8B DFlash draft and vLLM recipe](https://huggingface.co/z-lab/Qwen3-8B-DFlash-b16) · [Speculative decoding](https://arxiv.org/abs/2211.17192) · [SuffixDecoding](https://arxiv.org/abs/2411.04975) · [vLLM suffix decoding](https://docs.vllm.ai/en/stable/features/speculative_decoding/suffix/)
 
 #### off
 
@@ -373,6 +373,15 @@ Use Off to establish the target’s decode rate, to avoid extra draft memory, or
 Propose a continuation by finding a repeated token sequence in the prompt or reply.
 
 An n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. On a Colab T4 (15 GB, vLLM, `Qwen/Qwen3-8B-AWQ`, FP16 KV, FATuring, decode graphs, batch 8, greedy, thinking off), four-token lookup versus Off lifted a 175-token verbatim config edit (112 output tokens) from 36.1 to 133.1 tok/s at the same 0.14 s TTFT, kept a 59-token original prose reply nearly flat (36.3 vs 36.8 tok/s), and traded some decode rate on a 64-token summary after a 1,828-token prompt (24.8 vs 29.2 tok/s; TTFT 2.76 vs 2.80 s) when little text repeated. The greedy outputs matched.
+
+#### suffix
+
+Draft from suffix trees of the prompt and of earlier replies on the same machine (Snowflake Arctic Inference, through vLLM).
+
+Each step looks up the longest match between the end of the reply and text the trees have seen, and proposes the continuation that followed it, up to the Draft tokens ceiling (16 by default, 32 at most). Where nothing matches, it proposes nothing and the step costs what plain decoding costs. It pays most on agent loops, code edits, structured output and anything that repeats earlier text; original prose runs about level. Earlier replies count too: with a reworded version of the same requests, keeping them lifted that L4 run from 132.8 to 163.0 tok/s on the code edit and from 44.9 to 48.1 on prose.
+
+On one Colab L4 (`Qwen/Qwen3-8B-AWQ`, greedy, 2026-12-02) it ran a repeated code edit at 163.0 tok/s against 47.8 for Off and 113.2 for prompt lookup. Bistro pairs it with Triton attention and full CUDA graphs on the L4, A100, H100 and G4, and FATuring on the T4, so steps that draft nothing stay on a graph. Compute GPU only.
+Source: [SuffixDecoding](https://arxiv.org/abs/2411.04975) · [vLLM suffix decoding](https://docs.vllm.ai/en/stable/features/speculative_decoding/suffix/)
 
 #### draft model
 

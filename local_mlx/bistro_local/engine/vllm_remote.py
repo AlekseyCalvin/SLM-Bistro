@@ -114,6 +114,8 @@ def _resolve_speculative(spec, config, loop, study):
         resolved = str(raw.get("resolved_mode") or "").strip().lower()
         if resolved == "off":
             return None
+        if resolved == "suffix":
+            return {"method": "suffix", "num_speculative_tokens": max(1, min(32, int(raw.get("tokens") or 16)))}
         if resolved == "dflash" and repo:
             return {"method": "dflash", "model": repo, "num_speculative_tokens": max(1, min(15, int(raw.get("tokens") or 15)))}
         if mtp_n > 0 and resolved != "prompt lookup":
@@ -235,6 +237,12 @@ def engine_options(spec, config, capability, *, study=None):
     if study.get("trace"):
         options["enable_trace_replay"] = True
     spec_cfg = _resolve_speculative(spec, config, loop, study)
+    if KV800_ARCH in arch:
+        # The pinned vLLM has no LFM3 model, so the lfm3-kv800 plugin's own serves it. Its short-convolution layers
+        # keep state only with mamba_cache_mode "none", which means no prefix caching, and it runs no speculative
+        # decoding (lfm3_kv800/vllm_model.py, Lfm3ShortConv); prefix caching gave "got 'align'" on a T4 (2026-12-02).
+        options["enable_prefix_caching"] = False
+        spec_cfg = None
     if spec_cfg and spec_cfg.get("method") == "suffix":
         global _SUFFIX_ORIGIN
         _SUFFIX_ORIGIN = _ensure_suffix_decoding()
@@ -248,6 +256,13 @@ def engine_options(spec, config, capability, *, study=None):
         # CompletionOutput.spec_decode_metrics on finish for each single-sequence request.
         options["per_request_spec_decode_metrics"] = "summary"
     variable_spec = bool(spec_cfg and spec_cfg.get("method") in ("custom_class", "ngram", "suffix"))
+    if (variable_spec and cuda_graphs == "auto" and capability >= (8, 0) and "attention_backend" not in options
+            and spec.attention in ("auto", "triton")):
+        # FLASH_ATTN replays full decode graphs only for uniform steps of 1+K tokens, so a step where a variable-length
+        # proposer drafts nothing runs eager. Triton attention captures FULL graphs at every shape. On a Colab L4
+        # (Qwen3-8B-AWQ, 2026-12-02) suffix decoding went from 26.8 / 84.5 / 24.0 to 48.1 / 163.0 / 43.7 tok/s,
+        # and plain decoding ran level (48.1 / 47.8 / 45.9 on Triton, 47.5 / 47.4 / 45.5 on FLASH_ATTN).
+        options["attention_backend"] = "TRITON_ATTN"
     if study.get("minimal_graphs"):
         _decode_graph_sizes(options, (1, options["max_num_seqs"]), variable=variable_spec)
     elif spec_cfg and cuda_graphs != "off" and not study.get("eager"):
@@ -1302,7 +1317,9 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         from lfm3_kv800.plugin import register
         register()  # this process too, so the frontend resolves the architecture
         _write(out, "activity", {"text": f"LFM3 vLLM model from the lfm3-kv800 plugin ({kv800_origin})"
-                                         + (" with the KV800 cache" if kv800 else ""), "stage": "setup"})
+                                         + (" with the KV800 cache" if kv800 else "")
+                                         + "; it runs without prefix caching or speculative decoding",
+                                 "stage": "setup"})
     else:
         os.environ.pop("LFM3_KV800", None)
     if study.get("audit"):
@@ -1416,7 +1433,7 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
     kernel_routes = options.get("kernel_config", {}).get("linear_backend_per_quant", {})
     quant = options.get("quantization") or config.model_config.quantization or "none"
     spec_method = spec_opt.get("method", "")
-    spec_rung = {"mtp": "mtp", "ngram": "lookup", "suffix": "lookup", "custom_class": "lookup",
+    spec_rung = {"mtp": "mtp", "ngram": "lookup", "suffix": "suffix", "custom_class": "lookup",
                  "eagle": "drafter", "eagle3": "drafter", "draft_model": "drafter", "dflash": "dflash"}.get(spec_method, "off")
     raw_spec = spec.speculative or {}
     spec_auto_on = str(raw_spec.get("mode") or "").strip().lower() == "auto"

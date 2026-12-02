@@ -696,7 +696,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       bounds.length ? h('details', {}, h('summary', info('performance'), 'Checkpoint estimates'), ...bounds) : null);
   }
 
-  const SPEC_LABEL = { dflash: 'DFlash', mtp: 'checkpoint MTP', drafter: 'draft model', self: 'self-speculation', lookup: 'prompt lookup', off: 'off' };
+  const SPEC_LABEL = { dflash: 'DFlash', mtp: 'checkpoint MTP', drafter: 'draft model', self: 'self-speculation', suffix: 'suffix decoding', lookup: 'prompt lookup', off: 'off' };
   const SPEC_PIN = { 'mtp': 'mtp', 'draft model': 'drafter', 'block drafter': 'drafter', 'eagle': 'drafter',
     'self · early exit': 'self', 'self · layer skip': 'self', 'prompt lookup': 'lookup' };
   function dflashStatus(chosen) {

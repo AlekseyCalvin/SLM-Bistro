@@ -30,7 +30,7 @@ from typing import Any
 
 from .. import paths, statefiles
 
-RUNGS = ("dflash", "mtp", "drafter", "self", "lookup", "off")
+RUNGS = ("dflash", "mtp", "drafter", "self", "suffix", "lookup", "off")
 AUTO = "auto"
 
 LABELS = {
@@ -38,6 +38,7 @@ LABELS = {
     "mtp": "checkpoint MTP",
     "drafter": "draft model",
     "self": "self-speculation",
+    "suffix": "suffix decoding",
     "lookup": "prompt lookup",
     "off": "off",
 }
@@ -48,11 +49,13 @@ MODE_RUNG = {
     "block drafter": "drafter",
     "self · early exit": "self",
     "self · layer skip": "self",
+    "suffix": "suffix",
+    "suffix decoding": "suffix",
     "prompt lookup": "lookup",
     "off": "off",
 }
 RUNG_MODE = {"dflash": "dflash", "mtp": "mtp", "drafter": "draft model", "self": "self · early exit",
-             "lookup": "prompt lookup", "off": "off"}
+             "suffix": "suffix", "lookup": "prompt lookup", "off": "off"}
 
 # Draft models whose text law matches a local target's exactly (same family,
 # same vocabulary). `mlx_lm.speculative_generate_step` reuses the target's ids,
@@ -1048,7 +1051,10 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         # Also honor a repo-level verdict when a cold load has not resolved the commit SHA yet.
         entry = get(repo, "", "vllm-cuda", scope=scope)
     vetted = bool(entry.get("samples") or entry.get("lost") or entry.get("guard"))
-    candidates = ["mtp", "lookup", "off"] if mtp else ["lookup", "off"]
+    # Suffix decoding (Arctic Inference) drafts only where its suffix tree predicts a continuation. On a Colab L4
+    # (Qwen3-8B-AWQ, varied prompts, full CUDA graphs, 2026-12-02) it ran 48.1 / 163.0 / 43.7 tok/s on prose, a
+    # repeated edit and a 1.8K-token prompt, against 49.2 / 113.2 / 45.0 for n-gram lookup and 48.1 / 47.8 / 45.9 off.
+    candidates = (["mtp"] if mtp else []) + ["suffix", "lookup", "off"]
     if dflash and _flash_attn_gpu(gpu_name):
         candidates.insert(0, "dflash")
     best = candidates[0]
@@ -1058,11 +1064,13 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         rung = next((c for c in candidates if c not in lost), "off")
     guard = bool(entry.get("guard")) and rung == "lookup"
     min_n = 4 if guard else int(entry.get("min_n") or 3)
-    mode = {"dflash": "dflash", "mtp": "mtp", "lookup": "prompt lookup"}.get(rung, "off")
+    mode = {"dflash": "dflash", "mtp": "mtp", "suffix": "suffix", "lookup": "prompt lookup"}.get(rung, "off")
     if vetted and entry.get("reason") and entry.get("rung") == rung:
         reason = str(entry["reason"])
     elif rung == "dflash":
         reason = f"Automatic ({gpu_name or 'CUDA'}): DFlash block draft {dflash}."
+    elif rung == "suffix":
+        reason = f"Automatic ({gpu_name or 'CUDA'}): suffix decoding (drafts only where earlier text predicts the next tokens)."
     elif guard:
         reason = f"Automatic ({gpu_name or 'CUDA'}): prompt lookup on 4-gram matches, guarded by an earlier measured loss."
     elif rung == "mtp":
@@ -1075,7 +1083,7 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         "rung": rung,
         "best": best,
         "candidates": candidates,
-        "tokens": 15 if rung == "dflash" else max(1, min(8, int(tokens or 4))),
+        "tokens": 15 if rung == "dflash" else 16 if rung == "suffix" else max(1, min(8, int(tokens or 4))),
         **({"repo": dflash} if rung == "dflash" else {}),
         "min_n": min_n,
         "max_n": 5,
@@ -1217,9 +1225,12 @@ def observe_remote(repo: str, revision: str, gpu_name: str, spec: dict, *, tok_s
     elif losses >= 2 or starved:
         if rung not in lost:
             lost.append(rung)
-        new_rung = "lookup"
+        order = [c for c in ((spec or {}).get("candidates") or entry.get("candidates") or []) if c in RUNGS]
+        lower = [c for c in order[order.index(rung) + 1:] if c not in lost] if rung in order else []
+        new_rung = lower[0] if lower else "lookup"
         changed = True
-        reason = (f"Automatic ({gpu_name or 'CUDA'}): stepped down from {LABELS.get(rung, rung)} to prompt lookup"
+        reason = (f"Automatic ({gpu_name or 'CUDA'}): stepped down from {LABELS.get(rung, rung)} to "
+                  f"{LABELS.get(new_rung, new_rung)}"
                   + (f" ({ratio:.2f}× plain)" if ratio else "")
                   + (f", acceptance {acceptance:.0%}" if acceptance is not None else "") + ".")
 
