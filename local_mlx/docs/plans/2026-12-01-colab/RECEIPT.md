@@ -174,7 +174,33 @@ The custom proposer halves every rate. Its cause is not yet known. Automatic the
 - Changed (`spec_auto.resolve_remote`): Automatic on vLLM now tries DFlash (where a registered draft and a FlashAttention-capable GPU exist), then suffix decoding, then n-gram lookup, then Off. Two measured losses step a rung down to the next untried candidate, not straight to lookup. The setup deck offers "Suffix decoding" explicitly on a Compute GPU, with its hover note.
 - Not measured yet: suffix decoding on the T4 (FATuring, full graphs). Automatic picks it there by design, from the L4 figures and the shared graph behaviour, and the learner steps it down after two measured losses. A T4 run is queued behind the one-machine account limit.
 
-**LFM3 on vLLM** (13:45–13:58, Claude). The first T4 attempt with the plugin's LFM3 model failed at engine start: `Lfm3ShortConv supports mamba_cache_mode 'none' only, got 'align'`. vLLM switches hybrid models to `align` when prefix caching is on, and the vendored model (`lfm3_kv800/vllm_model.py`) keeps its short-convolution state only without prefix caching and runs no speculative decoding. `engine_options` now turns both off for `Lfm3ForCausalLM`, with graphs left on for the full-cache arm. The KV800 loop retries with this fix.
+**LFM3 on vLLM** (13:45–13:58, Claude). The first T4 attempt with the plugin's LFM3 model failed at engine start: `Lfm3ShortConv supports mamba_cache_mode 'none' only, got 'align'`. vLLM switches hybrid models to `align` when prefix caching is on, and the vendored model (`lfm3_kv800/vllm_model.py`) keeps its short-convolution state only without prefix caching and runs no speculative decoding. `engine_options` now turns both off for `Lfm3ForCausalLM`, with graphs left on for the full-cache arm. The KV800 loop retried with this fix until 14:35 and never got a machine: from about 14:00 every request returned HTTP 412 while the account's slots were held, partly by the two machines Codex's tester left assigned when its usage ran out. The fix is unit-tested only.
+
+**DFlash and EAGLE-3 against Off** (Claude, `spec_auto_colab.py`, `Qwen/Qwen3-8B`, greedy, thinking off, the same three prompts without `--vary`, median tok/s of 2 warm runs).
+
+Colab A100-SXM4 40 GB, bf16 weights, 14:43–14:57. Receipt: `scratchpad/runs/spec-draft-A100.json`.
+
+| Arm | Prose | Repeat edit | 1.8K-token prompt |
+| --- | ---: | ---: | ---: |
+| Off | 74.7 | 74.6 | 73.5 |
+| n-gram lookup, 4 tokens (Triton, full graphs) | 77.6 | 190.3 | 74.9 |
+| EAGLE-3 (`AngelSlim/Qwen3-8B_eagle3`, 4 tokens) | 102.4 | 192.9 | 99.8 |
+| DFlash (`z-lab/Qwen3-8B-DFlash-b16`, 15-token block) | 137.0 | 677.2 | 121.5 |
+| Automatic (chose DFlash) | 137.0 | 678.7 | 121.4 |
+
+Colab L4, online FP8 weights (per-channel), 13:53–14:13, attempt 7 of the loop. Its receipt was overwritten by a later refused attempt, so these figures come from the run's log.
+
+| Arm | Prose | Repeat edit | 1.8K-token prompt |
+| --- | ---: | ---: | ---: |
+| Off | 26.8 | 26.7 | 25.9 |
+| n-gram lookup, 4 tokens | 26.9 | 63.5 | 26.2 |
+| DFlash, 15-token block | 37.3 | 205.1 | 42.5 |
+| Automatic (chose DFlash) | 37.3 | 205.1 | 42.5 |
+
+- DFlash wins every prompt on both GPUs: 1.83× Off on prose, 9.1× on the repeated edit and 1.65× after the long prompt on the A100; 1.39×, 7.7× and 1.64× on the L4, where the target runs FP8 weights it was not trained against. Against EAGLE-3 on the A100 it is 1.34×, 3.5× and 1.22×. The z-lab card reports up to 6.17× for Qwen3-8B and about 2.5× EAGLE-3 under its own benchmarks and hardware; these are three chat prompts on Colab machines.
+- Automatic picked DFlash on both machines, as designed, and ran level with the explicit DFlash arm.
+- The EAGLE-3 arm failed on the L4 at 14:13 because its draft ships only `pytorch_model.bin` and drafts inherited the safetensors-only loader. Commit 7236927 gives drafts `load_format: auto`; the A100 run, started after it, loaded the same draft.
+- Not captured: accepted-of-drafted counts for these arms (the per-run fields came back empty), and suffix decoding on the A100.
 
 **Open:**
 
