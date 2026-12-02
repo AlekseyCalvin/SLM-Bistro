@@ -780,6 +780,9 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                 self.root = root
                 self.closed = False
 
+            def _record_remote_activity(self, text):
+                return True
+
             def boot(self, stop):
                 pass
 
@@ -808,6 +811,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             gguf_file: str = ""
             revision: str = ""
             kernel_policy: str = "builtin"
+            speculative: dict | None = None
 
         def fake_load_model(spec, cancel):
             return {"loaded": True, "backend": spec.backend, "revision": "rev-fixture", "context": 512, "effective": {"backend": spec.backend}}
@@ -932,6 +936,7 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
             gguf_file: str = ""
             revision: str = ""
             kernel_policy: str = "auto"
+            speculative: dict | None = None
 
         fake_rpc_mod = types.ModuleType("bistro_local.engine.rpc")
         fake_rpc_mod.LoadSpec = AutoLoadSpec
@@ -954,6 +959,9 @@ class UnpackedRemoteBundleTests(unittest.TestCase):
                 }
                 self.root = root
                 self.closed = False
+
+            def _record_remote_activity(self, text):
+                return True
 
             def boot(self, stop):
                 pass
