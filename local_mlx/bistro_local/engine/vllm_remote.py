@@ -478,13 +478,22 @@ def _ensure_kv800():
 
 
 def _published_file(name, revision):
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
-
-    try:
-        return Path(hf_hub_download(PUBLISHED_TRITON[0], name, revision=revision))
-    except (HfHubHTTPError, LocalEntryNotFoundError):
-        return None
+    # A cold lookup can precede installation of vLLM's dependencies. Keep the
+    # image's Hub modules out of this process in case the wheel replaces them.
+    output = subprocess.check_output([
+        sys.executable, "-B", "-c",
+        "import json, sys\n"
+        "from huggingface_hub import hf_hub_download\n"
+        "from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError\n"
+        "try:\n"
+        "    path = hf_hub_download(sys.argv[1], sys.argv[2], revision=sys.argv[3])\n"
+        "except (HfHubHTTPError, LocalEntryNotFoundError):\n"
+        "    path = None\n"
+        "print(json.dumps(path))",
+        PUBLISHED_TRITON[0], name, revision,
+    ])
+    path = json.loads(output)
+    return Path(path) if path is not None else None
 
 
 def _registered_environment(root, dest, key, published):
