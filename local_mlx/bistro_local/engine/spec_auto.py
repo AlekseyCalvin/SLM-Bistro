@@ -1024,11 +1024,23 @@ def _remote_lookup_won(entry: dict) -> bool:
     return False
 
 
-def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, mtp: bool = False) -> dict:
+_PRE_AMPERE = ("T4", "V100", "P100", "P4", "K80")
+
+
+def _flash_attn_gpu(gpu_name: str) -> bool:
+    """vLLM's FLASH_ATTN backend (which the DFlash drafter needs) runs on Ampere (sm80) and newer."""
+    name = str(gpu_name or "").upper()
+    return bool(name) and not any(old in name for old in _PRE_AMPERE)
+
+
+def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, mtp: bool = False,
+                   dflash: str = "") -> dict:
     """Resolve the learned Automatic speculation policy for a remote vLLM GPU before engine start.
 
     Applies persisted verdicts from `spec-verdicts.json` on cold sessions with zero warmup or tuning
-    before the first token.
+    before the first token. A trained DFlash draft paired with the target (`dflash`) leads the ladder on
+    GPUs that run vLLM's FLASH_ATTN: z-lab report up to 6.17x lossless for Qwen3-8B, about 2.5x EAGLE-3
+    (https://huggingface.co/z-lab/Qwen3-8B-DFlash-b16). The learner steps it down where it measures slower.
     """
     scope = remote_scope(gpu_name)
     entry = get(repo, revision or "", "vllm-cuda", scope=scope)
@@ -1037,6 +1049,8 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         entry = get(repo, "", "vllm-cuda", scope=scope)
     vetted = bool(entry.get("samples") or entry.get("lost") or entry.get("guard"))
     candidates = ["mtp", "lookup", "off"] if mtp else ["lookup", "off"]
+    if dflash and _flash_attn_gpu(gpu_name):
+        candidates.insert(0, "dflash")
     best = candidates[0]
     lost = list(entry.get("lost") or [])
     rung = entry.get("rung") if (vetted and entry.get("rung") in candidates) else best
@@ -1044,9 +1058,11 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         rung = next((c for c in candidates if c not in lost), "off")
     guard = bool(entry.get("guard")) and rung == "lookup"
     min_n = 4 if guard else int(entry.get("min_n") or 3)
-    mode = "mtp" if rung == "mtp" else ("prompt lookup" if rung == "lookup" else "off")
-    if vetted and entry.get("reason"):
+    mode = {"dflash": "dflash", "mtp": "mtp", "lookup": "prompt lookup"}.get(rung, "off")
+    if vetted and entry.get("reason") and entry.get("rung") == rung:
         reason = str(entry["reason"])
+    elif rung == "dflash":
+        reason = f"Automatic ({gpu_name or 'CUDA'}): DFlash block draft {dflash}."
     elif guard:
         reason = f"Automatic ({gpu_name or 'CUDA'}): prompt lookup on 4-gram matches, guarded by an earlier measured loss."
     elif rung == "mtp":
@@ -1059,7 +1075,8 @@ def resolve_remote(repo: str, revision: str, gpu_name: str, *, tokens: int = 4, 
         "rung": rung,
         "best": best,
         "candidates": candidates,
-        "tokens": max(1, min(8, int(tokens or 4))),
+        "tokens": 15 if rung == "dflash" else max(1, min(8, int(tokens or 4))),
+        **({"repo": dflash} if rung == "dflash" else {}),
         "min_n": min_n,
         "max_n": 5,
         "adaptive": False,

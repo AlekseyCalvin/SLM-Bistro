@@ -123,6 +123,18 @@ class VllmPolicyTests(unittest.TestCase):
                                                  speculative={"mode": "auto", "resolved_mode": "off"}),
                                         {"quantization_config": {"quant_method": "awq"}}, (7, 5))
         self.assertNotIn("speculative_config", stepped_down)
+        # Suffix decoding: its width is a ceiling (default 16, up to 32), and arctic-inference is ensured on the worker.
+        with patch.object(v, "_ensure_suffix_decoding") as ensure:
+            suffix = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda", speculative={"mode": "suffix"}),
+                                      {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+            solo = v.engine_options(LoadSpec("Qwen/Qwen3-8B-AWQ", backend="torch-cuda",
+                                             speculative={"mode": "suffix", "tokens": 40, "corpus": False}),
+                                    {"quantization_config": {"quant_method": "awq"}}, (7, 5))
+        self.assertEqual(ensure.call_count, 2)
+        self.assertEqual(suffix["speculative_config"], {"method": "suffix", "num_speculative_tokens": 16})
+        self.assertEqual(solo["speculative_config"]["num_speculative_tokens"], 32)
+        self.assertEqual(solo["speculative_config"]["suffix_decoding_max_cached_requests"], 0)
+
         self.assertNotIn("per_request_spec_decode_metrics", stepped_down)
         self.assertEqual(auto_std["compilation_config"]["cudagraph_mode"], "FULL")
         self.assertEqual(auto_std["compilation_config"]["cudagraph_capture_sizes"], [1, 2, 3, 4, 5, 8, 10, 20, 40])
@@ -145,6 +157,18 @@ class VllmPolicyTests(unittest.TestCase):
         self.assertEqual(eagle["speculative_config"]["method"], "eagle3")
         self.assertEqual(eagle["speculative_config"]["model"], "yuhuili/EAGLE3-Qwen3-8B")
 
+        # A DFlash block drafter proposes its whole block (b16 -> 15 tokens, as the z-lab cards pass to vLLM);
+        # the 8-token ceiling of per-token drafters does not cut it short.
+        for spec in ({"mode": "dflash", "repo": "z-lab/Qwen3-8B-DFlash-b16"},
+                     {"mode": "draft model", "repo": "z-lab/Qwen3-8B-DFlash-b16"}):
+            block = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", speculative=spec), {}, (8, 9))
+            self.assertEqual(block["speculative_config"],
+                             {"method": "dflash", "model": "z-lab/Qwen3-8B-DFlash-b16", "num_speculative_tokens": 15})
+            self.assertEqual(block["attention_backend"], "FLASH_ATTN")
+        wide = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda",
+                                         speculative={"mode": "eagle", "repo": "x/eagle3", "tokens": 15}), {}, (8, 9))
+        self.assertEqual(wide["speculative_config"]["num_speculative_tokens"], 8)
+
         # Explicit BF16 on L4 is honored without silent FP8; explicit FP8 enables fp8_per_channel.
         bf16_l4 = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", precision="bf16"), {}, (8, 9))
         self.assertNotIn("quantization", bf16_l4)
@@ -161,6 +185,27 @@ class VllmPolicyTests(unittest.TestCase):
         eager = v.engine_options(LoadSpec("fixture/model", backend="torch-cuda", cuda_graphs="off"), {}, (7, 5))
         self.assertTrue(eager["enforce_eager"])
         self.assertEqual(eager["compilation_config"]["cudagraph_mode"], "NONE")
+
+    def test_suffix_decoding_installs_the_published_wheel_for_this_python(self):
+        import types
+        tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+        installed = []
+
+        def pip(*args):
+            installed.append(args)
+            package = types.ModuleType("arctic_inference")
+            package.__path__ = []
+            sys.modules["arctic_inference"] = package
+            sys.modules["arctic_inference.suffix_decoding"] = types.ModuleType("arctic_inference.suffix_decoding")
+
+        with (patch.dict(sys.modules, {"arctic_inference": None, "arctic_inference.suffix_decoding": None}),
+              patch.object(v, "_published_file", return_value=Path("/wheels/a.whl")) as published,
+              patch.object(v, "_pip", side_effect=pip)):
+            self.assertEqual(v._ensure_suffix_decoding(), "published wheel")
+        name = published.call_args.args[0]
+        self.assertTrue(name.startswith(f"wheels/arctic_inference-{v.ARCTIC_VERSION}-{tag}-{tag}-linux_"))
+        self.assertEqual(published.call_args.args[1], v.ARCTIC_REVISION)
+        self.assertEqual(installed, [("install", "-q", "--no-deps", "/wheels/a.whl")])
 
     def test_adaptive_proposer_and_remote_spec_auto_verdicts(self):
         import numpy as np
@@ -246,6 +291,29 @@ class VllmPolicyTests(unittest.TestCase):
             cold_off = spec_auto.resolve_remote("Qwen/Qwen3-8B-AWQ", "", "NVIDIA L4")
             self.assertEqual(cold_off["resolved_mode"], "off")
             self.assertIn("plain decoding", cold_off["reason"])
+
+        # 6. A paired DFlash draft leads on GPUs with FLASH_ATTN (L4 and newer), not on the T4; two measured
+        #    losses against plain decoding step it down to lookup, and cold sessions then start on lookup.
+        draft = "z-lab/Qwen3-8B-DFlash-b16"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "SETTINGS_DIR", Path(tmp)):
+            t4 = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "Tesla T4", dflash=draft)
+            self.assertEqual(t4["resolved_mode"], "prompt lookup")
+            l4 = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", dflash=draft)
+            self.assertEqual((l4["resolved_mode"], l4["repo"], l4["tokens"]), ("dflash", draft, 15))
+            self.assertEqual(l4["candidates"], ["dflash", "lookup", "off"])
+            opts = v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", speculative=l4), {}, (8, 9))
+            self.assertEqual(opts["speculative_config"],
+                             {"method": "dflash", "model": draft, "num_speculative_tokens": 15})
+            spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", {"mode": "off"},
+                                     tok_s=47.0, tokens=120, prompt_tokens=40, plain=True)
+            ran = {"mode": "dflash", "rung": "dflash", "auto": True}
+            for _ in range(2):
+                obs = spec_auto.observe_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", ran,
+                                               tok_s=30.0, tokens=120, prompt_tokens=40, drafted=150, accepted=20)
+            self.assertEqual(obs["rung"], "lookup")
+            again = spec_auto.resolve_remote("Qwen/Qwen3-8B", "", "NVIDIA L4", dflash=draft)
+            self.assertEqual(again["resolved_mode"], "prompt lookup")
+            self.assertIn("stepped down from DFlash", again["reason"])
 
     def test_launch_plan_l4_fp8_weight_projection_and_gpu_detection(self):
         from bistro_local.engine import launch_plan as lp

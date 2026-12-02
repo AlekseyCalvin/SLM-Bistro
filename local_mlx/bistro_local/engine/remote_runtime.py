@@ -718,10 +718,12 @@ def load(settings, stop, transport=None):
             from . import spec_auto
             raw_spec = dict(spec.get("speculative") or {})
             if str(raw_spec.get("mode") or "auto").strip().lower() == "auto":
+                pair = spec_auto.dflash_pair(settings.repo) if not use_gguf else None
                 learned = spec_auto.resolve_remote(
                     settings.repo, settings.revision or "", str(gpu),
                     tokens=int(raw_spec.get("tokens") or 4),
                     mtp=bool(model.get("mtp")) if not use_gguf else False,
+                    dflash=str(getattr(pair, "draft_ref", "") or ""),
                 )
                 spec["speculative"] = {**raw_spec, **learned}
         archive = _triton_archive(settings.repo, settings.revision, gpu)

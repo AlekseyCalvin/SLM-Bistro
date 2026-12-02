@@ -114,6 +114,8 @@ def _resolve_speculative(spec, config, loop, study):
         resolved = str(raw.get("resolved_mode") or "").strip().lower()
         if resolved == "off":
             return None
+        if resolved == "dflash" and repo:
+            return {"method": "dflash", "model": repo, "num_speculative_tokens": max(1, min(15, int(raw.get("tokens") or 15)))}
         if mtp_n > 0 and resolved != "prompt lookup":
             return {"method": "mtp", "num_speculative_tokens": min(tokens, mtp_n)}
         # vLLM's own n-gram proposer with a 3-gram floor (4 once guarded). On a Colab L4 with
@@ -129,7 +131,13 @@ def _resolve_speculative(spec, config, loop, study):
         return {"method": "ngram", "num_speculative_tokens": tokens,
                 "prompt_lookup_min": min_n, "prompt_lookup_max": max_n}
     if mode == "suffix":
-        return {"method": "suffix", "num_speculative_tokens": tokens}
+        # A ceiling, not a fixed width: suffix decoding drafts as many tokens as its tree predicts, often none.
+        # vLLM's docs suggest 16-32 (https://docs.vllm.ai/en/stable/features/speculative_decoding/suffix/).
+        out = {"method": "suffix", "num_speculative_tokens": max(1, min(32, int(raw.get("tokens") or 16)))}
+        if raw.get("corpus") is False:
+            # Match only within each request: no corpus of earlier responses (which replays repeated prompts).
+            out["suffix_decoding_max_cached_requests"] = 0
+        return out
     if mode == "custom_class":
         return {"method": "custom_class", "model": repo or _ADAPTIVE_PROPOSER, "num_speculative_tokens": tokens}
     if mode == "mtp":
@@ -144,11 +152,13 @@ def _resolve_speculative(spec, config, loop, study):
         method = "eagle3" if "eagle3" in repo.lower() else "eagle"
         return {"method": method, "model": repo, "num_speculative_tokens": tokens}
     if mode == "dflash" and repo:
-        return {"method": "dflash", "model": repo, "num_speculative_tokens": tokens}
+        # A block drafter proposes its whole block at once (b16 -> up to 15 tokens; the z-lab cards pass 15 to vLLM).
+        return {"method": "dflash", "model": repo, "num_speculative_tokens": max(1, min(15, int(raw.get("tokens") or 15)))}
     if mode == "draft model" and repo:
         low = repo.lower()
         method = "eagle3" if "eagle3" in low else "eagle" if "eagle" in low else "dflash" if "dflash" in low else "draft_model"
-        return {"method": method, "model": repo, "num_speculative_tokens": tokens}
+        width = max(1, min(15, int(raw.get("tokens") or 15))) if method == "dflash" else tokens
+        return {"method": method, "model": repo, "num_speculative_tokens": width}
     return None
 
 
@@ -225,6 +235,12 @@ def engine_options(spec, config, capability, *, study=None):
     if study.get("trace"):
         options["enable_trace_replay"] = True
     spec_cfg = _resolve_speculative(spec, config, loop, study)
+    if spec_cfg and spec_cfg.get("method") == "suffix":
+        _ensure_suffix_decoding()
+    if (spec_cfg and spec_cfg.get("method") == "dflash" and capability >= (8, 0)
+            and "attention_backend" not in options):
+        # The DFlash drafter attends over its block non-causally; z-lab's vLLM recipe names flash_attn.
+        options["attention_backend"] = "FLASH_ATTN"
     if spec_cfg:
         options["speculative_config"] = spec_cfg
         # An engine-level switch (ObservabilityConfig); vLLM ignores it on SamplingParams. It fills
@@ -390,6 +406,39 @@ def _pack_environment(dest, source, key):
     with dest.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return dict(key=key, archive_bytes=dest.stat().st_size, sha256=digest)
+
+
+# Suffix decoding (Snowflake's Arctic Inference, https://arxiv.org/abs/2411.04975) is a vLLM speculation method whose
+# suffix tree lives in the arctic-inference package. That package ships only an sdist since 0.0.6; its suffix-tree
+# extension is plain C++20 with nanobind (no CUDA, no torch), so one wheel per CPython ABI serves every GPU. Wheels
+# built once on Colab sit beside the Triton cache, so nothing compiles when a person picks the method.
+ARCTIC_VERSION = "0.3.0"
+ARCTIC_REVISION = "364d870b5d9ffa6a849e397abd4d29c5f69e625f"  # AlekseyCalvin/bistro-vllm-triton, wheels/ (2026-12-02)
+
+
+def _ensure_suffix_decoding():
+    """Make `arctic_inference.suffix_decoding` importable: the published wheel for this Python, else a source build."""
+    from importlib import invalidate_caches
+    try:
+        import arctic_inference.suffix_decoding  # noqa: F401
+        return "present"
+    except ImportError:
+        pass
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    name = f"wheels/arctic_inference-{ARCTIC_VERSION}-{tag}-{tag}-linux_{platform.machine()}.whl"
+    wheel = _published_file(name, ARCTIC_REVISION) if ARCTIC_REVISION else None
+    if wheel is not None:
+        # --no-deps: its extras pin old vLLM releases; the suffix tree needs nothing beyond numpy.
+        _pip("install", "-q", "--no-deps", str(wheel))
+        origin = "published wheel"
+    else:
+        print(f"[bistro] no published arctic-inference wheel for {tag}; building its suffix tree from source", flush=True)
+        _pip("install", "-q", "--only-binary=:all:", "nanobind==2.9.2", "ninja", "grpcio-tools")
+        _pip("install", "-q", "--no-deps", "--no-build-isolation", f"arctic-inference=={ARCTIC_VERSION}")
+        origin = "source build"
+    invalidate_caches()
+    import arctic_inference.suffix_decoding  # noqa: F401  (raises if the install did not take)
+    return origin
 
 
 def _published_file(name, revision):
@@ -1306,11 +1355,12 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
     quant = options.get("quantization") or config.model_config.quantization or "none"
     spec_method = spec_opt.get("method", "")
     spec_rung = {"mtp": "mtp", "ngram": "lookup", "suffix": "lookup", "custom_class": "lookup",
-                 "eagle": "drafter", "eagle3": "drafter", "draft_model": "drafter", "dflash": "drafter"}.get(spec_method, "off")
+                 "eagle": "drafter", "eagle3": "drafter", "draft_model": "drafter", "dflash": "dflash"}.get(spec_method, "off")
     raw_spec = spec.speculative or {}
     spec_auto_on = str(raw_spec.get("mode") or "").strip().lower() == "auto"
     spec_reported = (dict(spec_opt,
-                          mode="prompt lookup" if spec_method in ("ngram", "suffix", "custom_class") else spec_method,
+                          mode=("suffix decoding" if spec_method == "suffix" else "prompt lookup"
+                                if spec_method in ("ngram", "custom_class") else spec_method),
                           rung=spec_rung,
                           tokens=spec_opt.get("num_speculative_tokens"),
                           auto=spec_auto_on,

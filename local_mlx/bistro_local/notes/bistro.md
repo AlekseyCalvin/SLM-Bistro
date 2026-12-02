@@ -358,7 +358,9 @@ On MLX, Automatic starts with DFlash for a checkpoint that has a registered draf
 The DFlash MLX project reports 53.80 → 182.87 tok/s for Qwen3.5-4B and 30.95 → 135.34 tok/s for Qwen3.5-9B at 1,024 generated tokens on a 64 GB Apple M5 Max. These are published greedy comparisons with stock MLX-LM. During chat, read accepted out of drafted alongside tok/s. A repeated loss against Off steps down for the same model revision, chip, memory, runtime version, sampling class and KV setup.
 
 While the draft downloads, the next available method can answer immediately. Use Off during a comparison with the same model, prompt, sampler and cache.
-Source: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Speculative decoding](https://arxiv.org/abs/2211.17192)
+
+On a Colab or other CUDA machine served by vLLM, Automatic also leads with the registered DFlash draft, through vLLM's own `dflash` method with a 15-token block, on GPUs whose FlashAttention backend the draft's block attention needs: the L4, A100, H100 and G4. The DFlash authors report up to 6.17× lossless for `Qwen/Qwen3-8B` with thinking off, about 2.5× faster than EAGLE-3. Their draft was trained against the unquantized model, so a pre-quantized target such as an AWQ build may accept fewer tokens. On a T4, and for models with no registered draft, Automatic starts with vLLM's n-gram lookup on 3-token matches. On one Colab T4 (`Qwen/Qwen3-8B-AWQ`, greedy, thinking off, 2026-12-02) that lookup ran a repeated code edit at 94.0 tok/s against 40.0 for Off, left original prose flat (39.6 vs 40.9) and lost some rate after a 1,800-token prompt (26.6 vs 33.0). The same learner steps any method down after two measured losses on that GPU class.
+Source: [DFlash MLX benchmarks and model registry](https://github.com/bstnxbt/dflash-mlx#benchmarks) · [DFlash paper](https://arxiv.org/abs/2602.06036) · [Qwen3-8B DFlash draft and vLLM recipe](https://huggingface.co/z-lab/Qwen3-8B-DFlash-b16) · [Speculative decoding](https://arxiv.org/abs/2211.17192)
 
 #### off
 

@@ -65,7 +65,14 @@ PROMPTS = (("prose", PROSE, 128), ("repeat", REPEAT, 160), ("long", None, 64))
 ARMS = (("auto", {"mode": "auto", "tokens": 4}), ("off", {"mode": "off"}),
         ("lookup", {"mode": "prompt lookup", "tokens": 4}),
         ("lookup4", {"mode": "prompt lookup", "tokens": 4, "min_n": 4}),
-        ("auto-again", {"mode": "auto", "tokens": 4}))
+        ("auto-again", {"mode": "auto", "tokens": 4}),
+        ("suffix8", {"mode": "suffix", "tokens": 8}), ("suffix16", {"mode": "suffix", "tokens": 16}),
+        # The default suffix corpus keeps earlier responses, so a repeated prompt replays its last answer;
+        # the solo arm matches only within each request, which is the fair comparison with n-gram lookup.
+        ("suffix16-solo", {"mode": "suffix", "tokens": 16, "corpus": False}),
+        # Model-based drafters for Qwen3-8B (trained against the unquantized target; the AWQ target may accept less).
+        ("dflash", {"mode": "dflash", "repo": "z-lab/Qwen3-8B-DFlash-b16", "tokens": 15}),
+        ("eagle3", {"mode": "eagle", "repo": "AngelSlim/Qwen3-8B_eagle3", "tokens": 4}))
 
 
 def port_free(port: int) -> bool:
