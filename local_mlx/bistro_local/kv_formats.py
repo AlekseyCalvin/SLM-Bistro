@@ -55,10 +55,37 @@ class CacheFormat:
     def bytes_per_token(self, kv_heads, k_dim, v_dim):
         return sum(self.parts(kv_heads, k_dim, v_dim))
 
-    def describe(self, *, group=None):
+    def describe(self, *, group=None, backend=None):
+        evidence = filter_evidence(self.evidence, backend) if backend else list(self.evidence)
         return dict(id=self.id, label=self.label, backends=list(self.backends), k_bits=self.k_bits,
                     v_bits=self.v_bits, group=group or self.group, exact=self.exact,
-                    evidence=list(self.evidence), server_types=self.server_types)
+                    evidence=evidence, server_types=self.server_types)
+
+
+def _device_class(backend):
+    b = str(backend or "").lower()
+    if not b:
+        return None
+    if any(tok in b for tok in ("cuda", "vllm", "nvidia", "tesla", "t4", "l4", "a100", "h100", "rtx")):
+        return "cuda"
+    if any(tok in b for tok in ("mps", "metal", "mlx", "apple", "m1", "m2", "m3", "m4")):
+        return "apple"
+    if "cpu" in b:
+        return "cpu"
+    return None
+
+
+def filter_evidence(evidence, backend):
+    """Keep reference-only citations and measurements taken on the target device class."""
+    target = _device_class(backend)
+    if not target:
+        return list(evidence)
+    out = []
+    for row in evidence:
+        measured_on = _device_class(row.get("backend")) if isinstance(row, dict) else None
+        if measured_on is None or measured_on == target:
+            out.append(row)
+    return out
 
 
 def _evidence(source, **row):

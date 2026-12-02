@@ -279,9 +279,15 @@ def options(repo="", backend="auto"):
     mlx_text = effective == "mlx"
     api_remote = effective == "remote"
     registry = [] if api_remote else kv_formats.formats(effective, model=model)
-    format_rows = [choice(f.id, f.label, note="Preserves cache precision." if f.exact else "Changes cache precision.",
-                          source=f.evidence[0].get("source") if f.evidence and isinstance(f.evidence[0], dict) else None,
-                          cache_format=f.describe()) for f in registry]
+    format_rows = []
+    for f in registry:
+        desc = f.describe(backend=effective)
+        ev = desc["evidence"]
+        format_rows.append(choice(
+            f.id, f.label, note="Preserves cache precision." if f.exact else "Changes cache precision.",
+            source=ev[0].get("source") if ev and isinstance(ev[0], dict) else None,
+            cache_format=desc,
+        ))
     precisions = [choice("keep", "Provider stored", "Remote")] if api_remote else _precision_choices(
         model, "llama.cpp" if llama else effective)
     rows = [
