@@ -33,16 +33,8 @@ from . import bump
 from .mtp import MTPCache  # noqa: F401  (re-exported for callers/tests)
 
 
-def _eval_cache(cache) -> None:
-    flat = []
-    for c in cache:
-        state = getattr(c, "state", None)
-        if isinstance(state, (list, tuple)):
-            flat.extend(x for x in state if isinstance(x, mx.array))
-        elif isinstance(state, mx.array):
-            flat.append(state)
-    if flat:
-        mx.eval(flat)
+def _eval_cache(cache, *outputs) -> None:
+    mx.eval([getattr(entry, "state", None) for entry in cache], *outputs)
 
 
 def prefill(model, cache, ids: list[int], step: int = 2048, stop=None):
@@ -154,6 +146,27 @@ def rejection_step(p, q, d: int) -> tuple[int, bool]:
     return _draw(residual if float(residual.sum().item()) > 0 else p), False
 
 
+def rejection_prefix(p, ids, probabilities, proposals):
+    """Verify independent block proposals in one evaluation when no processor has history state."""
+    n = len(proposals)
+    drafted = proposals if isinstance(proposals, mx.array) else mx.array(proposals)
+    q = probabilities.astype(mx.float32)
+    q = q / mx.maximum(q.sum(axis=-1, keepdims=True), 1e-30)
+    q_d = mx.where(ids == drafted[:, None], q, 0.0).sum(axis=-1)
+    p_d = mx.take_along_axis(p[:-1], drafted[:, None], axis=-1).squeeze(-1)
+    allowed = (q_d > 0) & (mx.random.uniform(shape=(n,)) * q_d < p_d)
+    rejected = mx.min(mx.where(allowed, n, mx.arange(n)))
+    index = mx.minimum(rejected, n - 1)
+    target = p[rejected]
+    residual = mx.maximum(target - _q_vector(ids[index], q[index], 1.0, p.shape[-1]), 0.0)
+    law = mx.where(rejected < n, residual, target)
+    law = mx.where(law.sum() > 0, law, target)
+    token = mx.random.categorical(mx.where(law > 0, mx.log(mx.maximum(law, 1e-38)), -mx.inf))
+    mx.eval(rejected, token)
+    accepted = int(rejected.item())
+    return [*drafted[:accepted].tolist(), int(token.item())], accepted
+
+
 def _draw(probs) -> int:
     """One draw from a probability vector; zero-probability tokens stay impossible."""
     logits = mx.where(probs > 0, mx.log(mx.maximum(probs, 1e-38)), -mx.inf)
@@ -209,7 +222,7 @@ class MTPGate:
 def generate(model, drafter, cache, y: int, hidden, mtp_cache, *, k: int = 4, sampler=None, greedy: bool = True,
              processors=(), max_new: int = 256, stop=None, temperature: float = 1.0, top_k: int = 0,
              top_p: float = 1.0, hist: list[int] | None = None, device_chain: bool = True, stats: dict | None = None,
-             gate: "MTPGate | None" = None):
+             gate: "MTPGate | None" = None, recurrent_rollback=None):
     """Yield `(token, from_draft)` for up to `max_new` tokens."""
     from .mtp import trunk
     from ..mlx_engine import rollback_cache, snapshot_cache_rollback
@@ -235,7 +248,11 @@ def generate(model, drafter, cache, y: int, hidden, mtp_cache, *, k: int = 4, sa
         cuts += int(confirmed < len(drafts))
         drafted += len(drafts)
         n_fed = 1 + len(drafts)
-        snaps = snapshot_cache_rollback(cache, copy_slot=False) if drafted else None
+        if drafts:
+            snaps = (recurrent_rollback.arm_cache(cache) if recurrent_rollback is not None
+                     else snapshot_cache_rollback(cache, copy_slot=False))
+        else:
+            snaps = None
         inp = mx.array([y] + drafts)[None]
         logits, hidden_all = trunk(model, inp, cache)
         # The verify pass writes into the cache's preallocated buffers; a lazy
@@ -280,8 +297,11 @@ def generate(model, drafter, cache, y: int, hidden, mtp_cache, *, k: int = 4, sa
         accepted_total += accepted
         gate.feedback(confirmed, accepted)
         n_keep = len(out)
-        if snaps is not None and n_keep < n_fed:
-            rollback_cache(cache, snaps, n_fed, n_keep)
+        if snaps is not None:
+            if recurrent_rollback is not None:
+                recurrent_rollback.commit_cache(snaps, n_fed, n_keep)
+            elif n_keep < n_fed:
+                rollback_cache(cache, snaps, n_fed, n_keep)
         # one MTP entry per committed input position (y plus accepted drafts);
         # with drafting gated off nothing was written, so advance past the one
         # committed token instead (its draft entry is never needed)

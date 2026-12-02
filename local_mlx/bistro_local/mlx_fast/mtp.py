@@ -197,19 +197,27 @@ def hybrid(model) -> bool:
 
 
 def can_speculate(model) -> tuple[bool, str]:
-    """Whether this trunk can roll a rejected draft back exactly.
-
-    Pure-attention trunks trim their KV cache, so a rejected suffix costs
-    nothing. GDN/SSM layers keep a fixed-size recurrent state that cannot be
-    truncated, and mlx-lm refuses speculation on them for the same reason;
-    replay would cost the accepted tokens a second time, so the drafter stays
-    off (with the reason) instead of guessing.
-    """
+    """Whether the checkpoint's attention and recurrent layers can rewind."""
     if not supports(model):
         return False, "This checkpoint has no MTP head loaded."
     if hybrid(model):
-        return False, "This trunk keeps recurrent layer state (GDN/SSM), which cannot roll a rejected draft back exactly."
+        from .dflash import recurrent_ops
+
+        try:
+            recurrent_ops(model)
+        except (ImportError, ValueError) as exc:
+            return False, str(exc)
     return True, ""
+
+
+def recurrent_rollback(model, cache):
+    """Enable GDN tape replay on a prefilled cache when this trunk needs it."""
+    if not any(type(c).__name__ == "ArraysCache" for c in cache):
+        return None
+    from . import dflash
+
+    dflash.recurrent_cache(model, cache, dflash.recurrent_ops(model))
+    return dflash
 
 
 def trunk(model, ids, cache):

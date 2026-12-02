@@ -449,8 +449,7 @@ def _run(args) -> int:
           and qalign["kl_mean"] <= 0.08 and qalign["kl_row"] <= 0.12 and qalign["top1"] >= 0.9
           and receipt["gate_identical"]
           and receipt["app_route"]["model_type"] == "qwen3_5_mtp"
-          and receipt["app_route"]["can_speculate"][0] is False
-          and "recurrent" in receipt["app_route"]["can_speculate"][1])
+          and receipt["app_route"]["can_speculate"] == (True, ""))
     if args.json:
         with open(args.json, "w") as fh:
             json.dump(receipt, fh, indent=1)

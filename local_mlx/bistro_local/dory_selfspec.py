@@ -719,10 +719,10 @@ def make_mlx_probs_fn(temp: float = 1.0, top_p: float = 0.0, min_p: float = 0.0,
     inv_t = 1.0 / float(temp) if float(temp) > 0.0 else 1.0
 
     def probs_fn(logprobs: Any):
-        x = logprobs.astype(mx.float32)
+        x = logprobs
         for m in methods:
             x = m(x)
-        return mx.softmax(x * inv_t, axis=-1)
+        return mx.softmax((x * inv_t).astype(mx.float32), axis=-1)
 
     return probs_fn
 

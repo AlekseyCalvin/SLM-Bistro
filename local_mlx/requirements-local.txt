@@ -73,6 +73,7 @@ mlx-audio==0.6.4
 mlx-embeddings==0.1.0
 mlx-lm-lora==5.10.2
 mlx-lm==0.32.2
+dflash-mlx @ https://github.com/bstnxbt/dflash-mlx/archive/60803233af4589e18588b9bacbb03880801c828a.tar.gz ; sys_platform == 'darwin' and platform_machine == 'arm64'
 mlx-metal==0.32.4
 mlx-vlm==0.7.11
 mlx==0.32.4
