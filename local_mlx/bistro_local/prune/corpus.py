@@ -1,9 +1,10 @@
 """Built-in calibration and healing text: general, neutral prose the model can score redundancy on and heal against.
 
-Gromov et al. measured angular distances and healed on C4, a general web corpus; C4 is gated, so the app ships this
-small stand-in. ROWS feeds the Calibration windows and the healing recipe's Data; HOLDOUT is only for the perplexity
-slice of comparisons, so a healed model is never scored on the text it was healed on. Both are editable in the app,
-and the notes say when to point at a larger corpus.
+Gromov et al. measured angular distances and healed on C4, a general web corpus. The healing recipe therefore
+pre-fills `allenai/c4` (config `en`, streamed — it is not gated, ODC-BY); this file's ROWS are the offline
+fallback when the Hub is unreachable. ROWS also feeds the Calibration windows, and HOLDOUT is only for the
+perplexity slice of comparisons, so a healed model is never scored on the text it was healed on. Both are editable
+in the app, and the notes say when to point at a larger corpus.
 """
 from __future__ import annotations
 
@@ -168,8 +169,8 @@ def wikitext_path() -> Path:
 
 
 def ensure_wikitext(rows_n: int = 3000) -> Path:
-    """The healing recipe's preferred dataset: a slice of WikiText-2 raw (the standard non-gated stand-in for C4),
-    downloaded once and kept as JSONL beside the app's datasets. Falls back to the built-in corpus on any error."""
+    """A local general-text corpus kept as JSONL beside the app's datasets: a slice of WikiText-2 raw, downloaded
+    once, used for the held-out perplexity tail. Falls back to the built-in corpus on any error."""
     p = wikitext_path()
     if p.is_file():
         return p
@@ -192,12 +193,29 @@ def ensure_wikitext(rows_n: int = 3000) -> Path:
     return ensure_heal_data()
 
 
-def healing_data(rows_n: int = 3000) -> Path:
-    """WikiText-2 raw when reachable (C4's stand-in), else the built-in corpus."""
-    try:
-        return ensure_wikitext(rows_n)
-    except Exception:
-        return ensure_heal_data()
+_C4_REACHABLE: bool | None = None
+
+
+def _c4_reachable() -> bool:
+    """One quick, cached check at Heal time: can the Hub be reached? Decides C4 against the built-in fallback."""
+    global _C4_REACHABLE
+    if _C4_REACHABLE is None:
+        import urllib.request
+        try:
+            with urllib.request.urlopen("https://huggingface.co/api/datasets/allenai/c4", timeout=4) as r:
+                _C4_REACHABLE = r.status == 200
+        except Exception:
+            _C4_REACHABLE = False
+    return _C4_REACHABLE
+
+
+def healing_data() -> dict:
+    """The healing recipe's data fields. `allenai/c4` is the corpus Gromov et al. healed on (not gated, ODC-BY);
+    config `en`, streamed, so nothing large downloads — the run's row cap stops the read. Without a connection to
+    the Hub, the built-in general-text corpus stands in."""
+    if _c4_reachable():
+        return {"data": "allenai/c4", "data_subset": "en", "data_split": "train", "streaming": True}
+    return {"data": str(ensure_heal_data()), "data_subset": "", "data_split": "train", "streaming": False}
 
 
 HOLDOUT = [

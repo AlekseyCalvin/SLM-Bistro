@@ -387,6 +387,29 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(h["spec"]["lora_r"], 64)
         self.assertEqual(h["spec"]["learning_rate"], 3e-4)
         self.assertIn("gate_proj", h["spec"]["target_modules"])
+        # the pre-filled data is C4 itself (not gated, ODC-BY), streamed so nothing large downloads
+        self.assertEqual(h["spec"]["data"], "allenai/c4")
+        self.assertEqual(h["spec"]["data_subset"], "en")
+        self.assertTrue(h["spec"]["streaming"])
+        self.assertIn("allenai/c4", h["data_note"])
+        self.assertIn("not gated", h["data_note"].lower())
+
+    def test_healing_data_fallback(self):
+        from bistro_local.prune import corpus
+        old = corpus._c4_reachable
+        try:
+            corpus._c4_reachable = lambda: False
+            d = corpus.healing_data()
+            self.assertEqual(d["data_subset"], "")
+            self.assertFalse(d["streaming"])
+            self.assertTrue(Path(d["data"]).is_file())   # the built-in corpus stands in
+            corpus._c4_reachable = lambda: True
+            d = corpus.healing_data()
+            self.assertEqual(d["data"], "allenai/c4")
+            self.assertEqual(d["data_subset"], "en")
+            self.assertTrue(d["streaming"])
+        finally:
+            corpus._c4_reachable = old
 
 
 if __name__ == "__main__":

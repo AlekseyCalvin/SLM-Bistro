@@ -76,10 +76,10 @@ def prune_estimate(q, b):
 
 
 def heal_data(q, b):
-    """The healing recipe's dataset: WikiText-2 raw fetched once (its standard non-gated stand-in for C4), with the
-    built-in corpus as the fallback. Returns the JSONL path the ATELIER draft should use as Data."""
+    """The healing recipe's data fields: allenai/c4 (config en, streamed — the corpus Gromov et al. healed on, not
+    gated, ODC-BY), with the built-in general-text corpus as the offline fallback."""
     from ..prune.corpus import healing_data
-    return {"data": str(healing_data(int(_arg(q, b, "rows", 3000) or 3000)))}
+    return healing_data()
 
 
 def _map_remote(repo: str) -> dict:

@@ -18,8 +18,10 @@ Target 1 is therefore verified as: the same depth-prune flow run once with `fram
 
 QLoRA, rank 64, α = rank, dropout 0.05, LoRA on the FFN modules only (gate/up/down), C4 data, global batch 16,
 5000 steps, cosine schedule, 100 warm-up steps, peak LR 3e-4 (the models' pretraining LR; 2e-4 for Phi-2).
-C4 is gated, so the pre-filled Data is a small built-in general-text corpus (`bistro_local/prune/heal.jsonl`,
-written next to the package) and the recipe note says to point Data at a larger corpus for the full effect.
+The earlier note here said C4 is gated; it is not. Hub API on 2026-12-01: `allenai/c4` has gated False, private
+False, license ODC-BY, and the English config streams fine. The pre-filled Data is therefore `allenai/c4`
+(config `en`, split `train`, streamed, so nothing large downloads; the row cap stops the read), with the built-in
+general-text corpus (`bistro_local/prune/heal.jsonl`) as the offline fallback when the Hub is unreachable.
 The recipe is pre-filled with the paper's numbers and editable, as the brief asks; on this 16 GB machine a person
 will typically cut the steps/batch before running.
 

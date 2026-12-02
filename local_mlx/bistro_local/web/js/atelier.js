@@ -1315,8 +1315,13 @@ export async function mountAtelier() {
         draftDelay = 250;
         if (disposed)
             return;
-        if (draftVersion == null)
+        if (draftVersion == null) {
             draftVersion = r.v;
+            // First poll: adopt the version number, but an agent's spec (e.g. the Prune tab's Heal button) set
+            // while this page was closed must still be applied, or it is silently dropped.
+            if (r.by !== 'page' && r.spec)
+                applyRecipe({ name: 'Settings from an agent', spec: r.spec });
+        }
         else if (r.v > draftVersion) {
             draftVersion = r.v;
             if (r.by !== 'page' && r.spec)

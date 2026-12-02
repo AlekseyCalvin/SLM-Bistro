@@ -313,8 +313,18 @@ def load_rows(s: dict):
             random.Random(int(s.get('seed') or 42)).shuffle(rows)
         return rows[:cap] if cap else rows
     else:
-        ds = datasets.load_dataset(src, s.get("data_subset") or None, split=split,
+        streaming = bool(s.get("streaming"))
+        ds = datasets.load_dataset(src, s.get("data_subset") or None, split=split, streaming=streaming,
                                    token=os.environ.get("HF_TOKEN") or None)
+        if streaming:
+            # A streamed Hub dataset: cap with islice (len/select do not exist on an IterableDataset), so a
+            # small row cap really reads only that many rows and nothing large downloads.
+            if s.get("shuffle", True):
+                ds = ds.shuffle(buffer_size=10_000, seed=int(s.get("seed") or 42))
+            if cap:
+                import itertools
+                return list(itertools.islice(ds, cap))
+            return ds
     if s.get("shuffle", True):
         ds = ds.shuffle(seed=int(s.get("seed") or 42))
     if cap:

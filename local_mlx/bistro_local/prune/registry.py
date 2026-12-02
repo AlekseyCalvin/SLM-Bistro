@@ -12,15 +12,14 @@ from pathlib import Path
 # ATELIER's recipe for healing a depth-pruned model, straight from Gromov et al. 2024 (arXiv:2403.17887v2,
 # Appendix B): QLoRA, rank 64, α = rank, dropout 0.05, LoRA on the FFN modules only, C4 data, global batch 16,
 # 5000 steps, cosine schedule, 100 warm-up steps, peak LR 3e-4 (the models' pretraining rate; 2e-4 for Phi-2).
-# C4 is gated, so the pre-filled data is the built-in general-text stand-in; the person points at a larger corpus
-# for the full effect. Every number is editable in ATELIER before the run starts.
+# C4 is not gated (Hub API, 2026-12-01: gated False, ODC-BY), so the pre-filled data is allenai/c4 config "en",
+# streamed — nothing large downloads; the built-in general-text corpus is the offline fallback. Every number is
+# editable in ATELIER before the run starts.
 def healing() -> dict:
-    from .corpus import ensure_heal_data
-    data = str(ensure_heal_data())
     return {
         "name": "Heal after depth pruning · Gromov et al. 2024",
         "source": "arXiv:2403.17887 Appendix B (QLoRA r64, α=r, dropout 0.05, FFN-only, C4, batch 16, 5000 steps, cosine, warm-up 100, peak LR 3e-4). The paper trains on a 4-bit base (QLoRA); the pre-fill uses plain LoRA because merging a 4-bit base dequantizes it and keeps the quantization error (see the note). Switch Adapter to QLoRA on a GPU if you want the paper's exact base.",
-        "data_note": "C4 is gated; the default Data is WikiText-2 raw (its standard non-gated stand-in) when reachable, else the app's built-in corpus. The paper healed on 164M–328M C4 tokens; scale the data and steps for the full effect.",
+        "data_note": "The paper healed on C4; the default Data is allenai/c4 (config en, streamed — nothing large downloads, not gated, ODC-BY), and without a connection it falls back to the app's built-in general-text corpus. The paper healed on 164M–328M C4 tokens; scale the row cap and steps for the full effect.",
         "spec": {
             "method": "cpt",
             "adapter": "lora",
@@ -28,7 +27,10 @@ def healing() -> dict:
             "lora_alpha": 64,
             "lora_dropout": 0.05,
             "target_modules": ["gate_proj", "up_proj", "down_proj"],
-            "data": data,
+            "data": "allenai/c4",
+            "data_subset": "en",
+            "data_split": "train",
+            "streaming": True,
             "max_samples": 2000,
             "shuffle": False,
             "batch_size": 1,

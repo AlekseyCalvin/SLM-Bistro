@@ -878,6 +878,9 @@ class TrainingInputs:
                          ('template_repo','tokenizer'),('data','dataset')):
             raw = str(self.spec.get(key) or '')
             if not raw or Path(raw).expanduser().exists() or ':' in raw:continue
+            # Streamed Hub data is read by the trainer over the network; nothing is staged, so no lease and no
+            # space check against the whole dataset's manifest (C4 would want terabytes).
+            if key == 'data' and self.spec.get('streaming'):continue
             # Template donors need their tokenizer, not their weights.
             patterns = ['*.json','*.jinja','*.model','*.txt','*.tiktoken','*.py'] if key=='template_repo' else None
             lease = Lease(raw,kind=kind,token=os.environ.get('HF_TOKEN'),allow_patterns=patterns)

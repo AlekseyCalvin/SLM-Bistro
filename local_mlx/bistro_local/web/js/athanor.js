@@ -548,7 +548,12 @@ export function mountAthanor() {
                       const healSpec = { ...(rec.spec || {}), model: target, name: 'heal-' + (info.value.spec.name || 'model') };
                       try {
                         const d = await api('/api/athanor/heal_data');
-                        if (d?.data) healSpec.data = d.data;
+                        if (d?.data) {
+                          healSpec.data = d.data;
+                          if (d.data_subset != null) healSpec.data_subset = d.data_subset;
+                          if (d.data_split != null) healSpec.data_split = d.data_split;
+                          if (d.streaming != null) healSpec.streaming = d.streaming;
+                        }
                       } catch { /* keep the built-in fallback */ }
                       await api('/api/train/draft', { set: healSpec, by: 'prune' });
                       toast({ kind: 'ok', text: 'Healing recipe filled in ATELIER · edit and run it' });
