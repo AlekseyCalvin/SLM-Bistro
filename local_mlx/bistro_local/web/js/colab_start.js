@@ -70,9 +70,11 @@ export function openColabStart({ model = '', target = '' } = {}) {
         }));
         if (!offers.length) gpus.append(h('div', { class: 'cs-empty' }, acct?.connected ? 'No GPUs offered right now; refresh in a minute.' : 'Sign in to see the GPUs your account offers.'));
         if (!idleIn.value) idleIn.value = String(compute?.caps?.colab_idle_minutes || 15);
-        const live = compute?.sessions?.find(s => ['starting', 'ready', 'busy'].includes(s.state));
-        start.disabled = busy || !chosen || !modelIn.value.trim() || !!live;
-        if (live && !busy) status.textContent = `${live.name || 'A machine'} is already ${live.state === 'starting' ? 'starting' : 'running'}; stop it in Compute to start another.`;
+        const live = (compute?.sessions || []).filter(s => ['starting', 'ready', 'busy'].includes(s.state));
+        start.disabled = busy || !chosen || !modelIn.value.trim();
+        if (live.length && !busy) status.textContent = `${live.map(s => (s.name || 'A machine').replace(/ · Standard$/, '')).join(' and ')} ${live.length > 1 ? 'are' : 'is'} running. ` +
+          'Start adds another machine and loads the model there; the chat moves to it, and the running machines stay up for training, merges or evaluation until you stop them.';
+        else if (!busy && /already (starting|running)/.test(status.textContent)) status.textContent = '';
       }
 
       start.onclick = async () => {
@@ -107,26 +109,33 @@ export function openColabStart({ model = '', target = '' } = {}) {
 
 // Once the machine is up, hand the model to the setup deck's own Load on that machine.
 export function mountColabStart() {
-  let handled = '';
-  try { handled = sessionStorage.getItem('bistro.colab.handled') || ''; } catch {}
+  // Several machines may start at once; each launch's ready or failed state is handled once, by id.
+  const handled = new Set();
+  try { for (const key of JSON.parse(sessionStorage.getItem('bistro.colab.handled') || '[]')) handled.add(key); } catch {}
+  const mark = key => {
+    handled.add(key);
+    try { sessionStorage.setItem('bistro.colab.handled', JSON.stringify([...handled].slice(-20))); } catch {}
+  };
   // Keep the stop handle: Signalium holds watchers through WeakRefs, so an effect nobody references is collected
   // and silently stops reacting (2026-12-01: the T4 came up and nothing loaded).
   UI.stopColabLaunch?.();
   UI.stopColabLaunch = effect(() => {
-    const launch = topic('colab_launch').value;
-    if (!launch?.id) return;
-    if (launch.state === 'failed' && handled !== launch.id + ':failed') {
-      handled = launch.id + ':failed';
-      toast({ kind: 'err', title: 'Colab machine did not start', text: launch.error || 'See Activity for the provider’s message.' });
+    const value = topic('colab_launch').value;
+    if (!value?.id) return;
+    const launches = Object.values(value.launches || { [value.id]: value }).sort((a, b) => (a.started || 0) - (b.started || 0));
+    for (const launch of launches) {
+      if (launch.state === 'failed' && !handled.has(launch.id + ':failed')) {
+        mark(launch.id + ':failed');
+        toast({ kind: 'err', title: (launch.name || 'Colab machine') + ' did not start', text: launch.error || 'See Activity for the provider’s message.' });
+      }
+      if (launch.state !== 'ready' || handled.has(launch.id)) continue;
+      mark(launch.id);
+      if (topic('engine').value?.remote?.session_id === launch.id) continue;   // already loaded there
+      (async () => {
+        await UI.modelPanel?.useMachine?.(launch.id);
+        await UI.modelPanel?.load?.(launch.model);
+      })().catch(e => toast({ kind: 'err', title: 'Load on Colab failed', text: String(e.message || e) }));
     }
-    if (launch.state !== 'ready' || handled === launch.id) return;
-    handled = launch.id;
-    try { sessionStorage.setItem('bistro.colab.handled', handled); } catch {}
-    if (topic('engine').value?.remote?.session_id === launch.id) return;   // already loaded there
-    (async () => {
-      await UI.modelPanel?.useMachine?.(launch.id);
-      await UI.modelPanel?.load?.(launch.model);
-    })().catch(e => toast({ kind: 'err', title: 'Load on Colab failed', text: String(e.message || e) }));
   });
   // A Colab entry in the Menu row, beside Load and Setup.
   const addBarButton = () => {

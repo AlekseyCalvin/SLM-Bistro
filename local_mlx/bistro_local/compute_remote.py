@@ -108,9 +108,10 @@ RATES_FILE = paths.SETTINGS_DIR / 'colab-rates.json'
 class ColabError(RuntimeError):
     """A Colab refusal with the step that helps, shown as the error's action (progress.failure reads `.action`)."""
 
-    def __init__(self, message, action):
+    def __init__(self, message, action, refused=False):
         super().__init__(message)
         self.action = action
+        self.refused = refused  # Colab declined the request outright, so nothing was assigned and nothing needs release
 
 def _measured_rates():
     try:
@@ -225,8 +226,11 @@ def _colab_control(action, *args, timeout=30):
         except ValueError:
             failed = {}
         if failed.get('reason') == 'capacity':
-            raise ColabError('Colab refused the assignment: no capacity for this machine on the account right now.',
-                             'Stop a machine you no longer use, or pick another machine in the Colab pop-up, then retry.')
+            # HTTP 412 on assign (the CLI's TooManyAssignmentsError): the account already holds as many machines
+            # as Colab allows it right now. Colab declines before allocating anything.
+            raise ColabError('Colab declined another machine: the account already has as many machines assigned as Colab allows it right now (HTTP 412).',
+                             'Stop a machine you no longer use (the machines pop-up lists every assignment on the account), then retry.',
+                             refused=True)
         status = failed.get('status')
         if isinstance(status, int) and 500 <= status < 600:
             # The CLI has already retried 502/503/504 within this call.
@@ -637,13 +641,19 @@ def snapshot(publish=True):
                'colab_signin': _COLAB_LOGIN_STATE}
         if publish:
             from .lean.state import publish as emit, read
-            active = next((s for s in sessions if s['state'] in LIVE), None)
-            for topic, value in (('compute', out), ('remote_machine', machine_status(active) if active else None)):
+            engine = read(['engine'])['topics'].get('engine') or {}
+            remote = (engine.get('remote') or {}).get('session_id')
+            # The masthead shows the machine the chat runs on (else the newest live one) and names the others.
+            live = [s for s in sessions if s['state'] in LIVE]
+            active = next((s for s in live if s['id'] == remote), live[-1] if live else None)
+            badge = None
+            if active:
+                badge = machine_status(active)
+                badge['others'] = [{'id': s['id'], 'name': s['name'], 'state': s['state']} for s in live if s is not active]
+            for topic, value in (('compute', out), ('remote_machine', badge)):
                 if topic not in _PUBLISHED or _PUBLISHED[topic] != value:
                     _PUBLISHED[topic] = value
                     emit(topic, value)
-            engine = read(['engine'])['topics'].get('engine') or {}
-            remote = (engine.get('remote') or {}).get('session_id')
             if remote and any(s['id'] == remote and s['state'] == 'stopped' for s in sessions):
                 emit('engine', {'loaded': False})
     return out
@@ -946,7 +956,7 @@ def start(body):
         raise ValueError('Colab has paid compute units. Free mode cannot isolate them; use an account with zero paid units.')
     with LOCK:
         d = _load()
-        if any(s['state'] in LIVE for s in d['sessions']): raise ValueError('Stop the active Bistro machine before starting another.')
+        # Several machines may run at once (a T4 serving chat while an L4 trains); each surface names its own.
         if caps_on and (q['minutes'] > d['caps']['max_minutes'] or q['unit_cap'] and (
                 d['caps']['colab_max_units'], d['caps']['colab_usd_per_unit']) != (q['unit_cap'], q['unit_price'])
                 or sum(_cost(x) for x in d['sessions']) + q['reserved_usd'] > d['caps']['max_usd'] + 1e-9):
@@ -1044,7 +1054,14 @@ def _provision(s):
                 exact = [p for p in pods if p.get('name') == s['resource_name']]
                 if len(exact) == 1: _update(sid, resource=exact[0]['id'])
             except Exception: pass
-        _update(sid, error=f'{exc} {exc.action}' if getattr(exc, 'action', None) else f'{type(exc).__name__}: {exc}')
+        error = f'{exc} {exc.action}' if getattr(exc, 'action', None) else f'{type(exc).__name__}: {exc}'
+        action = getattr(exc, 'action', None)  # the load timeline shows it as the failure's next step
+        if getattr(exc, 'refused', False):
+            # Nothing was assigned, so there is nothing to release; the session ends with Colab's reason.
+            _update(sid, state='stopped', ended=time.time(), error=error, error_action=action, release_claim_until=0)
+            snapshot()
+            return
+        _update(sid, error=error, error_action=action)
         try: stop(sid)
         except Exception: pass
 
@@ -1087,14 +1104,31 @@ def stop(sid):
                 raise RuntimeError('Colab has not confirmed release. Refresh assignments or retry Stop.')
     except Exception as exc:
         with LOCK:
-            if _get(sid)['state'] == 'stopped': return snapshot()
-            _update(sid, state='release_failed', release_claim_until=0, error=str(exc))
+            current = _get(sid)
+            if current['state'] == 'stopped': return snapshot()
+            # Keep why the machine stopped (a 503, an idle limit) apart from the pending release, so the reason
+            # survives once a later attempt confirms the release.
+            cause = current['cause'] if 'cause' in current else current.get('error') or ''
+            _update(sid, state='release_failed', release_claim_until=0, error=str(exc), cause=cause)
         raise
     with LOCK:
-        if _get(sid)['state'] == 'stopped': return snapshot()
-        _update(sid, state='stopped', ended=time.time(), job=None, release_claim_until=0)
+        current = _get(sid)
+        if current['state'] == 'stopped': return snapshot()
+        error = current['cause'] if 'cause' in current else current.get('error') or ''
+        _update(sid, state='stopped', ended=time.time(), job=None, release_claim_until=0, error=error)
     if s['provider'] == 'colab': refresh_colab_after_release(sid)
     return snapshot()
+
+
+def _unit_share(sid, sessions):
+    """This machine's share of the account's paid consumption among the assigned, metered Colab machines."""
+    live = [s for s in sessions if s.get('provider') == 'colab' and s.get('state') in LIVE and _track_units(s)
+            and (s.get('assignment_id') or s.get('id') == sid)]
+    if len(live) <= 1:
+        return 1.0
+    weights = {s['id']: _cu_hr(s.get('accelerator'), s.get('shape'))[0] for s in live}
+    total = sum(weights.values())
+    return weights.get(sid, 0.0) / total if total > 0 else 1.0 / len(live)
 
 
 def _meter(sid):
@@ -1107,9 +1141,14 @@ def _meter(sid):
             if s['state'] not in LIVE:
                 return
             now = time.time()
-            used = max(s.get('units_used', 0), s['unit_balance'] - balance)
+            # The balance and rate are the account's. With several machines live, each is charged its share of the
+            # drop since its own last reading, by units per hour; alone, it is charged the whole drop as before.
+            share = _unit_share(sid, _load()['sessions'])
+            drop = max(0.0, s.get('meter_balance', s['unit_balance']) - balance)
+            used = s.get('units_used', 0) + drop * share
+            rate = rate * share
             estimate = max(used, _estimated_units(s, now))
-            _update(sid, units_used=used, estimated_units=estimate, unit_rate=rate, meter_at=now)
+            _update(sid, units_used=used, estimated_units=estimate, unit_rate=rate, meter_at=now, meter_balance=balance)
         # Stop before the unit cap when the person enabled one, allowing a full minute at the
         # observed rate for the next read and the release request.
         if s.get('unit_cap') and estimate + rate / 60 >= s['unit_cap']:

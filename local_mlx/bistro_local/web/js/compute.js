@@ -69,7 +69,7 @@ export function machineButton(onSelect, { provider, label = providerNames[provid
   return pick;
 }
 
-function openMachines(onSelect, canUse = available, sessionId = null, provider = 'colab', estimate) {
+function openMachines(onSelect, canUse = available, sessionId = null, provider = 'colab', estimate, focus = null) {
   const title = providerNames[provider] + ' machines';
   const colab = provider === 'colab';
   openDialog('nx-remote-machines', {
@@ -93,7 +93,9 @@ function openMachines(onSelect, canUse = available, sessionId = null, provider =
       const idleInfo = h('div', { class: 'nx-remote-feedback' });
       const assignments = h('div', { class: 'nx-remote-fields', hidden: true });
       const readings = machineReadings();
-      let state, active, quote, stoppingId, busy = false, gone = false, offerKey = '';
+      // Several machines may be live at once; `picked` is the one shown, or 'new' to start another.
+      let state, active, quote, stoppingId, busy = false, gone = false, offerKey = '', picked = focus;
+      const switcher = h('div', { class: 'nx-remote-actions', hidden: true });
       scope.add(() => { gone = true; });
 
       async function act(action) {
@@ -172,8 +174,11 @@ function openMachines(onSelect, canUse = available, sessionId = null, provider =
         stoppingId = null;
         invalidate();
         set(statusLine, 'Requesting the selected machine…');
-        draw(await call('start', { target: q.offer.id, minutes: q.minutes, reserved_usd: q.reserved_usd,
-          ...(colab ? { idle_minutes: q.idle_minutes } : {}), dry_run: false }));
+        const before = new Set(state.sessions.map(s => s.id));
+        const next = await call('start', { target: q.offer.id, minutes: q.minutes, reserved_usd: q.reserved_usd,
+          ...(colab ? { idle_minutes: q.idle_minutes } : {}), dry_run: false });
+        picked = next.sessions.find(s => !before.has(s.id))?.id || null;
+        draw(next);
         set(statusLine, '');
       }), 'run');
       const inputs = Object.fromEntries(Object.entries(colabCaps).map(([key, [label, props]]) => [key, number(label, props)]));
@@ -198,7 +203,7 @@ function openMachines(onSelect, canUse = available, sessionId = null, provider =
       const session = h('div', { class: 'nx-remote-fields', hidden: true },
         h('div', { class: 'nx-remote-actions' }, identity, phase), details, readings.el, idleInfo,
         h('div', { class: 'nx-remote-actions' }, use, notebook, stop));
-      body.append(h('div', { class: 'nx-remote-fields' }, accountInfo, choose, session, assignments, statusLine));
+      body.append(h('div', { class: 'nx-remote-fields' }, accountInfo, switcher, choose, session, assignments, statusLine));
       function update() {
         choose.hidden = !!active || !!sessionId;
         session.hidden = !active;
@@ -243,7 +248,17 @@ function openMachines(onSelect, canUse = available, sessionId = null, provider =
           clearPreview();
         }
         state = next;
-        active = next.sessions.find(s => s.provider === provider && s.state !== 'stopped' && (!sessionId || s.id === sessionId));
+        const live = next.sessions.filter(s => s.provider === provider && s.state !== 'stopped');
+        if (picked && picked !== 'new' && !live.some(s => s.id === picked)) picked = null;
+        active = sessionId ? live.find(s => s.id === sessionId) : picked === 'new' ? null : live.find(s => s.id === picked) || live[0];
+        const rows = JSON.stringify([live.map(s => [s.id, s.name, s.state]), active?.id || picked || '']);
+        if (switcher.dataset.rows !== rows) {
+          switcher.dataset.rows = rows;
+          switcher.hidden = !!sessionId || !live.length;
+          switcher.replaceChildren(...live.map(s => button(s.name.replace(/ · Standard$/, '') + ' · ' + status(s.state),
+            () => { picked = s.id; draw(state); }, active?.id === s.id ? 'tog on' : 'open')),
+            button('Another machine…', () => { picked = 'new'; clearPreview(); draw(state); }, active ? 'open' : 'tog on'));
+        }
         const account = next.providers.find(p => p.id === provider);
         if (colab) {
           if (!idleEdited) idleMinutes.value = next.caps.colab_idle_minutes;
@@ -384,7 +399,7 @@ export function mountMachineTelemetry(mast) {
   const summary = ['tl-chip', 'tl-name', 'tl-n', 'tl-n', 'tl-n'].map(className => h('span', { class: className }));
   const button = h('button', { type: 'button', class: 'nx-remote-status nx-telem-bar', hidden: true,
     'aria-label': 'Remote machine status', 'aria-haspopup': 'dialog',
-    onclick: () => { if (machine) openMachines(null, available, machine.id, machine.provider); },
+    onclick: () => { if (machine) openMachines(null, available, null, machine.provider, undefined, machine.id); },
   }, h('span', { class: 'nx-remote-full' }, h('span', { class: 'tl-line' }, provider, phase), readings.el),
   h('span', { class: 'nx-remote-summary' }, summary), h('span', { class: 'nx-remote-dot', 'aria-hidden': 'true' }));
   const host = h('div', { class: 'nx-remote-telem' }, button);
@@ -436,7 +451,9 @@ export function mountMachineTelemetry(mast) {
     const units = s.units == null ? '' : Number(s.units).toFixed(3) + ' CU';
     [provider.textContent, gpu, units, money(s.cost_usd), idle(s) || 'Left ' + remaining(s)].forEach((value, i) => set(summary[i], value));
     summary[2].hidden = !units;
-    const label = [s.name.replace(/ · Standard$/, ''), status(s.state), ...metrics].join(' · ');
+    const others = (s.others || []).map(o => o.name.replace(/ · Standard$/, '') + ' ' + status(o.state).toLowerCase());
+    const label = [s.name.replace(/ · Standard$/, ''), status(s.state), ...metrics].join(' · ') +
+      (others.length ? ' · also ' + others.join(', ') : '');
     button.setAttribute('aria-label', label);
     button.dataset.tiph = label;
     button.dataset.tip = 'Open machine controls.';

@@ -2715,6 +2715,8 @@ Runs a model on a Google Colab GPU from this one pop-up; everything after it hap
 
 Pick a GPU and a model and press **Start**. The app asks Colab for the machine, and the load panel shows each step as it happens: requested, assigned, connecting, GPU attached. Then the model loads on that machine through the same setup deck and load timeline as a local load, with the deck's choices (precision, speculative decoding, cache, adapters) carried across. From then on the model answers in the BISTRO chat, its speed and logs land in the usual places, and ATELIER can train on the same machine.
 
+Several machines can run at once. Starting another while one runs leaves the first up, so a T4 can keep serving chat while an L4 trains in ATELIER, or the chat can move to a new machine while the old one finishes a merge. The masthead shows the machine the chat uses and names the others; its machines pop-up switches between them and starts another. Each ATELIER, ATHANOR or SALON target names the machine it runs on. Colab reports one balance and one hourly rate for the whole account, so with paid units each machine's meter takes its share of the drop in proportion to its hourly rate.
+
 On Colab Pro, 100 compute units cost $10. Rates measured in 2026 put a T4 at about $0.12 an hour, an L4 at about $0.17, an A100 at about $0.54, the 96 GB G4 at about $0.90 and an H100 at about $1.80. The free-tier T4 costs nothing. A 7–9B model in 8-bit or 4-bit fits comfortably on a T4's 15 GB or an L4's 22.5 GB.
 
 Typical: free T4 for 7–9B quantized chat; L4 for FP8 and faster prefill; A100, G4 or H100 for 30B-class and large mixture-of-experts models, or training.

@@ -102,6 +102,9 @@ class ControlLimitTests(TestCase):
         denied = self._call("assignments", json.dumps({"status": 401, "reason": None, "kind": "ColabRequestError"}), 1)
         self.assertEqual(denied["error"], "Colab returned HTTP 401.")
         self.assertEqual(denied["action"], "Refresh the Colab account in the pop-up, then retry.")
+        declined = self._call("start-guarded", json.dumps({"status": 412, "reason": "capacity", "kind": "TooManyAssignmentsError"}), 1)
+        self.assertIn("as many machines assigned as Colab allows", declined["error"])
+        self.assertIn("HTTP 412", declined["error"])
         unnamed = self._call("assignments", "not json", 1)
         self.assertEqual(unnamed["error"], "Colab request failed. Check the Google connection and try again.")
 
@@ -276,6 +279,76 @@ class BillingTests(TestCase):
         stop.assert_not_called()
         self.assertAlmostEqual(row["units"], 0.08, places=4)
         self.assertAlmostEqual(row["cost_usd"], 0.008, places=4)
+
+    def test_two_live_machines_split_the_account_meter_by_rate(self):
+        # Colab reports one balance and one rate for the account; two machines share them by units per hour.
+        base = {"provider": "colab", "state": "ready", "hardware": {}, "started": 100, "deadline": 9000,
+                "price_hr": 0, "track_units": True, "unit_cap": 0, "unit_balance": 50.0, "unit_price": .1,
+                "units_used": 0, "unit_rate": 0, "meter_at": 100, "shape": "STANDARD"}
+        l4 = dict(base, id="l4", name="Colab L4", accelerator="L4", assignment_id="a-l4")
+        t4 = dict(base, id="t4", name="Colab T4", accelerator="T4", assignment_id="a-t4")
+        compute_remote._save({"sessions": [l4, t4]})
+        rates = {"L4": 1.8, "T4": 1.2}
+        with (patch("bistro_local.compute_remote.time.time", return_value=200),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda model, shape: (rates[model], "measured")),
+              patch.object(compute_remote, "_colab_info", return_value=(49.7, 3.0)),
+              patch.object(compute_remote, "stop") as stop):
+            compute_remote._meter("l4")
+            compute_remote._meter("t4")
+            rows = {s["id"]: s for s in compute_remote._load()["sessions"]}
+        stop.assert_not_called()
+        self.assertAlmostEqual(rows["l4"]["units_used"], 0.18)
+        self.assertAlmostEqual(rows["t4"]["units_used"], 0.12)
+        self.assertAlmostEqual(rows["l4"]["unit_rate"], 1.8)
+        self.assertAlmostEqual(rows["t4"]["unit_rate"], 1.2)
+        # The next reading charges only the drop since each machine's own last reading.
+        with (patch("bistro_local.compute_remote.time.time", return_value=300),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda model, shape: (rates[model], "measured")),
+              patch.object(compute_remote, "_colab_info", return_value=(49.6, 3.0))):
+            compute_remote._meter("l4")
+            rows = {s["id"]: s for s in compute_remote._load()["sessions"]}
+        self.assertAlmostEqual(rows["l4"]["units_used"], 0.24)
+
+    def test_declined_assignment_ends_the_session_without_a_release(self):
+        # A 412 means Colab allocated nothing; the session stops with Colab's reason instead of "release pending".
+        session = {"id": "second", "name": "Colab T4", "provider": "colab", "state": "starting", "hardware": {},
+                   "started": 100, "deadline": 9000, "price_hr": 0, "error": "", "target": "colab:T4", "resource": "bistro-second"}
+        compute_remote._save({"sessions": [session]})
+        declined = compute_remote.ColabError("Colab declined another machine (HTTP 412).", "Stop a machine, then retry.", refused=True)
+        with (patch.object(compute_remote, "_managed_colab", side_effect=declined),
+              patch.object(compute_remote, "stop") as stop):
+            compute_remote._provision(dict(session))
+        stop.assert_not_called()
+        row = compute_remote._load()["sessions"][0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertIn("HTTP 412", row["error"])
+
+    def test_release_keeps_the_reason_the_machine_stopped(self):
+        session = {"id": "l4", "name": "Colab L4", "provider": "colab", "state": "starting", "hardware": {},
+                   "started": 100, "deadline": 9000, "price_hr": 0, "resource": "bistro-l4", "assignment_request": "r",
+                   "error": "Colab is unavailable for now (HTTP 503). Retry in a few minutes."}
+        compute_remote._save({"sessions": [session]})
+        with (patch.object(compute_remote, "_managed_colab", side_effect=[{"released": False}, {"released": True}]),
+              patch.object(compute_remote, "refresh_colab_after_release")):
+            with self.assertRaises(RuntimeError):
+                compute_remote.stop("l4")
+            pending = compute_remote._load()["sessions"][0]
+            self.assertEqual(pending["state"], "release_failed")
+            self.assertIn("not confirmed release", pending["error"])
+            compute_remote.stop("l4")
+        row = compute_remote._load()["sessions"][0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertIn("HTTP 503", row["error"])
+
+    def test_badge_follows_the_chat_machine_and_names_the_others(self):
+        base = {"provider": "colab", "state": "ready", "hardware": {}, "started": 100, "deadline": 9000, "price_hr": 0}
+        compute_remote._save({"sessions": [dict(base, id="t4", name="Colab T4"), dict(base, id="l4", name="Colab L4")]})
+        engine = {"topics": {"engine": {"remote": {"session_id": "t4"}}}}
+        with (patch("bistro_local.lean.state.publish") as publish, patch("bistro_local.lean.state.read", return_value=engine)):
+            compute_remote.snapshot()
+        badge = next(c.args[1] for c in publish.call_args_list if c.args[0] == "remote_machine")
+        self.assertEqual(badge["id"], "t4")
+        self.assertEqual([o["name"] for o in badge["others"]], ["Colab L4"])
 
     def test_chat_and_training_share_session_and_unload_keeps_vm_alive(self):
         from bistro_local.engine import remote_runtime

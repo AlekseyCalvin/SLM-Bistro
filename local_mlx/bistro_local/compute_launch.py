@@ -16,20 +16,25 @@ from . import compute_remote as C
 from . import progress
 
 _LOCK = threading.Lock()
-_STATE: dict = {}
+_LAUNCHES: dict[str, dict] = {}   # session id -> that launch's state; several machines may start at once
+_CURRENT = ""                     # the newest launch, which owns the load timeline
 
 
-def _publish(**values) -> dict:
+def _publish(sid: str, **values) -> dict:
     with _LOCK:
-        _STATE.update(values, updated=time.time())
-        value = dict(_STATE)
+        row = _LAUNCHES.setdefault(sid, {"id": sid})
+        row.update(values, updated=time.time())
+        value = dict(row, launches={k: dict(v) for k, v in _LAUNCHES.items()})
     progress.publish("colab_launch", value)
     return value
 
 
 def state(q=None, body=None) -> dict:
+    """The newest launch, or the one named by `id`; `launches` holds every launch of this app run."""
+    sid = str((body or {}).get("id") or (q or {}).get("id") or "")
     with _LOCK:
-        return dict(_STATE)
+        row = _LAUNCHES.get(sid or _CURRENT) or {}
+        return dict(row, launches={k: dict(v) for k, v in _LAUNCHES.items()})
 
 
 def _detail(s: dict, name: str) -> str:
@@ -50,27 +55,35 @@ def _attached(s: dict, name: str) -> str:
 
 def _watch(sid: str, model: str, name: str) -> None:
     last = ""
+    owns = lambda: _CURRENT == sid   # an older launch keeps its own state but leaves the load timeline to the newest
     while True:
         try:
             s = C._get(sid)
         except Exception as exc:
-            progress.failure(RuntimeError(f"Lost track of the machine: {exc}"))
-            _publish(state="failed", error=str(exc))
+            if owns():
+                progress.failure(RuntimeError(f"Lost track of the machine: {exc}"))
+            _publish(sid, state="failed", error=str(exc))
             return
         if s["state"] == "ready":
-            progress.stage("machine", detail=_attached(s, name), status="done")
-            progress.carry(model)
-            _publish(state="ready", hardware=s.get("hardware") or {})
+            if owns():
+                progress.stage("machine", detail=_attached(s, name), status="done")
+                progress.carry(model)
+            _publish(sid, state="ready", hardware=s.get("hardware") or {})
             return
         if s["state"] in ("stopping", "stopped", "release_failed"):
-            message = s.get("error") or f"The machine was released before it was ready ({s['state']})."
-            progress.failure(RuntimeError(message))
-            _publish(state="failed", error=message)
+            message = s.get("cause") or s.get("error") or f"The machine was released before it was ready ({s['state']})."
+            if owns():
+                action = s.get("error_action")
+                if action and message.endswith(action):
+                    message = message[: -len(action)].strip()
+                progress.failure(C.ColabError(message, action) if action else RuntimeError(message))
+            _publish(sid, state="failed", error=message)
             return
         detail = _detail(s, name)
         if detail != last:
-            progress.stage("machine", detail=detail, status="running")
-            _publish(detail=detail)
+            if owns():
+                progress.stage("machine", detail=detail, status="running")
+            _publish(sid, detail=detail)
             last = detail
         time.sleep(2)
 
@@ -82,9 +95,6 @@ def launch(q, body) -> dict:
     model = str(body.get("model") or "").strip()
     if not model:
         raise ValueError("Choose a model to run on the machine.")
-    with _LOCK:
-        if _STATE.get("state") == "starting":
-            raise ValueError("A machine is already starting; it will load its model when ready.")
     ask = {"target": target}
     for key in ("minutes", "idle_minutes"):
         if body.get(key) not in (None, ""):
@@ -100,11 +110,12 @@ def launch(q, body) -> dict:
     if not sid:
         raise RuntimeError("The machine request was not recorded; nothing was started.")
     name = offer.get("name") or target
+    global _CURRENT
     progress.start("Load model", model=model, runtime=f"{offer.get('provider', 'remote').title()} · {name}", phase="Start machine")
     progress.stage("machine", detail=f"Requesting {name}", status="running")
     with _LOCK:
-        _STATE.clear()
-    value = _publish(id=sid, model=model, target=target, name=name, state="starting", started=time.time(),
+        _CURRENT = sid
+    value = _publish(sid, model=model, target=target, name=name, state="starting", started=time.time(),
                      detail=f"Requesting {name}", error="")
     threading.Thread(target=_watch, args=(sid, model, name), name="colab-launch-" + sid, daemon=True).start()
     return value

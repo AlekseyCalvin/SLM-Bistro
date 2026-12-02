@@ -157,7 +157,7 @@ def main() -> int:
         sid = launch.get("id") or ""
         print("machine", sid, flush=True)
         while True:
-            state = post("/api/colab/launch-state", {})
+            state = post("/api/colab/launch-state", {"id": sid})
             if state.get("state") == "ready":
                 break
             if state.get("state") == "failed":
