@@ -38,6 +38,57 @@ The full-cache comparison matched all 256 greedy tokens in the dedicated parity 
 
 A same-prefix logit comparison located the difference within a four-position verify block in each case. With full KV, the plain top-two log-probability gap was 0.25 nats and the verify row tied those two tokens. Forward KL from the plain row to the verify row was 0.00747. With affine 4-bit KV, the plain gap was 1.25 nats and the verify row favored the other token by 0.50 nats. Forward KL was 0.33242. The compressed discrepancy is larger than a rounded tie. This comparison identifies the affected rows. It leaves the source of the compressed-state drift open.
 
+## Reference parity
+
+The four arms used the same M3, runtime versions, snapshot revisions, 62-token prompt, full KV and 1,024 greedy tokens with EOS disabled. Each decode rate excludes model load and time to first token. `tests/gpu/mlx_dflash_reference.py` invokes stock `mlx_lm.stream_generate`, `stream_dflash_generate` from the editable `dflash-mlx/` checkout, and Bistro’s actual decode job with speculation off or the attached DFlash draft. Each arm starts with an empty target cache. The benchmark reads cached checkpoints and leaves the automatic-selection verdict file alone.
+
+| Arm | Decode tok/s, forward / reverse | Accepted / proposed, forward / reverse | Tokens per verify, forward / reverse | Block cap and most-used width | Peak MLX GiB |
+|---|---:|---:|---:|---|---:|
+| Stock MLX-LM | 35.25 / 16.91 | — | — | — | 2.38 |
+| Upstream DFlash | 37.52 / 16.21 | 695/1,694 / 677/1,544 | 3.11 / 2.95 | 16, mostly 4 | 3.45 |
+| Bistro plain | 8.53 / 15.75 | — | — | — | 2.38 |
+| Bistro DFlash | 13.24 / 16.70 | 677/1,543 / 695/1,663 | 2.96 / 3.12 | 16, mostly 4 | 3.40 |
+
+These initial runs had no cooldown. Stock and upstream themselves fell to less than half their first-pass rates as the order reversed. The first set had 4,835 MiB of system swap used at its start. Sampled endpoints declined to 4,507 MiB by the end of the reverse set. `ps` showed idle peer Bistro servers, and this experiment held the shared GPU lock. `powermetrics` required administrator access. The repeat records aggregate Metal utilization and the last submitter through IORegistry, and samples system swap every two seconds during decode.
+
+The four-arm repeat allowed 45 seconds before the set and between arms, and restored MLX’s default allocator pool before each arm so the reference runtime did not inherit Bistro’s limit. IORegistry reported 0% GPU utilization at the start. Bistro plain used its usual wiring-off and 512 MiB pool settings.
+
+| Arm | Decode tok/s | Accepted / proposed | Tokens per verify | Block cap and most-used width | Peak MLX GiB | Peak system swap MiB |
+|---|---:|---:|---:|---|---:|---:|
+| Stock MLX-LM | 30.77 | — | — | — | 2.38 | 4,467 |
+| Upstream DFlash | 38.80 | 677/1,544 | 2.95 | 16, mostly 4 | 3.40 | 4,612 |
+| Bistro plain | 32.89 | — | — | — | 2.38 | 4,612 |
+| Bistro DFlash | 37.52 | 677/1,543 | 2.96 | 16, mostly 4 | 3.40 | 4,612 |
+
+Bistro plain was 6.9% faster than stock in this set, and the bridge was 3.3% slower than upstream with the same number of accepted tokens. The speedup against each runtime’s own plain arm was 1.14× for Bistro and 1.26× upstream. The large initial gap depended on run conditions. GPU temperature and clocks were unavailable, so the measurements do not identify the specific system cause.
+
+The 384-token isolation used one loaded target. Bistro plain ran at 19.25, 18.88 and 18.98 tok/s with wiring off, model-sized and recommended, respectively, at a 512 MiB pool limit. With wiring off and MLX’s default pool, it ran at 19.21 tok/s. Bare `generate_step` ran at 19.52 and 19.93 with the default and 512 MiB pools. The reverse-set slowdown also affected the reference runtime. These measurements give no basis for raising Bistro’s default wiring or buffer limits. [MLX Metal allocator](https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/backend/metal/allocator.cpp)
+
+### Draft accounting and verify width
+
+In the initial two sets, each DFlash runtime accepted **1,372** tokens out of 2,048 emitted, or **67.0%** on upstream’s denominator. Bistro accepted **42.8%** of the proposals it made and upstream accepted **42.4%**. The README’s **86.43%** uses the emitted-token denominator on Qwen3.5-4B, a different checkpoint on a 64 GB M5 Max. [Upstream benchmark protocol and results](https://github.com/z-lab/dflash-mlx-fork#benchmarks)
+
+Both runtimes use a 16-position block at full width. The first position is the target-selected anchor, leaving up to 15 draft proposals. When the adaptive policy chooses a four-position block, both proposal and verify widths shrink to four positions. Upstream verified 4 positions in 269/329 and 303/347 cycles. Bistro did so in 303/346 and 271/328 cycles. Bistro’s runtime stats now carry the checkpoint block cap and the histogram of positions actually verified. The reference harness checks proposal counts against that histogram. This makes both denominators and the width observable from the real decode job.
+
+The bridge captures the same registered target layers, applies the draft’s feature projection and commits only the accepted target prefix into the next context. It materializes prompt chunks into the draft cache as they arrive. Upstream retains the projected prompt features and feeds them into its first draft call. Qwen3-4B has 36 target layers, so upstream’s verify-linear route was unavailable on this pair. Upstream’s copy-based drafter proposed 18 tokens in each initial run. Bistro’s accepted-token sum still matched upstream across the two runs.
+
+Changing the post-verify cache barrier to asynchronous evaluation measured 19.15 versus 19.58 tok/s with wiring off and 17.25 versus 18.29 with model-sized wiring, at 768 tokens. The asynchronous variant chose different widths in one pair and the full outputs diverged. The synchronous commit was faster in both pairs.
+
+At 768 tokens with model-sized wiring, fixed verify widths 4, 8 and 16 decoded at 15.57, 17.34 and 15.17 tok/s. Adaptive width decoded at 18.29 tok/s. Forcing width 16 increased the accepted-token count from 500 to 571 and reduced throughput in this run.
+
+### Correctness on the reference checkpoints
+
+The dedicated full-KV comparison matched all 256 greedy tokens through Bistro’s decode job. The three 1,024-token four-arm sets matched stock to Bistro plain throughout. Both DFlash paths first differed from plain at zero-based index 272, the rounded tie described above. The affine 4-bit KV mismatch recorded above remains open.
+
+`tests/gpu/mlx_dflash.py --sample-law` uses the real target and draft to capture the first row of a verify block with nontrivial proposal overlap. It compares 4,000 draws from Bistro’s batched rejection path with 4,000 direct draws from the same target distribution, following the section 4b check in `tests/gpu/mlx_fast_mtp.py`. Both cases use top-p 0.95 and top-k 20. TV is total variation distance.
+
+| Temperature | Rejection output TV | Direct draw TV | Observed acceptance | Expected acceptance | Batched vs serial target TV |
+|---|---:|---:|---:|---:|---:|
+| 0.6 | 0.0027 | 0.0010 | 0.2423 | 0.2383 | 0.0000 |
+| 1.0 | 0.0003 | 0.0131 | 0.6435 | 0.6456 | 0.0519 |
+
+The draws follow the batched verifier’s target law at both temperatures. The last column replays the same prefix one token at a time and then applies the same sampling filters. The temperature-1.0 case shows a difference between those two target rows. The locked hybrid test also matched 64 greedy tokens and confirmed that the new histogram accounts for every verified block and proposal.
+
 ## Checks
 
 - `python -m unittest tests.test_mlx_dflash tests.test_spec_auto tests.test_spec_flags tests.test_mlx_dory_selfspec` from `local_mlx/` covers the ladder, scoped fallback, resident-page boundary and sampler law.

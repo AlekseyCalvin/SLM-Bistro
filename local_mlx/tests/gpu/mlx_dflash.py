@@ -6,6 +6,7 @@ after caching the target and its registry draft. This script owns the GPU lock.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 from statistics import median
@@ -29,15 +30,19 @@ def main():
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--block", type=int, choices=range(2, 17))
     parser.add_argument("--hybrid-only", action="store_true")
+    parser.add_argument("--sample-law", action="store_true",
+                        help="Check the sampled rejection law on real target and draft rows")
     parser.add_argument("--record-verdict", action="store_true", help="Save the automatic-width A/B to Bistro's local verdicts")
     args = parser.parse_args()
-    if args.record_verdict and (args.hybrid_only or args.block or args.repeats < 2):
+    if args.record_verdict and (args.hybrid_only or args.sample_law or args.block or args.repeats < 2):
         parser.error("recording needs two or more pairs with the automatic block policy")
 
     lease = lock()
     try:
         if args.hybrid_only:
             check_hybrid()
+        elif args.sample_law:
+            check_sample_law()
         else:
             compare(args)
     finally:
@@ -256,6 +261,96 @@ def check_hybrid():
     got = [token for token, _ in session.generate()]
     print(f"Qwen3.5 DFlash hybrid (synthetic draft weights): identical {got == plain}, stats {stats}", flush=True)
     assert got == plain and stats["drafted"] > stats["accepted"]
+    widths = stats["verify_widths"]
+    assert stats["block_tokens"] == max(widths) == 4
+    assert sum(widths.values()) == stats["rounds"]
+    assert sum((width - 1) * count for width, count in widths.items()) == stats["drafted"]
+
+
+def check_sample_law():
+    """Compare the first token of a real verify block with draws from its target row."""
+    from unittest.mock import patch
+
+    import mlx.core as mx
+    from mlx_lm import load
+    from mlx_lm.generate import generation_stream
+    from mlx_lm.models.cache import make_prompt_cache
+    from mlx_lm.sample_utils import make_sampler
+
+    from bistro_local.dory_selfspec import make_mlx_probs_fn
+    from bistro_local.engine import spec_auto
+    from bistro_local.mlx_fast import dflash, spec
+
+    model, tok = load(spec_auto.snapshot(TARGET))
+    draft_repo = dflash.find_pair(TARGET).draft_ref
+    draft = dflash.load(model, TARGET, draft_repo, spec_auto.snapshot(draft_repo))
+    prompt = tok.apply_chat_template([{"role": "user", "content": PROMPT}],
+                                     add_generation_prompt=True, tokenize=True)
+    draw_count = 4000
+    verify = dflash._verify
+    mx.random.seed(42)
+    for temperature in (0.6, 1.0):
+        settings = dict(temp=temperature, top_k=20, top_p=0.95)
+        sampler = make_sampler(**settings)
+        probs = sampler._bistro_probs_fn = make_mlx_probs_fn(**settings)
+        row = {}
+
+        def capture(logits, proposals, qi, qp, history, *args):
+            if qp is not None:
+                p = probs(dflash._logp(logits[:1], (), ()))[0]
+                q = spec._q_vector(qi[0], qp[0], 1.0, int(p.size))
+                overlap = float(mx.minimum(p, q).sum().item())
+                if 0.2 < overlap < 0.85 and float(p.max().item()) < 0.98:
+                    row.update(p=p, q=q, overlap=overlap, history=history)
+            return verify(logits, proposals, qi, qp, history, *args)
+
+        with mx.stream(generation_stream), patch.object(dflash, "_verify", side_effect=capture):
+            session = dflash.Session(
+                model, draft, make_prompt_cache(model), prompt, max_new=96, step=512, stop=lambda: False,
+                sampler=sampler, processors=(), greedy=False, temperature=temperature, top_k=20, stats={},
+            )
+            assert session.prefill()
+            for _ in session.generate():
+                if row:
+                    break
+            assert row, "No verify row with nontrivial target and proposal overlap"
+
+        history = row["history"]
+        cache = make_prompt_cache(model)
+        model(mx.array([prompt[:-1]]), cache=cache)
+        for token in history[len(prompt) - 1:]:
+            logits = model(mx.array([[token]]), cache=cache)[:, -1]
+        plain_p = probs(dflash._logp(logits, (), ()))[0]
+        row_drift = float(mx.abs(plain_p - row["p"]).sum().item()) / 2
+
+        # Restrict the repeated draws to the union of their supports. The
+        # registered target and draft still supply every nonzero probability.
+        p, q = row["p"], row["q"]
+        support = sorted(i for i, mass in enumerate((p + q).tolist()) if mass > 0)
+        p, q = p[mx.array(support)], q[mx.array(support)]
+        proposals = mx.random.categorical(mx.log(q), shape=(draw_count,)).tolist()
+        direct = Counter(mx.random.categorical(mx.log(p), shape=(draw_count,)).tolist())
+        ids = mx.arange(len(support))[None]
+        verify_probs = mx.stack([p, p])
+        actual = Counter()
+        accepted = 0
+        for proposal in proposals:
+            emitted, kept = spec.rejection_prefix(verify_probs, ids, q[None], [proposal])
+            actual[emitted[0]] += 1
+            accepted += kept
+
+        masses = p.tolist()
+
+        def tv(counts):
+            return sum(abs(counts[i] / draw_count - mass) for i, mass in enumerate(masses)) / 2
+
+        error, floor = tv(actual), tv(direct)
+        expected = row["overlap"]
+        print(json.dumps(dict(temperature=temperature, draws=draw_count, support=len(support),
+                              target_row_tv=row_drift, rejection_tv=error, direct_tv=floor,
+                              accepted=accepted / draw_count, expected=expected)), flush=True)
+        assert error < max(0.02, 2 * floor + 0.01)
+        assert abs(accepted / draw_count - expected) < 4 * (expected * (1 - expected) / draw_count) ** 0.5
 
 
 if __name__ == "__main__":
