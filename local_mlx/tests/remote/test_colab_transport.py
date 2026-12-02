@@ -280,6 +280,26 @@ class BillingTests(TestCase):
         self.assertAlmostEqual(row["units"], 0.08, places=4)
         self.assertAlmostEqual(row["cost_usd"], 0.008, places=4)
 
+    def test_pending_request_does_not_inherit_another_machines_spend(self):
+        session = {"id": "new", "name": "Colab A100", "provider": "colab", "state": "starting",
+                   "assignment_request": "pending", "hardware": {}, "started": 100, "deadline": 9000,
+                   "price_hr": 0, "track_units": True, "unit_balance": 50.0, "meter_balance": None,
+                   "units_used": 0, "unit_rate": 0, "meter_at": 100}
+        compute_remote._save({"sessions": [session]})
+        with (patch.object(compute_remote.time, "time", return_value=200),
+              patch.object(compute_remote, "_colab_info", return_value=(49.0, 2.73)) as billing):
+            compute_remote._meter("new")
+            billing.assert_not_called()
+            pending = compute_remote.snapshot(publish=False)["sessions"][0]
+            self.assertEqual(pending["units"], 0)
+
+            compute_remote._update("new", assignment_id="a-new")
+            compute_remote._meter("new")
+            assigned = compute_remote.snapshot(publish=False)["sessions"][0]
+            self.assertEqual(assigned["units"], 0)
+            self.assertEqual(assigned["meter_balance"], 49.0)
+            self.assertEqual(assigned["unit_rate"], 2.73)
+
     def test_two_live_machines_split_the_account_meter_by_rate(self):
         # Colab reports one balance and one rate for the account; two machines share them by units per hour.
         base = {"provider": "colab", "state": "ready", "hardware": {}, "started": 100, "deadline": 9000,

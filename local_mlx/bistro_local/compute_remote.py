@@ -561,7 +561,14 @@ def _track_units(s):
                 or (s.get('provider') == 'colab' and (s.get('unit_balance') or 0) > 0))
 
 
+def _awaiting_assignment(s):
+    # Ledgers predating managed allocation did not store assignment_request.
+    return bool(s.get('assignment_request') and not s.get('assignment_id'))
+
+
 def _estimated_units(s, now):
+    if _awaiting_assignment(s):
+        return 0.0
     elapsed = max(0, (s.get('ended') or now) - s.get('meter_at', now))
     return max(s.get('units_used', 0), s.get('estimated_units', 0)) + elapsed / 3600 * s.get('unit_rate', 0)
 
@@ -969,7 +976,7 @@ def start(body):
              'deadline': time.time() + q['minutes'] * 60, 'price_hr': o['price_hr'], 'job': None, 'error': '',
              'unit_cap': q['unit_cap'], 'unit_price': q['unit_price'], 'unit_balance': balance, 'units_used': 0, 'unit_rate': 0, 'meter_at': time.time()}
         if o['provider'] == 'colab':
-            s.update(resource=s['resource_name'], assignment_request=str(uuid.uuid4()),
+            s.update(resource=s['resource_name'], assignment_request=str(uuid.uuid4()), meter_balance=None,
                      accelerator=o['accelerator'], shape=o['shape'], idle_minutes=q['idle_minutes'],
                      notebook_only=o['notebook_only'], last_compute_activity=s['started'])
             guard = Path(tempfile.mkdtemp(prefix='bistro-colab-watchdog-')).resolve()
@@ -1133,7 +1140,7 @@ def _unit_share(sid, sessions):
 
 def _meter(sid):
     s = _get(sid)
-    if not _track_units(s) or s['state'] not in LIVE: return
+    if not _track_units(s) or s['state'] not in LIVE or _awaiting_assignment(s): return
     try:
         balance, rate = _colab_info()
         with LOCK:
@@ -1144,7 +1151,8 @@ def _meter(sid):
             # The balance and rate are the account's. With several machines live, each is charged its share of the
             # drop since its own last reading, by units per hour; alone, it is charged the whole drop as before.
             share = _unit_share(sid, _load()['sessions'])
-            drop = max(0.0, s.get('meter_balance', s['unit_balance']) - balance)
+            previous = s.get('meter_balance', s['unit_balance'])
+            drop = max(0.0, previous - balance) if previous is not None else 0.0
             used = s.get('units_used', 0) + drop * share
             rate = rate * share
             estimate = max(used, _estimated_units(s, now))
@@ -1362,13 +1370,17 @@ def _reap_lost_settings(s, directory):
         now = time.time()
         wakeup = _idle_deadline(s, now) or s['deadline']
         release = now >= wakeup or s['state'] in ('release_failed', 'stopping')
-        if not release and s.get('unit_cap') and now - s.get('meter_at', 0) >= 15 and wakeup - now > 8:
+        if (not release and s.get('unit_cap') and not _awaiting_assignment(s)
+                and now - s.get('meter_at', 0) >= 15 and wakeup - now > 8):
             try:
                 meter = _colab_control('meter-guarded', str(directory), timeout=8)
                 now = time.time()
-                used = max(s.get('units_used', 0), s['unit_balance'] - meter['balance'])
+                previous = s.get('meter_balance', s['unit_balance'])
+                drop = max(0.0, previous - meter['balance']) if previous is not None else 0.0
+                used = s.get('units_used', 0) + drop
                 estimate = max(used, _estimated_units(s, now))
-                s.update(units_used=used, estimated_units=estimate, meter_at=now, unit_rate=meter['rate'])
+                s.update(units_used=used, estimated_units=estimate, meter_at=now, unit_rate=meter['rate'],
+                         meter_balance=meter['balance'])
                 release = estimate + meter['rate'] / 60 >= s['unit_cap']
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 release = True  # fail closed when paid consumption cannot be measured
