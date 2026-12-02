@@ -5062,16 +5062,16 @@
     "options": {}
   },
   "frame.max-download-gb": {
-    "core": "This filter sets the parameter-count window (in billions of parameters, $10^9$) for Hub search results.",
-    "md": "Parameter count governs both weight RAM and tokens per second. On a 16–32 GB Mac, models between $0.1\\text{B}$ and $4\\text{B}$ parameters fit comfortably alongside KV caches, SAE dictionaries, or LoRA training states; models above $8\\text{B}$ require 4-bit quantization and leave less room for long contexts.",
-    "typical": "`0.1` to `4.0` B for fast interactive research and local training on Apple Silicon.",
-    "source": "Hugging Face Contributors, *Hub Safetensors Metadata & Parameter Counts* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).",
+    "core": "This filter hides Hub repositories whose files add up to more than the size you set, in GiB of download.",
+    "md": "It measures disk transfer: every file in the repository, from the sizes the Hub reports. A repository that stores several quantizations, or both safetensors and GGUF, can be several times larger than the one variant you would load, and memory while running depends on the format you load, not on this total. While the filter is set, repositories whose file sizes the Hub does not report are left out. At 0 there is no limit.",
+    "typical": "0 (no limit); set it when disk space or connection speed matters more than the choice of model.",
+    "source": "Hugging Face Contributors, *Hub file metadata* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).",
     "options": {}
   },
   "frame.max-parameters-b": {
-    "core": "This filter sets the parameter-count window (in billions of parameters, $10^9$) for Hub search results.",
-    "md": "Parameter count governs both weight RAM and tokens per second. On a 16–32 GB Mac, models between $0.1\\text{B}$ and $4\\text{B}$ parameters fit comfortably alongside KV caches, SAE dictionaries, or LoRA training states; models above $8\\text{B}$ require 4-bit quantization and leave less room for long contexts.",
-    "typical": "`0.1` to `4.0` B for fast interactive research and local training on Apple Silicon.",
+    "core": "This filter keeps Hub results whose parameter count (in billions, $10^9$) falls inside the window you set.",
+    "md": "The count sets how much memory the weights take at a given precision: about $N \\cdot b / 8$ bytes for $N$ parameters stored at $b$ bits. An 8B model is about 16 GB in bf16, 8 GB at 8-bit and 4 to 5 GB at 4-bit. For a mixture-of-experts model the count is the total over all experts, while speed follows the parameters active per token, which the model's details list. The window only narrows the search; a model it hides can still be opened, and its fit note says how it would load on this machine.",
+    "typical": "leave the window open, or bracket the sizes your machine holds at the precision you plan to run.",
     "source": "Hugging Face Contributors, *Hub Safetensors Metadata & Parameter Counts* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).",
     "options": {}
   },
@@ -5105,9 +5105,9 @@
     }
   },
   "frame.min-parameters-b": {
-    "core": "This filter sets the parameter-count window (in billions of parameters, $10^9$) for Hub search results.",
-    "md": "Parameter count governs both weight RAM and tokens per second. On a 16–32 GB Mac, models between $0.1\\text{B}$ and $4\\text{B}$ parameters fit comfortably alongside KV caches, SAE dictionaries, or LoRA training states; models above $8\\text{B}$ require 4-bit quantization and leave less room for long contexts.",
-    "typical": "`0.1` to `4.0` B for fast interactive research and local training on Apple Silicon.",
+    "core": "This filter keeps Hub results whose parameter count (in billions, $10^9$) falls inside the window you set.",
+    "md": "The count sets how much memory the weights take at a given precision: about $N \\cdot b / 8$ bytes for $N$ parameters stored at $b$ bits. An 8B model is about 16 GB in bf16, 8 GB at 8-bit and 4 to 5 GB at 4-bit. For a mixture-of-experts model the count is the total over all experts, while speed follows the parameters active per token, which the model's details list. The window only narrows the search; a model it hides can still be opened, and its fit note says how it would load on this machine.",
+    "typical": "leave the window open, or bracket the sizes your machine holds at the precision you plan to run.",
     "source": "Hugging Face Contributors, *Hub Safetensors Metadata & Parameter Counts* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).",
     "options": {}
   },
