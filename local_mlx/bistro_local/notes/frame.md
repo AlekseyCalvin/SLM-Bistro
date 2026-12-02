@@ -1733,7 +1733,7 @@ Source: OpenRouter API (`/api/v1/models`, `/endpoints`, `/key`); kit `openrouter
 
 ### frame.picker-remote
 
-Remote GPUs run what this Mac can't: a 9B model at full speed on a Colab T4 or L4, or a much larger one on bigger hardware. The model answers in the same chat and trains in the same ATELIER views; only the start-up happens in Compute. On Colab Pro, compute costs about $0.11–0.12 an hour for a high-RAM T4 and up to about $0.17 for an L4, and the free tier offers T4 time too.
+Remote GPUs run what this Mac can't: a 9B model at full speed on a Colab T4 or L4, or a much larger one on bigger hardware. The model answers in the same chat and trains in the same ATELIER views; only the start-up happens in Compute. On Colab Pro, compute costs about $0.11–0.12 an hour for a high-RAM T4, up to about $0.17 for an L4 and about $0.90 for the 96 GB G4, and the free tier offers T4 time too.
 
 Typical: open Compute, start a Colab session, then load the model as usual.
 Source: kit `bistro_local/compute_remote.py` and `engine/remote_runtime.py`; Colab prices as recorded by the owner (AGENTS.md §2.7).

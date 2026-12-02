@@ -677,6 +677,13 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const a = D.rows.attention;
     if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Attention', value: val('attention') || 'auto',
       options: a.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('attention', v) }).el));
+    // CUDA machines (a Compute session or a local NVIDIA GPU): decode graphs and the serving batch, read by vLLM
+    const g = D.rows.cuda_graphs, mb = D.rows.max_batch;
+    if (g?.available && (g.choices || []).length > 1) st.append(stack('CUDA graphs', 'bistro.deck-cuda-graphs', seg({ cls: 'dk-mini dk-names dk-wrap', label: 'CUDA graphs',
+      value: val('cuda_graphs') || g.default || 'auto',
+      options: g.choices.map(c => ({ value: c.value, label: c.label, note: 'bistro.deck-cuda-graphs', option: c.value })), onPick: v => setv('cuda_graphs', v) }).el));
+    if (mb?.available) st.append(dial({ label: 'Batch size', note: 'bistro.deck-max-batch', min: mb.min || 1, max: mb.max || 32, step: mb.step || 1,
+      value: +(val('max_batch') ?? mb.default ?? 8), mark: mb.default, format: x => x === 1 ? '1 request' : x + ' requests', onCommit: v => setv('max_batch', v) }).el);
     const c = D.rows.compile;
     const k = D.rows.kernel_policy, measuring = k?.available && val('kernel_policy') === 'auto';
     const state = topic('engine').value;

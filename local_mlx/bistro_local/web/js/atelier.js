@@ -484,7 +484,7 @@ export async function mountAtelier() {
         if (sess) {
             const hw = sess.hardware || {};
             const gpu = hw.gpu || sess.name;
-            const cap = sess.unit_cap ? `cap ${Number(sess.unit_cap).toFixed(1)} CU` : 'free mode';
+            const cap = sess.unit_cap ? `cap ${Number(sess.unit_cap).toFixed(1)} CU` : '';
             const left = sess.seconds_left != null ? `Left ${formatClock(sess.seconds_left)}` : '';
             const spent = formatSpend(sess);
             const kernels = `Kernels: ${cudaBackendLabel(s.cuda_train_backend)}`;
@@ -505,12 +505,13 @@ export async function mountAtelier() {
         if (colab?.connected && caps) {
             const bal = colab.paid_units ? `${Number(colab.paid_units).toFixed(2)} paid CU` :
                 colab.free_quota?.remaining_tokens != null ? `${colab.free_quota.remaining_tokens} free quota tokens` : '0 paid CU';
-            const capStr = `session cap ${caps.max_minutes} min · ${formatMoney(caps.max_usd)}`;
-            targetMeta.textContent = `Colab (${colab.tier || 'connected'} · ${bal} · ${capStr}) — open Colab… to start a T4 or L4 and train with this exact RunSpec.`;
-            targetMeta.dataset.tip = 'Colab sessions use your spending and time caps from Compute settings.';
+            // caps are the person's own option (Compute settings), off unless they turned them on
+            const capStr = caps.caps_enabled ? `session cap ${caps.max_minutes} min · ${formatMoney(caps.max_usd)}` : '';
+            targetMeta.textContent = `Colab (${[colab.tier || 'connected', bal, capStr].filter(Boolean).join(' · ')}) — open Colab… to start a T4 or L4 and train with this exact RunSpec.`;
+            targetMeta.dataset.tip = caps.caps_enabled ? 'Your session caps from Compute settings apply.' : 'Colab T4/L4 runs the same RunSpec as local training, with live time and cost.';
             return;
         }
-        targetMeta.textContent = 'Open Colab… or RunPod… to start a budgeted remote GPU and run this exact RunSpec with live cost and time tracking.';
+        targetMeta.textContent = 'Open Colab… or RunPod… to start a remote GPU and run this exact RunSpec with live cost and time tracking.';
         targetMeta.dataset.tip = 'Colab T4/L4 and RunPod GPUs run the same RunSpec as local training.';
     }
     function runSentence(s) {

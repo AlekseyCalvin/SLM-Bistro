@@ -214,10 +214,11 @@ class BillingTests(TestCase):
         account, offers = compute_remote._colab_catalog(raw)
         self.assertEqual(account['tier'], 'Pay as you go')
         by_id = {o['id']: o for o in offers}
-        self.assertTrue(all('colab:' + model + ':high-ram' in by_id for model in ('cpu', 'T4', 'G4', 'A100', 'H100')))
-        self.assertFalse(any(model in by_id for model in ('colab:L4:high-ram', 'colab:V5E1:high-ram', 'colab:UNKNOWN')))
+        self.assertTrue(all('colab:' + model + ':high-ram' in by_id for model in ('cpu', 'T4')))
+        self.assertFalse(any('colab:' + model in by_id for model in ('L4:high-ram', 'G4:high-ram', 'A100:high-ram', 'H100:high-ram', 'V5E1:high-ram', 'UNKNOWN')))
+        self.assertEqual((by_id['colab:G4']['memory_gb'], by_id['colab:A100']['memory_alt_gb']), (95.6, 80.0))
         self.assertEqual(compute_remote._colab_command(by_id['colab:T4:high-ram'], 'name')[-3:], ['--gpu', 'T4', '--high-mem'])
-        self.assertEqual(by_id['colab:L4']['name'], 'Colab L4 · Standard')
+        self.assertEqual((by_id['colab:L4']['name'], by_id['colab:T4']['name']), ('Colab L4', 'Colab T4 · Standard'))
         self.assertEqual(compute_remote._colab_command(by_id['colab:L4'], 'name')[-2:], ['--gpu', 'L4'])
 
     def test_idle_limit_validates_and_status_does_not_extend_it(self):

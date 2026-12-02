@@ -2395,6 +2395,36 @@ Use the checkpoint’s explicit operations. Use this for compatibility and as a 
 
 Use Bistro’s attention path where the chosen model and cache expose it. Check Performance breakdown and compare the same prompt against Eager or SDPA.
 
+### bistro.deck-cuda-graphs
+
+Records the GPU work of one decoding step once, then replays the recording on every later step.
+
+Without graphs, each generated token makes the CPU launch hundreds of small GPU kernels one by one. On a single chat, that launch overhead can take as long as the arithmetic itself. A CUDA graph captures the whole sequence of launches at load time, for each batch size the engine expects, and replays it with one call. Capture adds a few seconds to the load and a little GPU memory; on the T4 that served Qwen3-8B-AWQ here, capturing four decode sizes took 2 s and 0.04 GB. Applies to CUDA machines: a Colab or other Compute GPU, or a local NVIDIA card. Apple GPUs do not use it.
+
+Typical: Decode graphs for chat; Off only to diagnose a model that misbehaves under capture.
+Source: NVIDIA CUDA Programming Guide, "CUDA Graphs"; vLLM compilation config (`cudagraph_mode`).
+
+#### auto
+
+Capture the decoding steps (vLLM's `FULL_DECODE_ONLY`). Prefill, which processes the whole prompt at once and varies in shape, runs without a graph. This is the usual choice for chat and agents, where most of the time goes to decoding token by token.
+
+#### full
+
+Capture decoding whole and prefill in pieces (`FULL_AND_PIECEWISE`). Covers more of the work, so long prompts and many short requests gain too, at the cost of a longer capture during load and more graph memory.
+
+#### off
+
+Launch every kernel directly (eager). Slowest per token, but each step runs exactly as the model's code describes it, which makes this the reference when a captured run looks wrong.
+
+### bistro.deck-max-batch
+
+How many requests the engine serves at once, and the batch sizes its CUDA graphs are captured for.
+
+One chat uses a batch of one. A larger batch lets several conversations, agent branches or API calls decode together, sharing each read of the weights, so the total tokens per second across requests rises while each request's own speed stays close to what it would get alone. Each slot reserves room in the KV cache, and graphs are captured for 1, 2, 4, 8 and so on up to this number, so a larger value costs a little memory and load time. Applies to CUDA machines.
+
+Typical: 8 for one person with agents or parallel tools; 1–2 when GPU memory is tight; 16–32 when serving many API clients from a large GPU.
+Source: vLLM engine arguments (`max_num_seqs`, `cudagraph_capture_sizes`).
+
 ### bistro.deck-fused-attention
 
 Metal Flash Attention groups attention work so fewer intermediate values go back to memory.
@@ -2671,19 +2701,21 @@ Runs a model on a Google Colab GPU from this one pop-up; everything after it hap
 
 Pick a GPU and a model and press **Start**. The app asks Colab for the machine, and the load panel shows each step as it happens: requested, assigned, connecting, GPU attached. Then the model loads on that machine through the same setup deck and load timeline as a local load, with the deck's choices (precision, speculative decoding, cache, adapters) carried across. From then on the model answers in the BISTRO chat, its speed and logs land in the usual places, and ATELIER can train on the same machine.
 
-On Colab Pro, 100 compute units cost $10. An L4 uses at most about $0.17 an hour, a high-RAM T4 about $0.11–0.12 an hour, an H100 well under $2, and the free-tier T4 costs nothing. A 7–9B model in 8-bit or 4-bit fits comfortably on a T4's 15 GB or an L4's 22.5 GB.
+On Colab Pro, 100 compute units cost $10. Rates measured in 2026 put a T4 at about $0.12 an hour, an L4 at about $0.17, an A100 at about $0.54, the 96 GB G4 at about $0.90 and an H100 at about $1.80. The free-tier T4 costs nothing. A 7–9B model in 8-bit or 4-bit fits comfortably on a T4's 15 GB or an L4's 22.5 GB.
 
-Typical: free T4 for 7–9B quantized chat; L4 for FP8 and faster prefill; A100 or H100 for 30B-class models or training.
-Source: kit `bistro_local/web/js/colab_start.js`, `bistro_local/compute_launch.py`; prices from the owner, 2026-11-30 (AGENTS.md §2.7).
+Typical: free T4 for 7–9B quantized chat; L4 for FP8 and faster prefill; A100, G4 or H100 for 30B-class and large mixture-of-experts models, or training.
+Source: kit `bistro_local/web/js/colab_start.js`, `bistro_local/compute_launch.py`; prices from the owner (AGENTS.md §2.7) and users' measurements (Chris McCormick, March 2026; Cody Collier, July 2026).
 
 ### bistro.colab-gpu
 
 The GPUs your Colab account can start right now, each with its memory and hourly price.
 
-The list comes from Colab itself, so it follows your tier: the free tier usually offers a T4; Pro adds the L4, A100 and H100 as available. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.
+A price marked "about" is an estimate: Colab bills in compute units ($10 buys 100) and publishes no rate table. Once you have run a machine on its own, the app reads the hourly rate your account was actually billed and shows that figure from then on, without the "about".
 
-Typical: T4 · 15 GB for up to ~13B in 4-bit; L4 · 22.5 GB for 8B in FP8 with long context; H100 · 80 GB for 30–70B quantized.
-Source: Colab machine offers read through the colab CLI; NVIDIA T4, L4 and H100 datasheets.
+The list comes from Colab itself, so it follows your tier and what Colab has free at the moment. The free tier usually offers a T4. Pro adds the L4 and the A100, and the G4 and H100 when Colab has one to spare, which is rare. Only the CPU and the T4 come in a high-RAM version, which adds system memory and cores to the same GPU. The A100 arrives with 40 or 80 GB depending on availability, at the same price. The G4 is an RTX PRO 6000 Blackwell with 96 GB, enough for a 70B model in 8-bit or a large mixture-of-experts model in 4-bit. Memory decides what fits: a model's weights plus its KV cache must sit in GPU memory. In 16-bit a model needs about 2 GB per billion parameters; in 8-bit about 1 GB; in 4-bit about 0.55 GB. The T4 (Turing) runs float16 with the app's FlashAttention-2 port; the L4 (Ada) adds fast FP8 matrix multiplies.
+
+Typical: T4 · 15 GB for up to ~13B in 4-bit; L4 · 22.5 GB for 8B in FP8 with long context; A100 · 40 GB for 30B-class in 4-bit; G4 · 96 GB or H100 · 80 GB for 70B quantized and large mixture-of-experts models.
+Source: Colab machine offers read through the colab CLI; NVIDIA T4, L4, A100, H100 and RTX PRO 6000 Blackwell datasheets; memory as reported on Colab by the AgenticColab probe (October 2026).
 
 ### bistro.colab-model
 

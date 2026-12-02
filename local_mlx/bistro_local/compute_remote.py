@@ -72,24 +72,71 @@ DEFAULT_CAPS = {'caps_enabled': False, 'max_usd': 2.0, 'max_minutes': 30, 'colab
                 'colab_usd_per_unit': DEFAULT_COLAB_USD_PER_UNIT, 'colab_idle_minutes': 30}
 COLAB_GPUS = frozenset(('T4', 'L4', 'G4', 'A100', 'H100'))
 COLAB_TPUS = frozenset(('V5E1', 'V6E1'))
-COLAB_SINGLE_SHAPE = COLAB_TPUS | {'L4'}
-COLAB_VRAM_GIB = {'T4': 15.0, 'L4': 22.5, 'G4': 24.0, 'A100': 40.0, 'H100': 80.0, 'V5E1': 16.0, 'V6E1': 32.0}
-# Approximate Colab Pro compute units / hr (at $0.10/CU: T4 high-RAM ~$0.11-0.12/h, L4 <=$0.17/h, H100 <$2/h).
+# Only CPU and T4 machines come in standard and high-RAM shapes; the L4, G4, A100 and H100 have one each (owner,
+# 2026-12-02; the AgenticColab probe also found `--high-mem` ignored on the L4).
+COLAB_SINGLE_SHAPE = COLAB_TPUS | {'L4', 'G4', 'A100', 'H100'}
+# GPU memory as nvidia-smi reports it on Colab (AgenticColab probe, google-colab-cli 0.7.5, Oct 2026). The G4 is an
+# RTX PRO 6000 Blackwell Server Edition. The A100 arrives with 40 or 80 GB depending on availability, at one price
+# (owner, 2026-12-02); Pro accounts seldom get the 80 GB card.
+COLAB_VRAM_GIB = {'T4': 15.0, 'L4': 22.5, 'G4': 95.6, 'A100': 40.0, 'H100': 79.6, 'V5E1': 16.0, 'V6E1': 32.0}
+COLAB_VRAM_ALT_GIB = {'A100': 80.0}
+COLAB_CARD = {'G4': 'RTX PRO 6000 Blackwell'}
+# Starting estimates of Colab compute units / hr ($0.10 each on Pro), used until the account's own billed rate has been
+# seen for a machine (`_note_rate`, colab-rates.json). Google publishes no rate table, so these are measurements by
+# users: McCormick (mccormickml.com, 2026-03-10), Collier (codycollier.com, 2026-07-27), the AgenticColab probe
+# (github.com/jouyang4/AgenticColab, Oct 2026), and the owner (AGENTS §2.7: L4 <= $0.17/h, G4 ~ $0.90/h, H100 < $2/h).
+# Users reported rates rising from late Oct 2026 (A100 40 GB near 7, G4 above 10; fastero.com/blog/colab-compute-units,
+# 2026-12-01), so the account's own billed rate replaces these as soon as it is seen.
 COLAB_CU_PER_HR = {
-    ('cpu', 'standard'): 0.07,
-    ('cpu', 'high-ram'): 0.11,
-    ('T4', 'standard'): 1.1,
-    ('T4', 'high-ram'): 1.15,
-    ('L4', 'single'): 1.7,
-    ('G4', 'standard'): 2.0,
-    ('G4', 'high-ram'): 2.4,
-    ('A100', 'standard'): 6.0,
-    ('A100', 'high-ram'): 7.0,
-    ('H100', 'standard'): 11.0,
-    ('H100', 'high-ram'): 12.5,
-    ('V5E1', 'single'): 2.0,
-    ('V6E1', 'single'): 3.5,
+    ('cpu', 'standard'): 0.08,
+    ('cpu', 'high-ram'): 0.26,
+    ('T4', 'standard'): 1.19,
+    ('T4', 'high-ram'): 1.27,
+    ('L4', 'single'): 1.71,
+    ('A100', 'single'): 5.4,
+    ('G4', 'single'): 9.0,
+    ('H100', 'single'): 18.05,
+    ('V5E1', 'single'): 2.92,
+    ('V6E1', 'single'): 4.08,
 }
+
+
+RATES_FILE = paths.SETTINGS_DIR / 'colab-rates.json'
+
+
+def _measured_rates():
+    try:
+        d = json.loads(RATES_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cu_hr(model, shape):
+    """`(units per hour, basis)`: the account's own billed rate for this machine once seen, else the estimate."""
+    seen = _measured_rates().get(f'{model}:{shape}')
+    if isinstance(seen, dict) and float(seen.get('cu_hr') or 0) > 0:
+        return float(seen['cu_hr']), 'measured'
+    return COLAB_CU_PER_HR.get((model, shape), 0.0), 'estimate'
+
+
+def _note_rate(rate, assignments):
+    """With exactly one machine assigned to the account, the account's hourly consumption is that machine's rate."""
+    if not rate or not isinstance(assignments, list) or len(assignments) != 1:
+        return
+    live = [s for s in _load()['sessions'] if s.get('provider') == 'colab' and s.get('state') in ('ready', 'busy')]
+    if len(live) != 1 or not live[0].get('accelerator'):
+        return
+    key = f"{live[0]['accelerator']}:{live[0].get('shape') or 'standard'}"
+    d = _measured_rates()
+    if (d.get(key) or {}).get('cu_hr') == rate:
+        return
+    d[key] = {'cu_hr': float(rate), 'at': time.time()}
+    try:
+        RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        RATES_FILE.write_text(json.dumps(d))
+    except OSError:
+        pass
 COLAB_ACTIVITY_LEASE = 45
 STORAGE_HR = 30 * .10 / 730
 PROVIDERS: dict[str, dict] = {}
@@ -210,10 +257,11 @@ def _colab_catalog(raw):
     def add(model, device, shape, label):
         suffix = ':high-ram' if shape == 'high-ram' else ''
         free_eligible = model in ('cpu', 'T4') and shape == 'standard'
-        cu_hr = 0.0 if (balance == 0 and free_eligible) else COLAB_CU_PER_HR.get((model, shape), 0.0)
+        cu_hr, basis = (0.0, 'free') if (balance == 0 and free_eligible) else _cu_hr(model, shape)
         offers.append({'id': 'colab:' + model + suffix, 'provider': 'colab', 'name': label,
                        'device': device, 'accelerator': model, 'shape': shape, 'memory_gb': COLAB_VRAM_GIB.get(model),
-                       'estimated_cu_hr': cu_hr,
+                       'memory_alt_gb': COLAB_VRAM_ALT_GIB.get(model),
+                       'estimated_cu_hr': cu_hr, 'price_basis': basis,
                        'price_hr': round(cu_hr * DEFAULT_COLAB_USD_PER_UNIT, 4) if cu_hr else 0.0,
                        'quote_at': time.time(), 'requires_paid_budget': balance > 0,
                        'free_tier': free_eligible and (balance == 0 or model == 'T4'),
@@ -233,9 +281,9 @@ def _colab_catalog(raw):
                 if model not in models or model in seen:
                     continue
                 seen.add(model)
-                label = 'Colab ' + ('TPU ' if device == 'tpu' else '') + model
+                label = 'Colab ' + ('TPU ' if device == 'tpu' else '') + model + (' · ' + COLAB_CARD[model] if model in COLAB_CARD else '')
                 single = model in COLAB_SINGLE_SHAPE
-                add(model, device, 'single' if single else 'standard', label + ' · Standard')
+                add(model, device, 'single' if single else 'standard', label + ('' if single else ' · Standard'))
                 if not single and paid_shape:
                     add(model, device, 'high-ram', label + ' · High-RAM')
     return ({'id': 'colab', 'installed': True, 'connected': True, 'tier': 'Pay as you go' if tier == 'Free' and balance else tier,
@@ -260,6 +308,7 @@ def _sync_colab():
         OFFERS[:] = [x for x in OFFERS if x['provider'] != 'colab'] + offers
         if assignments is not None:
             _COLAB_ASSIGNMENTS[:] = assignments
+            _note_rate(info.get('rate'), assignments)
     return assignments is not None
 
 
@@ -551,9 +600,7 @@ def snapshot(publish=True):
                     o['requires_paid_budget'] = False
                 if o['id'] in probed_mem:
                     o['memory_gb'] = probed_mem[o['id']]
-                cu_hr = o.get('estimated_cu_hr')
-                if cu_hr is None:
-                    cu_hr = COLAB_CU_PER_HR.get((o.get('accelerator'), o.get('shape')), 0.0)
+                cu_hr, o['price_basis'] = _cu_hr(o.get('accelerator'), o.get('shape'))
                 if colab_balance == 0 and o.get('free_eligible'):
                     o['price_hr'] = 0.0
                 elif cu_hr:

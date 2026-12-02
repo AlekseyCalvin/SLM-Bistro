@@ -9,8 +9,13 @@ import { machineButton } from './compute.js';
 
 const call = (action, body = {}) => api('/api/compute/' + action, body);
 const gb = n => n == null ? '' : `${Number(n).toFixed(n < 20 ? 1 : 0)} GB`;
-// Price per hour when the offer carries one; the free tier says so; otherwise the masthead shows the live rate.
-const perHour = o => o.price_hr > 0 ? '$' + Number(o.price_hr).toFixed(o.price_hr < 1 ? 2 : 1) + '/h' : o.free_tier ? 'free tier' : '';
+// The A100 arrives with 40 or 80 GB depending on what Colab has free (compute_remote.COLAB_VRAM_ALT_GIB).
+const mem = o => o.memory_alt_gb ? `${Number(o.memory_gb).toFixed(0)} or ${gb(o.memory_alt_gb)}` : gb(o.memory_gb);
+// Price per hour when the offer carries one, marked "about" until the account's own billing rate has been seen for
+// that machine (compute_remote._cu_hr); the free tier says so; otherwise the masthead shows the live rate.
+const perHour = o => o.price_hr > 0
+  ? (o.price_basis === 'measured' ? '' : 'about ') + '$' + Number(o.price_hr).toFixed(o.price_hr < 1 ? 2 : 1) + '/h'
+  : o.free_tier ? 'free tier' : '';
 
 function currentModel() {
   const w = topic('workspace').value;
@@ -59,7 +64,7 @@ export function openColabStart({ model = '', target = '' } = {}) {
           const b = h('button', { type: 'button', class: 'cs-gpu' + (on ? ' on' : ''), role: 'radio', 'aria-checked': String(on),
             'data-note': 'bistro.colab-gpu' },
             h('span', { class: 'cs-gpu-name' }, o.name),
-            h('span', { class: 'cs-gpu-facts' }, [gb(o.memory_gb), perHour(o)].filter(Boolean).join(' · ')));
+            h('span', { class: 'cs-gpu-facts' }, [mem(o), perHour(o)].filter(Boolean).join(' · ')));
           b.onclick = () => { chosen = o.id; draw(topic('compute').value); };
           return b;
         }));

@@ -266,7 +266,7 @@ function openMachines(onSelect, canUse = available, sessionId = null, provider =
           const old = selection.value;
           offerKey = keys;
           selection.replaceChildren(h('option', { value: '' }, 'Choose…'), ...offers.map(o =>
-            h('option', { value: o.id }, [o.name, o.memory_gb ? o.memory_gb + ' GiB' : '',
+            h('option', { value: o.id }, [o.name, o.memory_gb ? o.memory_gb + (o.memory_alt_gb ? ' or ' + o.memory_alt_gb : '') + ' GiB' : '',
               o.provider === 'runpod' ? money(o.price_hr) + '/h' : ''].filter(Boolean).join(' · '))));
           if (offers.some(o => o.id === old)) selection.value = old;
           else invalidate();
