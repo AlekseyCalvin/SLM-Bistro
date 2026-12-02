@@ -62,6 +62,22 @@ def long_prompt() -> str:
 
 
 PROMPTS = (("prose", PROSE, 128), ("repeat", REPEAT, 160), ("long", None, 64))
+
+# --vary: the warm-up and every timed run get a different variant of each prompt, so a cross-request corpus
+# (suffix decoding's default) meets similar tasks, never the identical prompt whose greedy reply it already holds.
+VARIANTS = {
+    "prose": [PROSE] + [PROSE.replace("a lighthouse keeper's", who) for who in
+                        ("a ferry captain's", "a mountain hut warden's", "a fire lookout's", "a canal lock keeper's")],
+    "repeat": [REPEAT] + [REPEAT.replace("`total` to `acc`", f"`{old}` to `{new}`") for old, new in
+                          (("count", "n"), ("largest", "peak"), ("value", "item"), ("rows", "records"))],
+}
+
+
+def long_variant(i: int) -> str:
+    source = (ROOT / "docs" / "reference" / "local-technical-notes.md").read_text()
+    start = (i * 4000) % max(1, len(source) - 7200)
+    return ("Here is a technical document.\n\n" + source[start:start + 7200] +
+            "\n\nIn two sentences, what is this document about?")
 ARMS = (("auto", {"mode": "auto", "tokens": 4}), ("off", {"mode": "off"}),
         ("lookup", {"mode": "prompt lookup", "tokens": 4}),
         ("lookup4", {"mode": "prompt lookup", "tokens": 4, "min_n": 4}),
@@ -74,6 +90,12 @@ ARMS = (("auto", {"mode": "auto", "tokens": 4}), ("off", {"mode": "off"}),
         ("dflash", {"mode": "dflash", "repo": "z-lab/Qwen3-8B-DFlash-b16", "tokens": 15}),
         ("eagle3", {"mode": "eagle", "repo": "AngelSlim/Qwen3-8B_eagle3", "tokens": 4}),
         # Cache arms (third item: further load fields). KV800 runs eager, so "eager" is its like-for-like baseline.
+        # Triton attention supports full CUDA graphs at every batch shape, so steps where a variable-length
+        # proposer drafts nothing stay on a graph (on FLASH_ATTN they fall back to eager).
+        ("off-triton", {"mode": "off"}, {"attention": "triton"}),
+        ("lookup-triton", {"mode": "prompt lookup", "tokens": 4}, {"attention": "triton"}),
+        ("suffix16-triton", {"mode": "suffix", "tokens": 16}, {"attention": "triton"}),
+        ("suffix16-solo-triton", {"mode": "suffix", "tokens": 16, "corpus": False}, {"attention": "triton"}),
         ("eager", {"mode": "off"}, {"cuda_graphs": "off"}),
         ("kv800", {"mode": "off"}, {"kv": {"format": "lfm3-kv800"}}))
 
@@ -97,6 +119,7 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--arms", default="auto,off,lookup,lookup4,auto-again")
     ap.add_argument("--receipt", default="")
+    ap.add_argument("--vary", action="store_true", help="a different variant of each prompt per run (see VARIANTS)")
     args = ap.parse_args()
     if not 7863 <= args.port <= 7899 or not port_free(args.port):
         raise RuntimeError("choose a free test port in 7863-7899")
@@ -105,7 +128,7 @@ def main() -> int:
     receipt_path = Path(args.receipt or ROOT / "scratchpad" / "runs" / f"spec-auto-{gpu}.json")
     env = dict(os.environ, PYTHONPATH=str(ROOT / "local_mlx"), PYTHONDONTWRITEBYTECODE="1",
                BISTRO_OPEN_BROWSER="0", BISTRO_SETTINGS_DIR=args.settings, PORT=str(args.port))
-    receipt = {"ok": False, "target": args.target, "model": args.model, "runs": args.runs,
+    receipt = {"ok": False, "target": args.target, "model": args.model, "runs": args.runs, "vary": args.vary,
                "started": time.strftime("%Y-%m-%d %H:%M:%S"), "arms": {}}
     log_path = Path(f"/private/tmp/bistro-spec-auto-{args.port}.log")
     app = subprocess.Popen([str(PYTHON), "-B", "-m", "bistro_local.lean.server"], cwd=ROOT / "local_mlx", env=env,
@@ -192,10 +215,14 @@ def main() -> int:
             row = {"load_s": round(time.monotonic() - t0, 1), "chosen": chosen, "prompts": {},
                    "kv": loaded.get("kv") or execution.get("kv_cache_dtype"), "cuda_graph": execution.get("cuda_graph")}
             for name, text, max_tokens in prompts:
-                chat(text, max_tokens)  # warm
+                def variant(i):
+                    if not args.vary:
+                        return text
+                    return long_variant(i) if name == "long" else VARIANTS[name][i % len(VARIANTS[name])]
+                chat(variant(0), max_tokens)  # warm
                 runs = []
-                for _ in range(args.runs):
-                    usage, reply = chat(text, max_tokens)
+                for i in range(args.runs):
+                    usage, reply = chat(variant(i + 1), max_tokens)
                     runs.append(dict(usage, chars=len(reply), text=reply[:800]))  # compare greedy outputs across arms
                 rates = [r.get("tok_s") or r.get("tps") for r in runs if isinstance(r.get("tok_s") or r.get("tps"), (int, float))]
                 row["prompts"][name] = {"median_tok_s": round(statistics.median(rates), 2) if rates else None,

@@ -236,7 +236,8 @@ def engine_options(spec, config, capability, *, study=None):
         options["enable_trace_replay"] = True
     spec_cfg = _resolve_speculative(spec, config, loop, study)
     if spec_cfg and spec_cfg.get("method") == "suffix":
-        _ensure_suffix_decoding()
+        global _SUFFIX_ORIGIN
+        _SUFFIX_ORIGIN = _ensure_suffix_decoding()
     if (spec_cfg and spec_cfg.get("method") == "dflash" and capability >= (8, 0)
             and "attention_backend" not in options):
         # The DFlash drafter attends over its block non-causally; z-lab's vLLM recipe names flash_attn.
@@ -425,6 +426,9 @@ KV800_WHEEL = "wheels/lfm3_kv800-0.1.1-py3-none-any.whl"
 KV800_REVISION = "88e8b63ed3fc90b831fe5ac4f9b9d54065cbccda"  # AlekseyCalvin/bistro-vllm-triton (2026-12-02)
 ARCTIC_VERSION = "0.3.0"
 ARCTIC_REVISION = "364d870b5d9ffa6a849e397abd4d29c5f69e625f"  # AlekseyCalvin/bistro-vllm-triton, wheels/ (2026-12-02)
+
+
+_SUFFIX_ORIGIN = ""   # how this process got Arctic Inference's suffix tree: present, published wheel or source build
 
 
 def _ensure_suffix_decoding():
@@ -1275,6 +1279,8 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         os.environ["BISTRO_VLLM_LOOP_SHARED_WEIGHTS"] = "1"
     else:
         os.environ.pop("BISTRO_VLLM_LOOP_SHARED_WEIGHTS", None)
+    if _SUFFIX_ORIGIN and options.get("speculative_config", {}).get("method") == "suffix":
+        _write(out, "activity", {"text": f"Suffix decoding ready ({_SUFFIX_ORIGIN})", "stage": "setup"})
     if spec.kv.get("format") == KV800_FORMAT:
         kv800_origin = _ensure_kv800()
         os.environ["LFM3_KV800"] = "1"
