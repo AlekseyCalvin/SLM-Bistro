@@ -293,7 +293,9 @@ def openrouter_status(force: bool = False, *, preserve_valid: bool = False) -> d
                 d = json.loads(r.read().decode()).get("data") or {}
             daily = d.get("free_model_daily_requests") or {}
             label = str(d.get("label") or "key")
-            if key and key in label:
+            # OpenRouter labels an unnamed key with a masked fragment of the key itself ("sk-or-v1-ff0...7e9");
+            # no part of the key reaches the page, so such a label becomes the plain word.
+            if (key and key in label) or label.lower().startswith("sk-"):
                 label = "key"
             OR_STATE.update(ok=True, label=label, usage=_number(d.get("usage")), limit=_number(d.get("limit")),
                             remaining=_number(d.get("limit_remaining")), free=bool(d.get("is_free_tier")),
