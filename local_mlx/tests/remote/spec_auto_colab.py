@@ -72,7 +72,10 @@ ARMS = (("auto", {"mode": "auto", "tokens": 4}), ("off", {"mode": "off"}),
         ("suffix16-solo", {"mode": "suffix", "tokens": 16, "corpus": False}),
         # Model-based drafters for Qwen3-8B (trained against the unquantized target; the AWQ target may accept less).
         ("dflash", {"mode": "dflash", "repo": "z-lab/Qwen3-8B-DFlash-b16", "tokens": 15}),
-        ("eagle3", {"mode": "eagle", "repo": "AngelSlim/Qwen3-8B_eagle3", "tokens": 4}))
+        ("eagle3", {"mode": "eagle", "repo": "AngelSlim/Qwen3-8B_eagle3", "tokens": 4}),
+        # Cache arms (third item: further load fields). KV800 runs eager, so "eager" is its like-for-like baseline.
+        ("eager", {"mode": "off"}, {"cuda_graphs": "off"}),
+        ("kv800", {"mode": "off"}, {"kv": {"format": "lfm3-kv800"}}))
 
 
 def port_free(port: int) -> bool:
@@ -177,20 +180,23 @@ def main() -> int:
         print("ready", receipt["machine"], flush=True)
         prompts = [(name, text or long_prompt(), n) for name, text, n in PROMPTS]
         wanted = [a.strip() for a in args.arms.split(",") if a.strip()]
-        for arm, speculative in ARMS:
+        for arm, speculative, *extra in ARMS:
             if arm not in wanted:
                 continue
             t0 = time.monotonic()
             loaded, _ = rpc("engine.load", {"spec": {"repo": args.model, "backend": f"remote:{sid}",
-                                                      "precision": "keep", "speculative": speculative}})
-            chosen = (loaded.get("execution") or {}).get("speculative") or {}
-            row = {"load_s": round(time.monotonic() - t0, 1), "chosen": chosen, "prompts": {}}
+                                                      "precision": "keep", "speculative": speculative,
+                                                      **(extra[0] if extra else {})}})
+            execution = loaded.get("execution") or {}
+            chosen = execution.get("speculative") or {}
+            row = {"load_s": round(time.monotonic() - t0, 1), "chosen": chosen, "prompts": {},
+                   "kv": loaded.get("kv") or execution.get("kv_cache_dtype"), "cuda_graph": execution.get("cuda_graph")}
             for name, text, max_tokens in prompts:
                 chat(text, max_tokens)  # warm
                 runs = []
                 for _ in range(args.runs):
                     usage, reply = chat(text, max_tokens)
-                    runs.append(dict(usage, chars=len(reply)))
+                    runs.append(dict(usage, chars=len(reply), text=reply[:800]))  # compare greedy outputs across arms
                 rates = [r.get("tok_s") or r.get("tps") for r in runs if isinstance(r.get("tok_s") or r.get("tps"), (int, float))]
                 row["prompts"][name] = {"median_tok_s": round(statistics.median(rates), 2) if rates else None,
                                         "runs": runs}
