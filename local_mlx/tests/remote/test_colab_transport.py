@@ -221,6 +221,18 @@ class BillingTests(TestCase):
         self.assertEqual((by_id['colab:L4']['name'], by_id['colab:T4']['name']), ('Colab L4', 'Colab T4 · Standard'))
         self.assertEqual(compute_remote._colab_command(by_id['colab:L4'], 'name')[-2:], ['--gpu', 'L4'])
 
+    def test_sync_ends_sessions_whose_machine_colab_released(self):
+        live = {'id': 'gone', 'name': 'Colab T4 · Standard', 'provider': 'colab', 'state': 'ready', 'hardware': {},
+                'started': 100, 'deadline': 9000, 'price_hr': 0, 'assignment_id': 'a' * 24, 'resource': 'bistro-gone'}
+        kept = dict(live, id='kept', assignment_id='b' * 24, resource='bistro-kept')
+        young = dict(live, id='young', assignment_id='c' * 24, resource='bistro-young', started=950)
+        compute_remote._save({'sessions': [live, kept, young]})
+        rows = [{'id': 'b' * 24, 'local_name': 'bistro-kept', 'accelerator': 'T4', 'shape': 'standard'}]
+        with patch('bistro_local.compute_remote.time.time', return_value=1000):
+            compute_remote._end_released(rows)
+        state = {s['id']: s['state'] for s in compute_remote._load()['sessions']}
+        self.assertEqual(state, {'gone': 'stopped', 'kept': 'ready', 'young': 'ready'})
+
     def test_idle_limit_validates_and_status_does_not_extend_it(self):
         self.assertEqual(compute_remote.snapshot(publish=False)['caps']['colab_idle_minutes'], 30)
         for bad in (-1, 1.5, 181, True):

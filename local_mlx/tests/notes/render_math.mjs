@@ -19,8 +19,8 @@ const formulas = new Map();
 for (const [key, row] of Object.entries(rows)) {
   for (const text of [row.core || '', row.md, row.typical, ...Object.values(row.options)]) {
     const prose = text.replace(/`[^`]*`/g, '');
-    const pattern = /\$\$([\s\S]+?)\$\$|\$(?!\s)([^$\n]+?)\$/g;
-    if (prose.replace(pattern, '').replace(/\\\$/g, '').includes('$')) {
+    const pattern = /\$\$([\s\S]+?)\$\$|(?<![\\\w$])\$(?![\s$])([^$\n]*?[^\s\\$])\$(?!\d)/g;   // the page's rule (web/js/md.js)
+    if (prose.replace(pattern, '').replace(/\\\$/g, '').replace(/\$(?=\d)/g, '').includes('$')) {   // $ before a digit is a price
       throw new Error(`Unmatched math delimiter in ${key}`);
     }
     for (const m of prose.matchAll(pattern)) {

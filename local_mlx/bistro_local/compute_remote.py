@@ -309,7 +309,23 @@ def _sync_colab():
         if assignments is not None:
             _COLAB_ASSIGNMENTS[:] = assignments
             _note_rate(info.get('rate'), assignments)
+            _end_released(assignments)
     return assignments is not None
+
+
+def _end_released(assignments, grace=120):
+    """End sessions whose machine Colab no longer assigns. Colab can release a machine without the app: the colab
+    CLI, its own idle reclaim, a preemption. Without this the page keeps offering a machine that is gone, with its
+    last metrics, and a load would be sent to it (2026-12-02: a T4 stopped from the CLI stayed "Ready")."""
+    ids = {row.get('id') for row in assignments}
+    names = {row.get('local_name') for row in assignments}
+    now = time.time()
+    for s in _load()['sessions']:
+        if (s.get('provider') == 'colab' and s.get('state') in ('ready', 'busy', 'release_failed')
+                and s.get('assignment_id') and s['assignment_id'] not in ids and s.get('resource') not in names
+                and now - (s.get('started') or now) > grace):
+            _update(s['id'], state='stopped', ended=now, job=None, release_claim_until=0,
+                    error='Colab released this machine outside the app.')
 
 
 def _refresh_colab():
