@@ -1723,8 +1723,10 @@ Stores older attention state for the 1.7B LFM3 text model in 800 bytes per token
 
 Four layers pack older keys at 2 bits before rotary position encoding and values at 1 bit after Hadamard rotation. A Metal decode kernel reads those codes and applies the position rotation as it scores each token. Two other layers retain the first four tokens and the newest 256. The original layout uses 12,288 bytes per token in its growing layers. This mode trades recall and token alignment for room. The upstream recovery adapter was trained with those same windows and bit widths.
 
+On a Compute GPU it runs through the KV800 project's own vLLM plugin and its Triton kernels. That path runs without CUDA graphs and without prefix caching, so a single chat decodes no faster than with the full cache. The gain is room: on one 32 GB Intel Arc Pro B70 at 32K tokens, the author fit 398 sequences against 27, and decode across them rose from 431 to 5,124 tok/s. On a free T4 the author's check passed kernel parity and found 21 of 24 needles against 24 for the full cache, at the same 48.5 ms per token in Transformers. Pick it for many parallel sequences or long contexts, such as evaluations, agent branches and rollouts.
+
 Typical: choose for context capacity and compare recall with As computed on your own passages.
-Source: riceharvest/lfm3-kv800 and the LFM3-1.7B-Base-KV800 model card.
+Source: [riceharvest/lfm3-kv800](https://github.com/riceharvest/lfm3-kv800) (README and nvidia/results/t4_kaggle.json) · [LFM3-1.7B-Base-KV800 model card](https://huggingface.co/darioooooo0o/LFM3-1.7B-Base-KV800)
 
 ### bistro.kv-format-age
 

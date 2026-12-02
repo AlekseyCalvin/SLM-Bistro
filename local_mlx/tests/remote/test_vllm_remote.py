@@ -207,6 +207,42 @@ class VllmPolicyTests(unittest.TestCase):
         self.assertEqual(published.call_args.args[1], v.ARCTIC_REVISION)
         self.assertEqual(installed, [("install", "-q", "--no-deps", "/wheels/a.whl")])
 
+    def test_lfm3_kv800_runs_through_the_vllm_plugin(self):
+        import types
+        lfm3 = {"architectures": ["Lfm3ForCausalLM"]}
+        spec = LoadSpec("LiquidAI/LFM3-1.7B-Base", backend="torch-cuda", kv={"format": "lfm3-kv800"})
+        self.assertTrue(v.eligible(spec))
+        opts = v.engine_options(spec, lfm3, (8, 9))
+        self.assertTrue(opts["enforce_eager"])
+        self.assertFalse(opts["enable_prefix_caching"])
+        self.assertEqual(opts["compilation_config"]["cudagraph_mode"], "NONE")
+        with self.assertRaises(v.Unsupported):
+            v.engine_options(LoadSpec("Qwen/Qwen3-8B", backend="torch-cuda", kv={"format": "lfm3-kv800"}),
+                             {"architectures": ["Qwen3ForCausalLM"]}, (8, 9))
+        # Transformers cannot run it, so a load vLLM cannot take says so instead of falling back.
+        from bistro_local.engine import remote_worker
+        two = LoadSpec("LiquidAI/LFM3-1.7B-Base", backend="torch-cuda", kv={"format": "lfm3-kv800"},
+                       adapters=[{"path": "a/x", "w": 1.0}, {"path": "b/y", "w": 1.0}])
+        self.assertFalse(v.eligible(two))
+        with self.assertRaisesRegex(ValueError, "KV800 runs through vLLM"):
+            remote_worker._load_vllm(two, {}, io.StringIO(), None)
+
+        installed = []
+
+        def pip(*args):
+            installed.append(args)
+            package = types.ModuleType("lfm3_kv800")
+            package.__path__ = []
+            sys.modules["lfm3_kv800"] = package
+            sys.modules["lfm3_kv800.plugin"] = types.ModuleType("lfm3_kv800.plugin")
+
+        with (patch.dict(sys.modules, {"lfm3_kv800": None, "lfm3_kv800.plugin": None}),
+              patch.object(v, "_published_file", return_value=Path("/wheels/k.whl")) as published,
+              patch.object(v, "_pip", side_effect=pip)):
+            self.assertEqual(v._ensure_kv800(), "published wheel")
+        self.assertEqual(published.call_args.args, (v.KV800_WHEEL, v.KV800_REVISION))
+        self.assertEqual(installed, [("install", "-q", "--no-deps", "/wheels/k.whl")])
+
     def test_adaptive_proposer_and_remote_spec_auto_verdicts(self):
         import numpy as np
         from bistro_local import paths

@@ -35,7 +35,11 @@ def _load_vllm(spec, study, out, cancel):
     from .. import dual, paths
     from . import vllm_remote
 
+    kv800 = spec.kv.get("format") == vllm_remote.KV800_FORMAT
     if not vllm_remote.eligible(spec):
+        if kv800:
+            raise ValueError("LFM3 KV800 runs through vLLM, and this load routes to Transformers "
+                             "(vLLM takes at most one positive-weight adapter, no offload, built-in kernels)")
         return None, None
     dual.DUAL.unload_all()
     process = vllm_remote.Process(paths.SETTINGS_DIR.parent)
@@ -47,7 +51,7 @@ def _load_vllm(spec, study, out, cancel):
                 return value, None
             _write(out, event, value)
     except vllm_remote.Unsupported as exc:
-        if study:
+        if study or kv800:
             raise
         _write(out, "activity", {"text": str(exc) + ". Using Transformers.", "stage": "setup"})
         return None, str(exc)

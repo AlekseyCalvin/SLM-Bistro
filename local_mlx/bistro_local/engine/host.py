@@ -279,6 +279,9 @@ def options(repo="", backend="auto"):
     mlx_text = effective == "mlx"
     api_remote = effective == "remote"
     registry = [] if api_remote else kv_formats.formats(effective, model=model)
+    if remote and effective == "torch-cuda":
+        # A Compute GPU serves through vLLM where it can, which adds the formats only its plugins carry.
+        registry += [f for f in kv_formats.formats("vllm-cuda", model=model) if f not in registry]
     format_rows = []
     for f in registry:
         desc = f.describe(backend=effective)

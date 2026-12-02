@@ -187,7 +187,8 @@ def _kv800_size(heads, dim, bits, group, dtype):
 
 
 FORMATS[KV800_ID] = CacheFormat(
-    KV800_ID, "LFM3 KV800", ("mlx-vlm",), 2, 1, None, False, _kv800_size, codec="kv800",
+    # On CUDA it runs through the upstream vLLM plugin on a Compute machine (engine/vllm_remote.py).
+    KV800_ID, "LFM3 KV800", ("mlx-vlm", "vllm-cuda"), 2, 1, None, False, _kv800_size, codec="kv800",
     evidence=_evidence("https://huggingface.co/darioooooo0o/LFM3-1.7B-Base-KV800",
                        model="LiquidAI/LFM3-1.7B-Base", basis="800 bytes per aged token across four full-attention layers"),
 )

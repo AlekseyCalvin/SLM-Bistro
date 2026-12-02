@@ -89,7 +89,7 @@ def eligible(spec):
             and spec.attention in ("auto", "sdpa", "faturing", "triton", "flash_attention_2", "flash_attention_3")
             and spec_mode in _VLLM_SPEC_MODES
             and not any(spec.offload.get(k) for k in ("enabled", "expert", "resident_layers"))
-            and kv.get("format", "full") in ("full", "auto", "fp8", "torch-fp8")
+            and kv.get("format", "full") in ("full", "auto", "fp8", "torch-fp8", KV800_FORMAT)
             and not any(kv.get(k) for k in ("window", "host_offload", "resident_tokens", "disk")))
 
 
@@ -260,6 +260,13 @@ def engine_options(spec, config, capability, *, study=None):
     if study.get("eager") or cuda_graphs == "off":
         options["enforce_eager"] = True
         options["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
+    if spec.kv.get("format") == KV800_FORMAT:
+        if KV800_ARCH not in arch:
+            raise Unsupported("LFM3 KV800 is laid out for LiquidAI LFM3-1.7B and its fine-tunes")
+        # The 800h paged cache runs eager, uncompiled and without prefix caching (the plugin's own config hook
+        # forces the same); it trades per-step graphs for a cache about 15x smaller, so many more sequences fit.
+        options.update(enforce_eager=True, enable_prefix_caching=False)
+        options["compilation_config"] = {"mode": 0, "cudagraph_mode": "NONE"}
     return options
 
 
@@ -412,6 +419,10 @@ def _pack_environment(dest, source, key):
 # suffix tree lives in the arctic-inference package. That package ships only an sdist since 0.0.6; its suffix-tree
 # extension is plain C++20 with nanobind (no CUDA, no torch), so one wheel per CPython ABI serves every GPU. Wheels
 # built once on Colab sit beside the Triton cache, so nothing compiles when a person picks the method.
+KV800_FORMAT = "lfm3-kv800"  # kv_formats.KV800_ID
+KV800_ARCH = "Lfm3ForCausalLM"
+KV800_WHEEL = "wheels/lfm3_kv800-0.1.1-py3-none-any.whl"
+KV800_REVISION = "88e8b63ed3fc90b831fe5ac4f9b9d54065cbccda"  # AlekseyCalvin/bistro-vllm-triton (2026-12-02)
 ARCTIC_VERSION = "0.3.0"
 ARCTIC_REVISION = "364d870b5d9ffa6a849e397abd4d29c5f69e625f"  # AlekseyCalvin/bistro-vllm-triton, wheels/ (2026-12-02)
 
@@ -439,6 +450,27 @@ def _ensure_suffix_decoding():
     invalidate_caches()
     import arctic_inference.suffix_decoding  # noqa: F401  (raises if the install did not take)
     return origin
+
+
+def _ensure_kv800():
+    """Make the lfm3-kv800 vLLM plugin importable (riceharvest/lfm3-kv800 0.1.1, Apache-2.0), from the published wheel.
+
+    --no-deps keeps the image's CUDA torch and the pinned vLLM. The wheel's `vllm.general_plugins` entry point
+    registers its LFM3 model with the 800h cache in every process vLLM starts when LFM3_KV800=1.
+    """
+    from importlib import invalidate_caches
+    try:
+        import lfm3_kv800.plugin  # noqa: F401
+        return "present"
+    except ImportError:
+        pass
+    wheel = _published_file(KV800_WHEEL, KV800_REVISION)
+    if wheel is None:
+        raise Unsupported("The LFM3 KV800 plugin could not be fetched from the published wheels")
+    _pip("install", "-q", "--no-deps", str(wheel))
+    invalidate_caches()
+    import lfm3_kv800.plugin  # noqa: F401  (raises if the install did not take)
+    return "published wheel"
 
 
 def _published_file(name, revision):
@@ -1243,6 +1275,14 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         os.environ["BISTRO_VLLM_LOOP_SHARED_WEIGHTS"] = "1"
     else:
         os.environ.pop("BISTRO_VLLM_LOOP_SHARED_WEIGHTS", None)
+    if spec.kv.get("format") == KV800_FORMAT:
+        kv800_origin = _ensure_kv800()
+        os.environ["LFM3_KV800"] = "1"
+        from lfm3_kv800.plugin import register
+        register()  # this process too, so the frontend resolves the vendored architecture
+        _write(out, "activity", {"text": f"LFM3 KV800 cache plugin ready ({kv800_origin})", "stage": "setup"})
+    else:
+        os.environ.pop("LFM3_KV800", None)
     if study.get("audit"):
         audit = root / "s1-triton-events.jsonl"
         os.environ[_TRITON_AUDIT] = str(audit)

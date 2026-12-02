@@ -66,6 +66,10 @@ class AgeGeometryTests(TestCase):
         model = model_from_config(config)
         self.assertIn(formats.KV800_ID, [f.id for f in formats.formats("mlx-vlm", model=model)])
         self.assertNotIn(formats.KV800_ID, [f.id for f in formats.formats("mlx-vlm", model=QWEN)])
+        # On CUDA only the vLLM plugin carries it (a Compute GPU), not the Transformers cache path.
+        self.assertIn(formats.KV800_ID, [f.id for f in formats.formats("vllm-cuda", model=model)])
+        self.assertNotIn(formats.KV800_ID, [f.id for f in formats.formats("torch-cuda", model=model)])
+        self.assertNotIn(formats.KV800_ID, [f.id for f in formats.formats("vllm-cuda", model=QWEN)])
         opts = KVSettings(format=formats.KV800_ID)
         span = layout(model, "mlx-vlm", 2, opts)
         self.assertEqual(span.sizes(4096)["growth_k"] + span.sizes(4096)["growth_v"], 800)
