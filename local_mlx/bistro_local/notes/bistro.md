@@ -370,7 +370,7 @@ Use Off to establish the target’s decode rate, to avoid extra draft memory, or
 
 Propose a continuation by finding a repeated token sequence in the prompt or reply.
 
-An n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. The greedy outputs matched.
+An n-gram lookup adds little memory and needs no second checkpoint. It often pays for copying code, quoting retrieved text, editing a document, or continuing a repeated pattern. Original prose can offer few matches. Look at both attempted and accepted proposals, since a low proposal count can indicate that the gate saved work. In a two-thread FP32 SmolLM2-135M check, a repeated prompt with four-token lookup reached 72.8 tok/s against 47.1 plain, including prefill over 48 new tokens. On a Colab T4 (15 GB, vLLM, `Qwen/Qwen3-8B-AWQ`, FP16 KV, FATuring, decode graphs, batch 8, greedy, thinking off), four-token lookup versus Off lifted a 175-token verbatim config edit (112 output tokens) from 36.1 to 133.1 tok/s at the same 0.14 s TTFT, kept a 59-token original prose reply nearly flat (36.3 vs 36.8 tok/s), and traded some decode rate on a 64-token summary after a 1,828-token prompt (24.8 vs 29.2 tok/s; TTFT 2.76 vs 2.80 s) when little text repeated. The greedy outputs matched.
 
 #### draft model
 
@@ -2382,11 +2382,19 @@ These tensors turn media into features for the language model. Compressing them 
 
 Choose the implementation that computes attention over the current query and its cached history.
 
-Eager attention expresses the steps separately. SDPA lets the runtime choose a suitable implementation of scaled dot-product attention. Fused attention can lower intermediate memory traffic, especially during long prefill. Each applies the same underlying operation on a supported model, though rounding, masking, layout and integration details can change outputs. A checkpoint with custom masks or unusual cache state may work best on Eager. A 2,048-token CPU probe on Bistro’s tiny Llama test took 9 ms with SDPA and 52 ms with Eager. Compare full-model prefill and decode on your own setup before changing its attention path.
+Eager attention expresses the steps separately. SDPA lets the runtime choose a suitable implementation of scaled dot-product attention. Fused attention can lower intermediate memory traffic, especially during long prefill. Each applies the same underlying operation on a supported model, though rounding, masking, layout and integration details can change outputs. A checkpoint with custom masks or unusual cache state may work best on Eager. A 2,048-token CPU probe on Bistro’s tiny Llama test took 9 ms with SDPA and 52 ms with Eager. On a Colab T4 (15 GB, vLLM, `Qwen/Qwen3-8B-AWQ`, FP16 KV, decode graphs, batch 8, four-token prompt lookup, greedy, thinking off), prebuilt FATuring and Triton ran within 1–2% at short-to-medium length where AWQ weight reads dominate (36.3 vs 35.7 tok/s on 59-token prose, 133.1 vs 131.8 tok/s on a 175-token repeat edit, and 2.76 vs 2.78 s TTFT on a 1,828-token prompt), while FATuring skipped Triton’s cold attention JIT warmup (105 s vs 182 s engine start). Compare full-model prefill and decode on your own setup before changing its attention path.
 
 #### auto
 
-Let Bistro test supported implementations on the loaded checkpoint and keep an aligned choice. The kernel measurement policy uses mean KL up to 0.08 and a worst row up to 0.12 as its distribution checks.
+Let Bistro test supported implementations on the loaded checkpoint and keep an aligned choice. On a Colab T4 vLLM run, Auto selects the prebuilt FATuring FlashAttention-2 wheel when compatible and falls back to Triton otherwise. The kernel measurement policy uses mean KL up to 0.08 and a worst row up to 0.12 as its distribution checks.
+
+#### faturing
+
+Use the prebuilt Turing FlashAttention-2 kernel (`FATuring`) for SM75 GPUs such as the Colab T4. In our T4 `Qwen/Qwen3-8B-AWQ` single-factor check (vLLM, FP16 KV, decode graphs, batch 8, four-token lookup, greedy), it matched or slightly edged Triton on decode (36.3 vs 35.7 tok/s prose; 133.1 vs 131.8 tok/s repeat) while starting 78 s faster by avoiding cold Triton attention JIT compilation.
+
+#### triton
+
+Use vLLM’s Triton attention backend. Useful as a portable CUDA fallback or reference against FATuring on T4, and required for FP8 KV caches on SM89+ GPUs such as the L4. On a cold cache, first-load Triton kernel warmup adds startup time before the first reply.
 
 #### sdpa
 
@@ -2404,7 +2412,7 @@ Use Bistro’s attention path where the chosen model and cache expose it. Check 
 
 Records the GPU work of one decoding step once, then replays the recording on every later step.
 
-Without graphs, each generated token makes the CPU launch hundreds of small GPU kernels one by one. On a single chat, that launch overhead can take as long as the arithmetic itself. A CUDA graph captures the whole sequence of launches at load time, for each batch size the engine expects, and replays it with one call. Capture adds a few seconds to the load and a little GPU memory; on the T4 that served Qwen3-8B-AWQ here, capturing four decode sizes took 2 s and 0.04 GB. Applies to CUDA machines: a Colab or other Compute GPU, or a local NVIDIA card. Apple GPUs do not use it.
+Without graphs, each generated token makes the CPU launch hundreds of small GPU kernels one by one. On a single chat, that launch overhead can take as long as the arithmetic itself. A CUDA graph captures the whole sequence of launches at load time, for each batch size the engine expects, and replays it with one call. Capture adds a few seconds to the load and a little GPU memory; on a Colab T4 (15 GB, vLLM, `Qwen/Qwen3-8B-AWQ`, FP16 KV, FATuring, batch 8, four-token prompt lookup, greedy, thinking off), capturing four decode sizes took 2 s and 0.04 GB and lifted decode from 13.3 to 36.3 tok/s on 59-token prose, from 48.3 to 133.1 tok/s on a 175-token repeat edit, and from 14.8 to 24.8 tok/s after a 1,828-token prompt (prefill TTFT stayed flat at 2.74 vs 2.76 s because decode graphs do not cover prefill). Applies to CUDA machines: a Colab or other Compute GPU, or a local NVIDIA card. Apple GPUs do not use it.
 
 Typical: Decode graphs for chat; Off only to diagnose a model that misbehaves under capture.
 Source: NVIDIA CUDA Programming Guide, "CUDA Graphs"; vLLM compilation config (`cudagraph_mode`).
@@ -2425,7 +2433,7 @@ Launch every kernel directly (eager). Slowest per token, but each step runs exac
 
 How many requests the engine serves at once, and the batch sizes its CUDA graphs are captured for.
 
-One chat uses a batch of one. A larger batch lets several conversations, agent branches or API calls decode together, sharing each read of the weights, so the total tokens per second across requests rises while each request's own speed stays close to what it would get alone. Each slot reserves room in the KV cache, and graphs are captured for 1, 2, 4, 8 and so on up to this number, so a larger value costs a little memory and load time. Applies to CUDA machines.
+One chat uses a batch of one. A larger batch lets several conversations, agent branches or API calls decode together, sharing each read of the weights, so the total tokens per second across requests rises while each request's own speed stays close to what it would get alone. Each slot reserves room in the KV cache, and graphs are captured for 1, 2, 4, 8 and so on up to this number, so a larger value costs a little memory and load time. On a Colab T4 (15 GB, vLLM, `Qwen/Qwen3-8B-AWQ`, FP16 KV, FATuring, decode graphs, four-token prompt lookup, greedy, thinking off), comparing batch 8 against batch 4 left single-stream rates within noise (36.3 vs 35.4 tok/s on 59-token prose, 133.1 vs 131.1 tok/s on a 175-token repeat edit, and 2.76 vs 2.80 s TTFT on a 1,828-token prompt) while keeping room for up to eight parallel slots with 2 s and 0.04 GB of graph capture. Applies to CUDA machines.
 
 Typical: 8 for one person with agents or parallel tools; 1–2 when GPU memory is tight; 16–32 when serving many API clients from a large GPU.
 Source: vLLM engine arguments (`max_num_seqs`, `cudagraph_capture_sizes`).
