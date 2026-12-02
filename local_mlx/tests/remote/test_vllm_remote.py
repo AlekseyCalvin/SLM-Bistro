@@ -690,7 +690,7 @@ class RemotePlanAndActivityTests(unittest.TestCase):
         transport = remote_runtime.Transport.__new__(remote_runtime.Transport)
         transport._log_cursor = 0
         transport._log_pending = b""
-        transport._recent_logs = []
+        transport._recent_logs = set()
         transport._cast_warned = False
         emitted = []
         raw = (

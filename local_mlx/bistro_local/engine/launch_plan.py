@@ -803,10 +803,11 @@ def plan(repo, spec):
             paged_b = kv["policy"].get("paged_bytes")
             paged_t = kv["policy"].get("paged_tokens")
             if paged_b is not None and paged_t:
+                base_reason = verdict["reason"].removesuffix("; no disk spill.").rstrip(".")
                 verdict = dict(
                     verdict,
-                    reason=(f"{verdict['reason'].rstrip('.')} "
-                            f"~{paged_b / GIB:.2f} GiB VRAM headroom (~{paged_t:,} paged tokens)."),
+                    reason=(f"{base_reason} · ~{paged_b / GIB:.2f} GiB VRAM headroom "
+                            f"(~{paged_t:,} paged tokens); no disk spill."),
                 )
         effective_fmt = kv_formats.get(kv_settings.format)
         kv["compression"] = dict(verdict, format=kv_settings.format,

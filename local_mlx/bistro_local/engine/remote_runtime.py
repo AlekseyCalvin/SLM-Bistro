@@ -141,7 +141,7 @@ class Transport:
         self.vllm_cache = None
         self._log_cursor = 0
         self._log_pending = b""
-        self._recent_logs: list[str] = []
+        self._recent_logs: set[str] = set()
         self._cast_warned = False
         self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
@@ -285,9 +285,7 @@ class Transport:
         key = _log_dedup_key(clipped)
         if key in self._recent_logs:
             return False
-        self._recent_logs.append(key)
-        if len(self._recent_logs) > 32:
-            del self._recent_logs[:-32]
+        self._recent_logs.add(key)
         progress.activity("remote", clipped)
         return True
 
