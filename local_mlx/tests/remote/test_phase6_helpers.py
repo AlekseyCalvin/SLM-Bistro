@@ -18,6 +18,18 @@ from bistro_local.merge import adapter_merge, jobs, remote as merge_remote
 
 
 class CheckPromptsTests(unittest.TestCase):
+    def test_speculation_summary_weights_each_proposed_token(self):
+        rows = [
+            {"passed": True, "category": "logic", "speculative": {"method": "ngram", "drafted": 2, "accepted": 2}},
+            {"passed": True, "category": "logic", "speculative": {"method": "ngram", "drafted": 8, "accepted": 2}},
+            {"passed": True, "category": "logic", "speculative": {"method": "ngram", "drafted": 0, "accepted": 0}},
+            {"passed": False, "category": "logic"},
+        ]
+        self.assertEqual(CP.summarize(rows)["speculative"], {
+            "methods": ["ngram"], "requests": 3, "drafted": 10, "accepted": 4, "acceptance": 0.4,
+        })
+        self.assertIsNone(CP.summarize([rows[-1]])["speculative"])
+
     def test_prompts_json_valid(self):
         data = json.loads((HERE / "checkable_prompts.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(data["prompts"]), 30)

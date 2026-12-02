@@ -269,6 +269,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     weighted_tok_s = (total_tokens / total_gen_s) if total_gen_s > 0 and total_tokens > 0 else (
         sum(tok_rates) / len(tok_rates) if tok_rates else 0.0
     )
+    speculation = [r["speculative"] for r in rows if r.get("speculative")]
+    drafted = sum(s["drafted"] for s in speculation)
+    accepted = sum(s["accepted"] for s in speculation)
     return {
         "passed": passed,
         "total": total,
@@ -277,6 +280,13 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "weighted_tok_s": round(weighted_tok_s, 2),
         "mean_ttft_s": round(sum(ttfts) / len(ttfts), 4) if ttfts else None,
         "total_output_tokens": total_tokens,
+        "speculative": {
+            "methods": sorted({s["method"] for s in speculation}),
+            "requests": len(speculation),
+            "drafted": drafted,
+            "accepted": accepted,
+            "acceptance": round(accepted / drafted, 4) if drafted else None,
+        } if speculation else None,
         "by_category": by_cat,
     }
 
@@ -339,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             "tok_s": res["tok_s"],
             "reply": res["reply"],
             "reasoning_len": len(res["reasoning"]),
+            "speculative": res["usage"].get("speculative"),
             "session_id": res["session_id"],
         }
         rows.append(row)
