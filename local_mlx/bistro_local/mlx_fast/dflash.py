@@ -271,7 +271,6 @@ class Session:
         self.cache = recurrent_cache(model, cache, draft.ops)
         self.prompt = prompt
         self.stats = stats
-        self.stats.update(rounds=0, drafted=0, accepted=0)
         self.step, self.stop, self.max_new = step, stop, max_new
         self.sampler, self.processors, self.lens = sampler, processors, lens
         self.greedy, self.eos = greedy, set(eos)
@@ -283,6 +282,7 @@ class Session:
         sink, window = resolve_draft_window(None, draft.model)
         self.dcache = self.backend.make_cache(draft_model=draft.model, sink_size=sink, window_size=window)
         self.block = min(int(draft.model.block_size), block_tokens or int(draft.model.block_size))
+        self.stats.update(rounds=0, drafted=0, accepted=0, block_tokens=self.block, verify_widths={})
         self.policy = None if block_tokens else _AdaptiveBlockPolicy.from_runtime(
             runtime_config=SimpleNamespace(verify_mode="adaptive"), effective_block_tokens=self.block,
             verify_len_cap=self.block, prompt_len=len(prompt),
@@ -343,6 +343,7 @@ class Session:
         remaining = self.max_new - 1
         mask = mx.full((self.block - 1,), int(self.draft.model.mask_token_id), dtype=mx.uint32)
         sampled = not self.greedy and getattr(self.sampler, "_bistro_probs_fn", None) is not None
+        verify_widths = self.stats["verify_widths"]
         while remaining > 0 and not self.stop():
             cycle_start = time.perf_counter_ns()
             bits, _, start = self.legacy_kv
@@ -378,6 +379,7 @@ class Session:
                                    cycle_cost_ns=time.perf_counter_ns() - cycle_start)
             self.stats["rounds"] += 1
             self.stats["drafted"] += width - 1
+            verify_widths[width] = verify_widths.get(width, 0) + 1
             for i, token in enumerate(out):
                 if self.stop():
                     return
