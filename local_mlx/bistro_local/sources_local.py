@@ -41,6 +41,8 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("riceharvest/lfm3-kv800 and darioooooo0o/LFM3-1.7B-Base-KV800", "the 800h cache rule for LFM3-1.7B (2-bit K "
          "pre-RoPE per channel, 1-bit Hadamard V, windowed layers 2 and 18), packed on MLX in kv800_cache.py",
          GH + "riceharvest/lfm3-kv800"),
+        ("darioooooo0o/LFM3-1.7B-Base-KV800", "model card: the author's Arc Pro B70 and Colab T4 figures for the 800h cache",
+         HF + "darioooooo0o/LFM3-1.7B-Base-KV800"),
         ("Zandieh et al. 2025, TurboQuant", "rotated, codebook-quantized KV cache; mlx-vlm's turboquant scheme",
          AX + "2504.19874"),
         ("Liu et al. 2024, KIVI", "keys quantized per channel, values per token; keys need more bits", AX + "2402.02750"),
@@ -146,6 +148,14 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts and loop-0 Dory self-speculation on MLX", AX + "2211.17192"),
         ("Zhang et al. 2023, Draft & Verify; Elhoushi et al. 2024, LayerSkip", "lossless early-exit / loop-0 self-speculation reusing shared prefix K/V caches (`dory_selfspec.py`)", AX + "2404.16710"),
         ("Saxena 2023, Prompt Lookup Decoding", "n-gram drafts from the context", GH + "apoorvumang/prompt-lookup-decoding"),
+        ("Oliaro et al. 2024, SuffixDecoding (Snowflake Arctic Inference)", "suffix-tree drafts from the prompt and "
+         "earlier replies; the `suffix` rung of Automatic speculation on Compute GPUs", AX + "2411.04975"),
+        ("vLLM, suffix decoding", "speculative_config method `suffix` and its 16-32 token draft ceiling",
+         "https://docs.vllm.ai/en/stable/features/speculative_decoding/suffix"),
+        ("z-lab, Qwen3-8B-DFlash-b16", "DFlash draft and vLLM recipe for Qwen3-8B (15-token blocks) and the authors' "
+         "reported speedups", HF + "z-lab/Qwen3-8B-DFlash-b16"),
+        ("DFlash MLX benchmarks", "published greedy comparisons with MLX-LM on an M5 Max, cited in the Automatic "
+         "speculation note", GH + "bstnxbt/dflash-mlx#benchmarks"),
         ("MTPLX (Apache-2.0) · Powered by MTPLX", "verify-shape affine matmul, packed GQA attention, fused add+RMSNorm, "
          "checkpoint MTP drafting and device draft chains ported to `mx.fast.metal_kernel` (`bistro_local/mlx_fast/`)",
          GH + "youssofal/mtplx"),
