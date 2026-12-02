@@ -1281,12 +1281,19 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
         os.environ.pop("BISTRO_VLLM_LOOP_SHARED_WEIGHTS", None)
     if _SUFFIX_ORIGIN and options.get("speculative_config", {}).get("method") == "suffix":
         _write(out, "activity", {"text": f"Suffix decoding ready ({_SUFFIX_ORIGIN})", "stage": "setup"})
-    if spec.kv.get("format") == KV800_FORMAT:
+    kv800 = spec.kv.get("format") == KV800_FORMAT
+    if kv800 or KV800_ARCH in (cfg.get("architectures") or ()):
+        # The lfm3-kv800 wheel also carries a vLLM LFM3 model, which its plugin registers whenever the pinned
+        # vLLM has none (0.33rc1 does not): with the full cache it serves stock attention, with KV800 the 800h cache.
         kv800_origin = _ensure_kv800()
-        os.environ["LFM3_KV800"] = "1"
+        if kv800:
+            os.environ["LFM3_KV800"] = "1"
+        else:
+            os.environ.pop("LFM3_KV800", None)
         from lfm3_kv800.plugin import register
-        register()  # this process too, so the frontend resolves the vendored architecture
-        _write(out, "activity", {"text": f"LFM3 KV800 cache plugin ready ({kv800_origin})", "stage": "setup"})
+        register()  # this process too, so the frontend resolves the architecture
+        _write(out, "activity", {"text": f"LFM3 vLLM model from the lfm3-kv800 plugin ({kv800_origin})"
+                                         + (" with the KV800 cache" if kv800 else ""), "stage": "setup"})
     else:
         os.environ.pop("LFM3_KV800", None)
     if study.get("audit"):
