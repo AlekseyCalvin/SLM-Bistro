@@ -666,15 +666,40 @@ class AgentLoop:
             round_cancel = threading.Event()
             raw_text_parts: list[str] = []
             raw_reason_parts: list[str] = []
+            done_calls: list[dict[str, Any]] = []
             usage_stats: dict[str, Any] = {}
             round_candidates: dict[str, Any] | None = None
             finish_reason = "stop"
             loop_tripped = False
 
+            def _normalize_done_call(item: Any) -> dict[str, Any] | None:
+                if not isinstance(item, dict):
+                    return None
+                fn = item.get("function") if isinstance(item.get("function"), dict) else item
+                cname = str(fn.get("name") or item.get("name") or "").strip()
+                if not cname:
+                    return None
+                raw_args = fn.get("arguments", fn.get("parameters", item.get("arguments", {})))
+                if isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args.strip() else {}
+                        cargs = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except Exception:
+                        cargs = {}
+                elif isinstance(raw_args, dict):
+                    cargs = dict(raw_args)
+                else:
+                    cargs = {}
+                out_call: dict[str, Any] = {"name": cname, "arguments": cargs}
+                if item.get("id"):
+                    out_call["id"] = str(item["id"])
+                return out_call
+
             def _run_stream(g_set):
                 nonlocal finish_reason, loop_tripped, round_candidates
                 raw_text_parts.clear()
                 raw_reason_parts.clear()
+                done_calls.clear()
                 round_candidates = None
                 round_cancel.clear()
                 checked_len = 0
@@ -718,7 +743,13 @@ class AgentLoop:
                         usage_stats.update(val)
                         yield {"type": "usage", **val}
                     elif kind == "done":
-                        finish_reason = getattr(val, "finish", None) or finish_reason
+                        finish_reason = (val.get("finish") if isinstance(val, dict) else getattr(val, "finish", None)) or finish_reason
+                        raw_done_calls = val.get("calls") if isinstance(val, dict) else getattr(val, "calls", None)
+                        if isinstance(raw_done_calls, list):
+                            for dc in raw_done_calls:
+                                norm = _normalize_done_call(dc)
+                                if norm is not None:
+                                    done_calls.append(norm)
                         if not usage_stats:
                             usage_stats.update({
                                 "prompt_tokens": getattr(val, "prompt_tokens", 0),
@@ -787,6 +818,8 @@ class AgentLoop:
                     tools=prompt_tools,
                     restore_gemma4=is_gemma4,
                 )
+                if not calls and done_calls:
+                    calls = list(done_calls)
 
             if not calls:
                 a_rec = self.store.append(

@@ -234,11 +234,18 @@ def _guard_steering():
 
     def _model():
         from .native import current
+        from .engine.remote_runtime import RemoteBundle
+        if isinstance(SP.ENGINE.current, RemoteBundle):
+            raise gr.Error(
+                f"Activation steering attaches PyTorch forward hooks directly to layer modules and is not supported "
+                f"on remote Colab/vLLM sessions ({SP.ENGINE.current.repo_id}). Load a local PyTorch checkpoint to "
+                f"compute and attach steering vectors."
+            )
         other = MLX.current or current() or llama_local.current()
         if SP.ENGINE.current is None and other is not None:
             where = "MLX" if MLX.current is not None or current() is not None else "llama.cpp"
-            raise gr.Error(f"Steering hooks need the torch runtime, and {other.repo_id} runs on {where}. Set Execution "
-                           "Backend to `torch · MPS` and Load the model's original (non-MLX, non-GGUF) repo, then attach.")
+            raise gr.Error(f"Steering hooks need a local PyTorch runtime, and {other.repo_id} runs on {where}. Set Execution "
+                           "Backend to a local PyTorch target and Load the model's float checkpoint, then attach.")
         return orig()
 
     SP._model = _model

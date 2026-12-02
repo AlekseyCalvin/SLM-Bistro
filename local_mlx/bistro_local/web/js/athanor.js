@@ -11,6 +11,7 @@ import { cardButton } from './card.js';
 import { evaluateFrom } from './salon.js';
 
 const STAGES = [['merge', 'Merge', 'o', 'Merge whole models with MergeKit'],
+                ['adapters', 'Adapters', 'A', 'Merge one or more LoRA adapters into a float base model, locally or on Colab, and optionally publish privately to the Hub'],
                 ['program', 'Program', 'O', 'Edit the weights with a program'],
                 ['prune', 'Prune', 'X', 'Remove the blocks, weights or experts that matter least, then heal'],
                 ['agent', 'Agent', 'z', 'An LLM writes the program, reads the results and revises it'],
@@ -19,7 +20,9 @@ const LLMS = [['OpenRouter · Claude Opus', 'openrouter:anthropic/claude-opus-5.
               ['OpenRouter · Gemini', 'openrouter:google/gemini-4-pro'], ['Anthropic · Claude Opus', 'anthropic:claude-opus-5-5'],
               ['Ollama (local)', 'ollama:qwen3:8b']];
 const cat = signal(null);
+const remoteTargets = signal({ remote: [], hf_user: '' });
 const loadCat = () => api('/api/athanor/catalog').then(r => { cat.value = r; }, e => toast({ kind: 'err', text: String(e.message || e) }));
+const loadTargets = () => api('/api/athanor/targets').then(r => { remoteTargets.value = r || { remote: [], hf_user: '' }; }, () => {});
 const f3 = v => (v == null || Number.isNaN(+v) ? '—' : (+v).toFixed(3));
 const lines = t => String(t || '').split('\n').map(s => s.trim()).filter(Boolean);
 const fmtParams = n => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(0) + 'K' : String(n));
@@ -110,6 +113,30 @@ function fields(c) {
       note_key: 'athanor.answer-length', info: 'Greedy tokens generated per comparison prompt (defaults to 80).' },
     { key: 'name', label: 'Output name', type: 'text', default: '', stage: 'out', placeholder: 'saved as athanor/<name>',
       note_key: 'athanor.output-name', info: 'The result is written to the library under athanor/<name>.' },
+    // adapters merge (1+ PEFT LoRA adapters into a float base, local or remote Colab, optional private Hub upload)
+    { key: 'am_base', label: 'Base model', type: 'model', default: '', stage: 'adapters', placeholder: 'e.g. Qwen/Qwen3-8B (float bf16/fp16)',
+      note_key: 'athanor.adapters-base',
+      info: 'Unquantized float base checkpoint into which the LoRA adapters are folded.' },
+    { key: 'am_adapters', label: 'Adapters', type: 'rows', default: [{ _k: 'a1', path: '', weight: 1 }], stage: 'adapters', addable: true, removable: true,
+      note_key: 'athanor.adapters-list', empty: 'Add one or more LoRA adapters (Hub repo or local folder)',
+      columns: [{ key: 'path', label: 'Adapter', type: 'text', width: 'minmax(0, 2fr)', placeholder: 'owner/lora-adapter or local folder' },
+                { key: 'weight', label: 'Weight', type: 'number', step: 0.05, width: '6rem' }],
+      info: 'Each adapter is scaled by its weight and folded into the base sequentially (exact even for mixed ranks).' },
+    { key: 'am_dtype', label: 'Precision', type: 'select', default: 'bfloat16', stage: 'adapters', note_key: 'athanor.precision',
+      choices: [['bfloat16', 'bfloat16'], ['float16', 'float16'], ['float32', 'float32']] },
+    { key: 'am_target', label: 'Compute target', type: 'select', default: 'auto', stage: 'adapters', note_key: 'athanor.adapters-target',
+      choices: () => [['Automatic (local)', 'auto'], ['CPU (local)', 'cpu'], ['Apple GPU (local)', 'mps'], ['CUDA (local)', 'cuda'],
+        ...((remoteTargets.value?.remote || []).map(t => [`${t.label}${t.gpu ? ' · ' + t.gpu : ''}`, t.id]))],
+      info: 'Run locally or on any active Colab / remote compute session.' },
+    { key: 'am_push', label: 'Upload to Hub', type: 'toggle', default: false, stage: 'adapters', note_key: 'athanor.adapters-push',
+      info: 'Publish the merged checkpoint directly to your signed-in Hugging Face account.' },
+    { key: 'am_hub_repo', label: 'Hub repository', type: 'text', default: '', stage: 'adapters', note_key: 'athanor.adapters-hub-repo',
+      when: { am_push: [true] }, placeholder: 'owner/merged-model-name',
+      info: 'Target Hugging Face repo (owner/name).' },
+    { key: 'am_hub_private', label: 'Private repo', type: 'toggle', default: true, stage: 'adapters', note_key: 'athanor.adapters-hub-private',
+      when: { am_push: [true] }, info: 'Keep the uploaded repository private to your account (recommended).' },
+    { key: 'am_keep_local', label: 'Keep local copy', type: 'toggle', default: false, stage: 'adapters', note_key: 'athanor.adapters-keep-local',
+      info: 'When merging on a remote GPU and uploading to the Hub, keep off to avoid downloading a large checkpoint to local disk.' },
     // prune
     { key: 'method', label: 'Method', type: 'select', default: 'depth', stage: 'prune', note_key: 'athanor.prune-method',
       choices: (c.prune?.methods || []).map(m => [m.label, m.id]), info: 'What to remove. Each method\'s settings appear below it; its source is shown under the selector.' },
@@ -205,6 +232,27 @@ function spec(kind) {
     if (goal.length || keep.length) out.max_new_tokens = +v.max_new_tokens || 80;
     return out;
   }
+  if (kind === 'adapter_merge') {
+    const adapters = (v.am_adapters || []).filter(r => String(r.path || '').trim()).map(r => ({
+      path: String(r.path).trim(),
+      weight: r.weight === '' || r.weight == null ? 1.0 : +r.weight,
+    }));
+    const tgt = String(v.am_target || 'auto');
+    const isRemote = tgt.startsWith('remote:');
+    return {
+      kind: 'adapter_merge',
+      name: v.name,
+      base: String(v.am_base || menuModel()).trim(),
+      adapters,
+      dtype: v.am_dtype || 'bfloat16',
+      device: isRemote ? 'cuda' : tgt,
+      target: tgt,
+      push: !!v.am_push,
+      hub_repo: String(v.am_hub_repo || '').trim(),
+      hub_private: v.am_hub_private !== false,
+      keep_local: isRemote ? (v.am_push ? !!v.am_keep_local : true) : true,
+    };
+  }
   if (kind === 'prune') {
     const goal = lines(v.goal_prompts), keep = lines(v.keep_prompts);
     return {
@@ -258,6 +306,9 @@ export function mountAthanor() {
     };
     stops.push(() => clearInterval(timer));
     refreshHistory();
+    loadTargets();
+    const targetTimer = setInterval(loadTargets, 10000);
+    stops.push(() => clearInterval(targetTimer));
     stops.push(effect(() => { store('athanor.sec', section.value); }));
     stops.push(effect(() => {   // a preset fills the program and its concepts
       const name = P.get('preset');
@@ -319,7 +370,7 @@ export function mountAthanor() {
       runPlan(false);
     }));
 
-    const kind = () => (section.value === 'merge' ? 'merge' : section.value === 'agent' ? 'agent' : section.value === 'prune' ? 'prune' : 'edit');
+    const kind = () => (section.value === 'merge' ? 'merge' : section.value === 'adapters' ? 'adapter_merge' : section.value === 'agent' ? 'agent' : section.value === 'prune' ? 'prune' : 'edit');
     const start = async () => {
       const s = spec(kind());
       if (!s.name) { toast({ kind: 'err', text: 'Name the output first' }); return; }
@@ -520,16 +571,67 @@ export function mountAthanor() {
       () => {
         const a = last('artifact');
         if (!a) return null;
-        const target = a.registered || a.path;
+        const up = last('uploaded');
+        const del = last('deleted');
+        const hubRepo = (del && del.hub_repo && del.hub_repo === (up?.repo || a.hub_repo)) ? '' : (up?.repo || a.hub_repo || '');
+        const hubPrivate = up ? up.private !== false : (a.hub_private !== false);
+        const localPath = (del && del.local && del.local === a.path) ? '' : (a.path || '');
+        const target = hubRepo || a.registered || localPath;
+        const openUploadPop = anchor => {
+          const user = remoteTargets.value?.hf_user || '';
+          const defRepo = user ? `${user}/${(info.value?.spec?.name || 'merged-model').replace(/[^A-Za-z0-9._-]+/g, '-')}` : '';
+          const repoIn = el('input', { class: 'in', value: defRepo, placeholder: 'owner/repo-name' });
+          const privIn = el('input', { type: 'checkbox', checked: true });
+          popover(anchor, 'Upload to Hugging Face Hub',
+            el('div', { class: 'at-pop' },
+              el('div', { class: 'at-muted' }, 'Upload the merged safetensors checkpoint to your signed-in Hugging Face account:'),
+              repoIn,
+              el('label', { class: 'at-row' }, privIn, el('span', null, 'Private repository')),
+              el('div', { class: 'at-row' },
+                el('button', { class: 'b sm primary', type: 'button', onclick: async () => {
+                  const rname = String(repoIn.value || '').trim();
+                  if (!rname || !rname.includes('/')) { toast({ kind: 'err', text: 'Enter owner/repo-name' }); return; }
+                  closePop();
+                  toast({ text: `Uploading to ${rname}…` });
+                  try {
+                    await api('/api/athanor/upload', { id: job.value, hub_repo: rname, hub_private: !!privIn.checked });
+                    toast({ kind: 'ok', text: `Uploaded to ${rname}` });
+                    follow(job.value);
+                  } catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
+                } }, 'Upload'))));
+        };
+        const openDeletePop = anchor => {
+          const chkLocal = el('input', { type: 'checkbox', checked: !!localPath, disabled: !localPath });
+          const chkHub = el('input', { type: 'checkbox', checked: !!hubRepo, disabled: !hubRepo });
+          popover(anchor, 'Delete merged copies',
+            el('div', { class: 'at-pop' },
+              el('div', { class: 'at-muted' }, 'Remove copies created by this merge run:'),
+              localPath ? el('label', { class: 'at-row' }, chkLocal, el('span', null, `Local folder (${localPath.split('/').pop()})`)) : null,
+              hubRepo ? el('label', { class: 'at-row' }, chkHub, el('span', null, `Hub repo (${hubRepo})`)) : null,
+              el('div', { class: 'at-row' },
+                el('button', { class: 'b sm stop', type: 'button', onclick: async () => {
+                  if (!chkLocal.checked && !chkHub.checked) { toast({ kind: 'err', text: 'Select at least one copy' }); return; }
+                  closePop();
+                  try {
+                    await api('/api/athanor/delete', { id: job.value, delete_local: !!chkLocal.checked, delete_hub: !!chkHub.checked, hub_repo: hubRepo });
+                    toast({ kind: 'ok', text: 'Deleted selected copies' });
+                    follow(job.value);
+                  } catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
+                } }, 'Delete'))));
+        };
         return el('div', { class: 'ath-out' },
           el('div', { class: 'nx-pane-t' }, 'Result'),
           el('div', { class: 'at-kv' },
-            a.registered ? el('span', null, 'Library id') : null,
-            a.registered ? el('b', null, a.registered) : null,
-            a.path && a.path !== a.registered ? el('span', null, 'Path') : null,
-            a.path && a.path !== a.registered ? el('b', null, a.path) : null),
+            hubRepo ? el('span', null, 'Hub repo') : null,
+            hubRepo ? el('b', null, `${hubRepo} (${hubPrivate ? 'private' : 'public'})`) : null,
+            a.registered && a.registered !== hubRepo ? el('span', null, 'Library id') : null,
+            a.registered && a.registered !== hubRepo ? el('b', null, a.registered) : null,
+            localPath && localPath !== a.registered ? el('span', null, 'Path') : null,
+            localPath && localPath !== a.registered ? el('b', null, localPath) : null,
+            del ? el('span', null, 'Cleaned up') : null,
+            del ? el('b', null, [del.local && 'local copy', del.hub_repo && `Hub ${del.hub_repo}`].filter(Boolean).join(' · ') || 'yes') : null),
           el('div', { class: 'at-row' },
-            el('button', { class: 'b open', type: 'button', onclick: () => {
+            target ? el('button', { class: 'b open', type: 'button', onclick: () => {
               const id = chooserId();
               if (id != null) {
                 const choices = (prop(+id, 'choices') || []).filter(c => (Array.isArray(c) ? c[1] : c) !== target);
@@ -538,8 +640,10 @@ export function mountAthanor() {
               }
               S.hooks?.refreshMenu?.();
               UI.go('bistro');
-            } }, 'Open in BISTRO'),
-            el('button', { class: 'b open', type: 'button', onclick: () => evaluateFrom({ model: target }) }, 'Evaluate in SALON'),
+            } }, 'Open in BISTRO') : null,
+            target ? el('button', { class: 'b open', type: 'button', onclick: () => evaluateFrom({ model: target }) }, 'Evaluate in SALON') : null,
+            localPath && !hubRepo ? el('button', { class: 'b ghost', type: 'button', onclick: e => openUploadPop(e.currentTarget) }, 'Upload to Hub…') : null,
+            (localPath || hubRepo) ? el('button', { class: 'b ghost', type: 'button', onclick: e => openDeletePop(e.currentTarget) }, 'Delete copy…') : null,
             info.value?.spec?.kind === 'prune' && info.value?.spec?.method === 'depth' && info.value?.spec?.mode !== 'score'
               ? el('button', { class: 'b open', type: 'button', 'data-tip': 'Fill ATELIER with the published healing recipe (QLoRA on general text, Gromov et al. 2024) on this pruned checkpoint; every setting is editable before the run',
                   'data-tiph': 'Heal in ATELIER', onclick: async () => {
@@ -577,10 +681,11 @@ export function mountAthanor() {
 
     const startB = el('button', { class: 'b primary', type: 'button', onclick: start, '.disabled': () => !!(info.value?.running),
       'data-tip': () => (section.value === 'merge' ? 'Run MergeKit in a child job; the result is registered in the library'
+        : section.value === 'adapters' ? 'Fold one or more LoRA adapters into a float base model locally or on Colab, and optionally upload privately to the Hub'
         : section.value === 'agent' ? 'Let the chosen model write, score and revise programs on its own'
           : section.value === 'prune' ? 'Score the model and write the pruned checkpoint in a child job; Score only shows the scores without writing'
             : 'Write the edited checkpoint with this program and compare it with the base') },
-      () => (section.value === 'merge' ? 'Merge ▶' : section.value === 'agent' ? 'Start agent ▶' : section.value === 'prune' ? 'Prune ▶' : 'Run program ▶'));
+      () => (section.value === 'merge' ? 'Merge ▶' : section.value === 'adapters' ? 'Merge adapters ▶' : section.value === 'agent' ? 'Start agent ▶' : section.value === 'prune' ? 'Prune ▶' : 'Run program ▶'));
     const stopB = el('button', { class: 'b stop', type: 'button', hidden: () => !info.value?.running, onclick: stop,
       'data-tip': 'Signal the child job and its own process group; a partial output is discarded' }, 'Stop ■');
     const planNote = el('div', { class: 'ath-plan' },
@@ -677,6 +782,12 @@ export function mountAthanor() {
         el('div', { class: 'ath-g3' }, P.view(f => ['device', 'seed', 'allow_crimes'].includes(f.key))),
         promptRow(true),
         planNote),
+      adapters: el('div', { class: 'ath-sec ath-sec-adapters' },
+        addCard(P.view(f => f.key === 'am_base'), 'am_base', () => P.get('am_base') || held()),
+        el('div', { class: 'ath-rows-box' }, P.view(f => f.key === 'am_adapters')),
+        el('div', { class: 'ath-g3' }, P.view(f => ['am_dtype', 'am_target', 'name'].includes(f.key))),
+        el('div', { class: 'ath-g3' }, P.view(f => ['am_push', 'am_hub_repo', 'am_hub_private'].includes(f.key))),
+        el('div', { class: 'ath-g2' }, P.view(f => ['am_keep_local'].includes(f.key)))),
       program: el('div', { class: 'ath-sec ath-sec-program' },
         addCard(addCard(P.view(f => f.key === 'base' || f.key === 'donor'), 'base', held), 'donor', () => P.get('donor') || held()),
         el('div', { class: 'ath-g3' }, P.view(f => ['preset', 'max_new_tokens', 'name'].includes(f.key))),
@@ -714,7 +825,7 @@ export function mountAthanor() {
       el('div', { class: 'nx-insp-h' }, el('div', { class: 'nx-insp-t' }, () => STAGES.find(s => s[0] === section.value)[1]), el('div', { class: 'at-hint' }, () => STAGES.find(s => s[0] === section.value)[3])),
       el('div', { class: 'nx-insp-b at-body' }, ...Object.entries(panes).map(([k, p]) => el('div', { class: () => 'sl-pane ath-pane-' + k + (section.value === k ? '' : ' off') }, p))));
     const stage = el('section', { class: 'nx-stage at-stage' },
-      el('div', { class: 'nx-stage-h' }, el('div', { class: 'nx-stage-t' }, () => (section.value === 'merge' ? 'MERGE' : section.value === 'agent' ? 'AGENT' : section.value === 'map' ? 'WEIGHT MAP' : section.value === 'prune' ? 'PRUNE' : 'PROGRAM')),
+      el('div', { class: 'nx-stage-h' }, el('div', { class: 'nx-stage-t' }, () => (section.value === 'merge' ? 'MERGE' : section.value === 'adapters' ? 'ADAPTER MERGE' : section.value === 'agent' ? 'AGENT' : section.value === 'map' ? 'WEIGHT MAP' : section.value === 'prune' ? 'PRUNE' : 'PROGRAM')),
         el('div', { class: 'at-meta' }, () => (cat.value.mergekit ? `MergeKit ${cat.value.mergekit}` : 'MergeKit is not installed: add it in MANAGER → Components')),
         el('div', { class: 'nx-insp-sp' }), stopB, startB),
       el('div', { class: 'nx-stage-b' }, runView));

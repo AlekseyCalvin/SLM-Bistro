@@ -801,6 +801,7 @@ Directional ablation instead removes the projection onto a direction. These are 
 
 - The **residual stream** is the running vector representation carried through model blocks. Its coordinates are numerical features, not a list of labelled concepts. A direction estimated from positive and negative examples may mix many correlated differences.
 - An intervention that changes the desired word can also alter syntax, topic or fluency. Use matched source examples and separate held-out prompts, then test unrelated content for collateral effects. A saved direction must carry the subject model, layer and site; the same vector width in another model is not enough for transfer.
+- **Runtime support:** Activation steering attaches PyTorch forward hooks directly to transformer layer modules, so it requires a local PyTorch runtime. Remote Colab / vLLM sessions and remote API models (OpenRouter) do not expose layer hooks for activation steering; these controls stay visible so you can inspect settings, and attempting to attach while a remote model is loaded reports the active remote runtime instead of failing silently.
 
 Typical: One intervention at a time with a zero-strength comparison.
 Source: [Rimsky et al., CAA](https://arxiv.org/abs/2312.06681)

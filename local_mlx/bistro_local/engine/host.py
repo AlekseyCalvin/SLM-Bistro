@@ -352,6 +352,10 @@ def options(repo="", backend="auto"):
              why="" if mlx_text or llama or str(effective).startswith("torch") else "This route does not mix adapters."),
         _row("adapters.1.weight", "Second weight", "Adapters", "number", .5, step=.05,
              why="" if mlx_text or llama or str(effective).startswith("torch") else "This route does not mix adapters."),
+        _row("adapters.2.path", "Third adapter", "Adapters", "text", "",
+             why="" if mlx_text or llama or str(effective).startswith("torch") else "This route does not mix adapters."),
+        _row("adapters.2.weight", "Third weight", "Adapters", "number", .5, step=.05,
+             why="" if mlx_text or llama or str(effective).startswith("torch") else "This route does not mix adapters."),
         # llama.cpp applies LoRA at run time (--lora-scaled); merging into GGUF weights is a Torch or MLX job
         _row("adapters.merge", "Merge adapters", "Adapters", "boolean", False,
              why="" if mlx_text or str(effective).startswith("torch") else

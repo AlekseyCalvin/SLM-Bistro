@@ -627,22 +627,28 @@ def _attach_torch(model, rows: list[dict[str, Any]], method: str, merge: bool, t
             aname = f"adapter_{idx}"
             pm.load_adapter(str(d), adapter_name=aname, is_trainable=False)
             names.append(aname)
+        eff_method = method or "linear"
+        ranks = {inf.get("rank") for inf in infos if inf.get("rank") is not None}
+        # PEFT's `linear` combination requires identical LoRA ranks; `cat` computes the exact
+        # same linear sum (w1*dW1 + w2*dW2 + ...) across mixed ranks with zero approximation error.
+        if eff_method == "linear" and peft_types[0] == "lora" and len(ranks) > 1:
+            eff_method = "cat"
         mix_kw: dict[str, Any] = {
             "adapters": names,
             "weights": weights,
             "adapter_name": "bistro_mixed",
-            "combination_type": method or "linear",
+            "combination_type": eff_method,
         }
-        if "ties" in (method or "") or "dare" in (method or ""):
+        if "ties" in eff_method or "dare" in eff_method:
             mix_kw["density"] = 0.5
         pm.add_weighted_adapter(**mix_kw)
         pm.set_adapter("bistro_mixed")
         if merge:
             merged = pm.merge_and_unload()
             merged.eval()
-            return merged, {"backend": "torch", "merged": True, "adapters": infos, "method": method}
+            return merged, {"backend": "torch", "merged": True, "adapters": infos, "method": eff_method}
         pm.eval()
-        return pm, {"backend": "torch", "merged": False, "adapters": infos, "method": method}
+        return pm, {"backend": "torch", "merged": False, "adapters": infos, "method": eff_method}
 
     # General multi-adapter or cross-type weight-delta mix (e.g. LoHa + LoKr, OFT + LoRA, etc.)
     model = _apply_torch_delta_mix(model, dirs, weights)

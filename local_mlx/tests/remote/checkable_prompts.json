@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "count": 36,
+  "prompts": [
+    {
+      "id": "arith_01",
+      "category": "arithmetic",
+      "prompt": "Compute (47 * 38) - (29 * 17) + 156. End your reply with `Answer: <value>`.",
+      "expected": "1449",
+      "kind": "number"
+    },
+    {
+      "id": "arith_02",
+      "category": "arithmetic",
+      "prompt": "Start with 1000. Subtract 17% of 1000, then add 25% of the resulting value, then divide by 5. End your reply with `Answer: <value>`.",
+      "expected": "207.5",
+      "kind": "number"
+    },
+    {
+      "id": "arith_03",
+      "category": "arithmetic",
+      "prompt": "What is the remainder when 7^5 + 13^3 is divided by 19? End your reply with `Answer: <value>`.",
+      "expected": "4",
+      "kind": "number"
+    },
+    {
+      "id": "arith_04",
+      "category": "arithmetic",
+      "prompt": "Compute 137 * 246 - 89 * 112. End your reply with `Answer: <value>`.",
+      "expected": "23734",
+      "kind": "number"
+    },
+    {
+      "id": "arith_05",
+      "category": "arithmetic",
+      "prompt": "A store sells widgets for $18 each. You buy 14 widgets, apply a $27 coupon off the total, and then pay 8% sales tax on the discounted subtotal. What is the final dollar amount? End your reply with `Answer: <value>`.",
+      "expected": "243",
+      "kind": "number"
+    },
+    {
+      "id": "arith_06",
+      "category": "arithmetic",
+      "prompt": "Find the sum of all integers from 25 to 75 inclusive that are divisible by 7. End your reply with `Answer: <value>`.",
+      "expected": "343",
+      "kind": "number"
+    },
+    {
+      "id": "date_01",
+      "category": "date_weekday",
+      "prompt": "If March 15, 2026 is a Sunday, what day of the week is May 1, 2026? End your reply with `Answer: <weekday>`.",
+      "expected": "Friday",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "date_02",
+      "category": "date_weekday",
+      "prompt": "How many days are there from February 10, 2024 to April 5, 2024 (exclusive of start, inclusive of end)? End your reply with `Answer: <value>`.",
+      "expected": "55",
+      "kind": "number"
+    },
+    {
+      "id": "date_03",
+      "category": "date_weekday",
+      "prompt": "What day of the week is 100 days after Tuesday, June 2, 2026? End your reply with `Answer: <weekday>`.",
+      "expected": "Thursday",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "date_04",
+      "category": "date_weekday",
+      "prompt": "If January 1, 2025 is a Wednesday, what day of the week is January 1, 2027? End your reply with `Answer: <weekday>`.",
+      "expected": "Friday",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "date_05",
+      "category": "date_weekday",
+      "prompt": "What exact date (YYYY-MM-DD) is 45 days before March 10, 2025? End your reply with `Answer: YYYY-MM-DD`.",
+      "expected": "2025-01-24",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "date_06",
+      "category": "date_weekday",
+      "prompt": "How many Mondays occur in August 2026, given that August 1, 2026 is a Saturday? End your reply with `Answer: <value>`.",
+      "expected": "5",
+      "kind": "number"
+    },
+    {
+      "id": "count_01",
+      "category": "counting",
+      "prompt": "How many times does the letter 'r' (case-insensitive) appear in the word \"refrigerator\"? End your reply with `Answer: <value>`.",
+      "expected": "4",
+      "kind": "number"
+    },
+    {
+      "id": "count_02",
+      "category": "counting",
+      "prompt": "How many times does the letter 's' (case-insensitive) appear in the phrase \"Mississippi River steamboats\"? End your reply with `Answer: <value>`.",
+      "expected": "6",
+      "kind": "number"
+    },
+    {
+      "id": "count_03",
+      "category": "counting",
+      "prompt": "How many words are in this sentence (count hyphenated tokens as one word): \"The quick brown fox jumped over seventeen lazy, well-rested hounds before dawn.\" End your reply with `Answer: <value>`.",
+      "expected": "12",
+      "kind": "number"
+    },
+    {
+      "id": "count_04",
+      "category": "counting",
+      "prompt": "How many vowels (a, e, i, o, u, case-insensitive) appear in the word \"unquestionably\"? End your reply with `Answer: <value>`.",
+      "expected": "6",
+      "kind": "number"
+    },
+    {
+      "id": "count_05",
+      "category": "counting",
+      "prompt": "How many times does the letter 'e' (case-insensitive) appear in the sentence: \"Eleven engineers checked every steel beam carefully.\" End your reply with `Answer: <value>`.",
+      "expected": "14",
+      "kind": "number"
+    },
+    {
+      "id": "count_06",
+      "category": "counting",
+      "prompt": "How many characters (including spaces and punctuation) are in the exact string \"Bistro-2026: ok!\"? End your reply with `Answer: <value>`.",
+      "expected": "16",
+      "kind": "number"
+    },
+    {
+      "id": "unit_01",
+      "category": "unit_conversion",
+      "prompt": "Convert 108 kilometers per hour into meters per second. End your reply with `Answer: <value>`.",
+      "expected": "30",
+      "kind": "number"
+    },
+    {
+      "id": "unit_02",
+      "category": "unit_conversion",
+      "prompt": "Convert 2 miles and 120 yards into feet (1 mile = 5280 feet, 1 yard = 3 feet). End your reply with `Answer: <value>`.",
+      "expected": "10920",
+      "kind": "number"
+    },
+    {
+      "id": "unit_03",
+      "category": "unit_conversion",
+      "prompt": "Convert 68 degrees Fahrenheit to Kelvin using K = (F - 32) * 5/9 + 273.15. End your reply with `Answer: <value>`.",
+      "expected": "293.15",
+      "kind": "number"
+    },
+    {
+      "id": "unit_04",
+      "category": "unit_conversion",
+      "prompt": "Convert 3.5 gibibytes (GiB) to mebibytes (MiB), using 1 GiB = 1024 MiB. End your reply with `Answer: <value>`.",
+      "expected": "3584",
+      "kind": "number"
+    },
+    {
+      "id": "unit_05",
+      "category": "unit_conversion",
+      "prompt": "A tank holds 45 liters of water. Using 1 gallon = 3.75 liters and 1 gallon = 4 quarts, how many quarts are in the tank? End your reply with `Answer: <value>`.",
+      "expected": "48",
+      "kind": "number"
+    },
+    {
+      "id": "unit_06",
+      "category": "unit_conversion",
+      "prompt": "Convert 4 hours, 37 minutes, and 18 seconds into total seconds. End your reply with `Answer: <value>`.",
+      "expected": "16638",
+      "kind": "number"
+    },
+    {
+      "id": "logic_01",
+      "category": "logic",
+      "prompt": "Five runners (Ada, Ben, Cora, Dan, Eli) finish a race with no ties. Ada finishes before Ben. Cora finishes immediately after Dan. Eli finishes last. Ben finishes before Dan. Who finishes in 3rd place? End your reply with `Answer: <name>`.",
+      "expected": "Dan",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "logic_02",
+      "category": "logic",
+      "prompt": "On an island, Knights always tell the truth and Knaves always lie. Alice says: \"Both Bob and I are Knaves.\" What are Alice and Bob? End your reply with `Answer: <Alice>, <Bob>`.",
+      "expected": "Knave, Knight",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "logic_03",
+      "category": "logic",
+      "prompt": "Three boxes are labeled \"Apples\", \"Oranges\", and \"Mixed\". Every label is wrong. You draw one fruit from the box labeled \"Mixed\" and it is an apple. What is actually inside the box labeled \"Oranges\"? End your reply with `Answer: <Apples|Oranges|Mixed>`.",
+      "expected": "Mixed",
+      "kind": "exact_ci"
+    },
+    {
+      "id": "logic_04",
+      "category": "logic",
+      "prompt": "Every bloop is a razz. No razz is a lazz. Some quuxes are bloops. Which statement MUST be true?\n(A) All quuxes are razzes\n(B) Some quuxes are not lazzes\n(C) No quux is a lazz\n(D) All razzes are bloops\nEnd your reply with `Answer: <letter>`.",
+      "expected": "B",
+      "kind": "choice_letter"
+    },
+    {
+      "id": "logic_05",
+      "category": "logic",
+      "prompt": "Four cards have a letter on one side and a number on the other, showing: E, K, 4, 7. Rule: \"If a card has a vowel on one side, it has an even number on the other side.\" Which two cards must you turn over to test the rule? End your reply with `Answer: <card1>, <card2>` in the order listed.",
+      "expected": "E, 7",
+      "kind": "pair_ci"
+    },
+    {
+      "id": "logic_06",
+      "category": "logic",
+      "prompt": "In a single-elimination tournament with 37 players (each match eliminates one player, no ties, byes allowed), how many total matches are played to determine the champion? End your reply with `Answer: <value>`.",
+      "expected": "36",
+      "kind": "number"
+    },
+    {
+      "id": "py_01",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\na = [1, 2, 3, 4, 5]\nb = a[1:4]\nb[1] = 99\nprint(sum(a) + sum(b))\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "120",
+      "kind": "number"
+    },
+    {
+      "id": "py_02",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\ndef f(x, acc=[]):\n    acc.append(x)\n    return len(acc)\nprint(f(10), f(20), f(30, []), f(40))\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "1 2 1 3",
+      "kind": "tokens"
+    },
+    {
+      "id": "py_03",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\nxs = [i * i for i in range(1, 7) if i % 2 == 1]\nprint(xs[::-1])\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "[25, 9, 1]",
+      "kind": "py_list"
+    },
+    {
+      "id": "py_04",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\nprint(-17 // 5, -17 % 5)\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "-4 3",
+      "kind": "tokens"
+    },
+    {
+      "id": "py_05",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\nd = {'a': 1, 'b': 2, 'c': 3}\nfor k in list(d):\n    if d[k] % 2 == 1:\n        d[k + k] = d[k] * 10\nprint(sum(d.values()))\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "46",
+      "kind": "number"
+    },
+    {
+      "id": "py_06",
+      "category": "python_output",
+      "prompt": "What does this Python code print?\n```python\ns = \"abracadabra\"\nprint(s.count(\"a\"), len(set(s)), s.find(\"ra\", 3))\n```\nEnd your reply with `Answer: <output>`.",
+      "expected": "5 5 9",
+      "kind": "tokens"
+    }
+  ]
+}

@@ -338,9 +338,9 @@ except Exception as _exc:
 try:   # ATHANOR: merging (MergeKit) and weight-space programming; heavy work runs in child processes
     from ..merge import api as _athanor_api
     ROUTES.update(_athanor_api.ROUTES)
-    PAGE_ONLY.update({k: v for k, v in _athanor_api.ROUTES.items() if k.endswith(("/start", "/stop"))})
+    PAGE_ONLY.update({k: v for k, v in _athanor_api.ROUTES.items() if k.endswith(("/start", "/stop", "/upload", "/delete"))})
     LONG_ROUTES.update({"/api/athanor/catalog", "/api/athanor/map", "/api/athanor/prune_estimate",
-                        "/api/athanor/heal_data"})
+                        "/api/athanor/heal_data", "/api/athanor/upload", "/api/athanor/delete"})
 except Exception as _exc:
     print(f"[BISTRO lean] ATHANOR routes unavailable: {_exc}", flush=True)
 try:   # evaluation: tasks, scorers, eval jobs, results

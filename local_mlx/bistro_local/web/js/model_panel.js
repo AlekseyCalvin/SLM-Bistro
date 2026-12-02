@@ -22,7 +22,7 @@ const POW2 = Array.from({ length: 24 }, (_, i) => 2 ** (i + 8));   // 256 … 2^
 // hover notes already written for these concepts (notes/*.md)
 const NOTE = { backend: 'bistro.execution-backend', precision: 'bistro.on-load-quantization', context: 'bistro.max-input-context-tokens',
   attention: 'bistro.attention-kernel', compile: 'bistro.torch-compile', kernel_policy: 'bistro.kernels',
-  'adapters.0.path': 'bistro.deck-adapter', 'adapters.1.path': 'bistro.deck-adapter',
+  'adapters.0.path': 'bistro.deck-adapter', 'adapters.1.path': 'bistro.deck-adapter', 'adapters.2.path': 'bistro.deck-adapter',
   'offload.gpu_layers': 'bistro.gpu-layers',
   trust_remote_code: 'bistro.trust-remote-code', gguf_file: 'bistro.gguf-file-optional',
   'kv.bits': 'bistro.kv-bits', 'kv.start': 'bistro.kv-quant-start', 'kv.window': 'bistro.rotating-kv-tokens',
@@ -875,12 +875,14 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const has = i => !!String(val(`adapters.${i}.path`) || '').trim();
     const slot = i => {
       const pr = D.rows[`adapters.${i}.path`], wr = D.rows[`adapters.${i}.weight`];
-      return [text(pr, i ? 'Second adapter' : 'Repo or folder', v => setv(`adapters.${i}.path`, v, !!v !== has(i))),
+      const ph = i === 0 ? 'Repo or folder' : i === 1 ? 'Second adapter' : 'Third adapter';
+      return [text(pr, ph, v => setv(`adapters.${i}.path`, v, !!v !== has(i))),
         has(i) ? adapterKind(String(val(`adapters.${i}.path`)).trim()) : null,
         has(i) && wr ? dial({ label: 'Weight', note: 'bistro.deck-adapter-weight', min: -1, max: 2, step: .05, value: +(val(`adapters.${i}.weight`) ?? wr.default), mark: wr.default, onCommit: v => setv(`adapters.${i}.weight`, v) }).el : null];
     };
     st.append(...slot(0).filter(Boolean));
     if (has(0) && D.rows['adapters.1.path']) st.append(...slot(1).filter(Boolean));
+    if (has(0) && has(1) && D.rows['adapters.2.path']) st.append(...slot(2).filter(Boolean));
     const mg = D.rows['adapters.merge'];
     if (mg && has(0)) st.append(onoff({ label: 'Merge into base', note: 'bistro.deck-adapter-merge', value: val('adapters.merge'), disabled: !mg.available, why: mg.why_not, onChange: v => setv('adapters.merge', v) }).el);
     return st;

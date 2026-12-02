@@ -741,3 +741,65 @@ Source: arXiv:2306.11695; arXiv:2403.17887.
 Measure and show the scores without writing a checkpoint: the per-block influence, the angular distances, the
 expert usage or the sparsity report. Read the scores, then either run the prune as set or type your own blocks in
 Choose blocks. No model is written and nothing is registered in the library.
+
+### athanor.adapters-base
+
+The unquantized float base checkpoint (`bfloat16`, `float16`, or `float32`) into which one or more LoRA adapters are
+folded. Quantized checkpoints (AWQ, GPTQ, 4-bit) cannot be merged in place; choose the matching float base such as
+`Qwen/Qwen3-8B` and, if you want a smaller inference build afterwards, quantize on load in BISTRO.
+
+Typical: `Qwen/Qwen3-8B` in `bfloat16` on a Colab L4 (22 GB VRAM).
+Source: Kit `merge/adapter_merge.py`.
+
+### athanor.adapters-list
+
+One or more PEFT LoRA adapters (Hub repo IDs or local folders) and their linear scaling weights. Each adapter $i$ is
+scaled by $w_i \cdot \alpha_i / r_i$ and folded sequentially into the float base with `merge_and_unload(safe_merge=True)`:
+
+$$
+W_{\text{merged}} = W_0 + \sum_{i} w_i \,\frac{\alpha_i}{r_i}\, B_i A_i
+$$
+
+Sequential exact scaling handles adapters with different ranks ($r_i$) or different target-module sets without SVD
+approximation error and without holding more than one adapter in GPU memory at once. A weight of `1.0` applies the
+adapter as trained; `0.5` halves its delta; negative weights move away from the adapter.
+
+Typical: `1.0` for a single domain adapter; `0.5`–`0.7` each when combining two or three adapters so their deltas do not saturate the base weights.
+Source: Kit `merge/adapter_merge.py`; PEFT `merge_and_unload`.
+
+### athanor.adapters-target
+
+Where the merge executes. Choose a local device (`Automatic`, `CPU`, `Apple GPU`, `CUDA`) or any running remote
+Compute session (such as a Colab L4 or A100 started from the Menu's `Colab…` button). When a remote session is chosen,
+ATHANOR unloads any active chat model on that machine to free VRAM, streams live progress into the same ATHANOR run
+view, and releases the session back to `ready` when finished without stopping the machine.
+
+Typical: A Colab L4 for 7–9B `bfloat16` merges (~16 GB weights).
+Source: Kit `merge/remote.py`.
+
+### athanor.adapters-push
+
+Upload the finished merged safetensors checkpoint and generated model card directly to the signed-in Hugging Face
+account (`HfApi.create_repo` + `upload_folder`). When running on a remote Colab GPU, the upload streams straight from
+the remote machine's network without downloading gigabytes to your laptop first. Requires a write-capable Hugging Face
+sign-in from the masthead.
+
+Typical: On when merging an 8B+ checkpoint on Colab so you can immediately load the merged repo on any GPU or quantize it on load.
+Source: Kit `merge/adapter_merge.py`; Hugging Face Hub `HfApi.upload_folder`.
+
+### athanor.adapters-hub-repo
+
+Target Hugging Face repository in `owner/name` format (for example `your-handle/qwen3-8b-merged`). Created
+automatically if it does not yet exist; updated in place if it does.
+
+### athanor.adapters-hub-private
+
+Controls repository visibility on Hugging Face Hub. Defaults to **on (private)** so experimental merges stay visible
+only to your signed-in account until you explicitly publish them.
+
+### athanor.adapters-keep-local
+
+When merging on a remote GPU and uploading to the Hub, leave this off to skip transferring the full multi-gigabyte
+merged checkpoint back to this machine's disk; the remote staging directory is removed once the Hub upload finishes,
+and **Open in BISTRO** loads directly from your private Hub repository. Turn it on when you also want a local folder
+copy under `athanor/<name>`.

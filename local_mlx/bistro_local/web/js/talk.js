@@ -793,6 +793,9 @@ export function mountConversation(host, {
     });
     const blocks = [];
     target.innerHTML = md(rawText || '', { blocks });
+    target.querySelectorAll('p, li, blockquote, h1, h2, h3, h4, h5, h6').forEach(node => {
+      if (!node.getAttribute('dir')) node.setAttribute('dir', 'auto');
+    });
     enhanceCodeBlocks(target, blocks, { streaming, preserved });
     if (hasMath(rawText)) typeset(target);
   };
@@ -882,7 +885,7 @@ export function mountConversation(host, {
     };
 
     const toolsWrap = h('div', { class: 'hx-tools-wrap' });
-    const bodyEl = h('div', { class: 'hx-msg-body' });
+    const bodyEl = h('div', { class: 'hx-msg-body', dir: 'auto' });
     msgEl.append(toolsWrap, bodyEl);
 
     if (reasoning) ensureThink().textContent = reasoning;
