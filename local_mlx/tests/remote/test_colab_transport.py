@@ -77,6 +77,7 @@ class ControlLimitTests(TestCase):
                 compute_remote._colab_control(action, **kw)
             except RuntimeError as exc:
                 seen["error"] = str(exc)
+                seen["action"] = getattr(exc, "action", None)
         return seen
 
     def test_assignment_waits_longer_than_other_calls(self):
@@ -96,9 +97,11 @@ class ControlLimitTests(TestCase):
         other = self._call("assignments", json.dumps({"status": None, "reason": None, "kind": "ConnectionError"}), 1)
         self.assertIn("(ConnectionError)", other["error"])
         unavailable = self._call("start-guarded", json.dumps({"status": 503, "reason": None, "kind": "ColabRequestError"}), 1)
-        self.assertEqual(unavailable["error"], "Colab is unavailable for now (HTTP 503). Try again in a few minutes.")
+        self.assertEqual(unavailable["error"], "Colab is unavailable for now (HTTP 503).")
+        self.assertIn("pick another machine", unavailable["action"])
         denied = self._call("assignments", json.dumps({"status": 401, "reason": None, "kind": "ColabRequestError"}), 1)
-        self.assertEqual(denied["error"], "Colab returned HTTP 401. Refresh the account and try again.")
+        self.assertEqual(denied["error"], "Colab returned HTTP 401.")
+        self.assertEqual(denied["action"], "Refresh the Colab account in the pop-up, then retry.")
         unnamed = self._call("assignments", "not json", 1)
         self.assertEqual(unnamed["error"], "Colab request failed. Check the Google connection and try again.")
 

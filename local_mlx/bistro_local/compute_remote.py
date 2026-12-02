@@ -104,6 +104,14 @@ COLAB_CU_PER_HR = {
 RATES_FILE = paths.SETTINGS_DIR / 'colab-rates.json'
 
 
+
+class ColabError(RuntimeError):
+    """A Colab refusal with the step that helps, shown as the error's action (progress.failure reads `.action`)."""
+
+    def __init__(self, message, action):
+        super().__init__(message)
+        self.action = action
+
 def _measured_rates():
     try:
         d = json.loads(RATES_FILE.read_text())
@@ -217,13 +225,15 @@ def _colab_control(action, *args, timeout=30):
         except ValueError:
             failed = {}
         if failed.get('reason') == 'capacity':
-            raise RuntimeError('Colab refused the assignment. Check available capacity and active assignments, then retry.')
+            raise ColabError('Colab refused the assignment: no capacity for this machine on the account right now.',
+                             'Stop a machine you no longer use, or pick another machine in the Colab pop-up, then retry.')
         status = failed.get('status')
         if isinstance(status, int) and 500 <= status < 600:
             # The CLI has already retried 502/503/504 within this call.
-            raise RuntimeError(f'Colab is unavailable for now (HTTP {status}). Try again in a few minutes.')
+            raise ColabError(f'Colab is unavailable for now (HTTP {status}).',
+                             'Retry in a few minutes, or pick another machine in the Colab pop-up; scarce GPUs fail this way first.')
         if isinstance(status, int) and 400 <= status < 500:
-            raise RuntimeError(f'Colab returned HTTP {status}. Refresh the account and try again.')
+            raise ColabError(f'Colab returned HTTP {status}.', 'Refresh the Colab account in the pop-up, then retry.')
         kind = failed.get('kind') if isinstance(failed.get('kind'), str) and failed['kind'].isidentifier() else ''
         if kind in ('ReadTimeout', 'ConnectTimeout', 'Timeout'):
             raise RuntimeError('Colab did not answer in time. Try again in a minute.')
@@ -1034,7 +1044,7 @@ def _provision(s):
                 exact = [p for p in pods if p.get('name') == s['resource_name']]
                 if len(exact) == 1: _update(sid, resource=exact[0]['id'])
             except Exception: pass
-        _update(sid, error=f'{type(exc).__name__}: {exc}')
+        _update(sid, error=f'{exc} {exc.action}' if getattr(exc, 'action', None) else f'{type(exc).__name__}: {exc}')
         try: stop(sid)
         except Exception: pass
 
@@ -1304,7 +1314,7 @@ def install_routes(server):
             result = await asyncio.get_running_loop().run_in_executor(server.POOL, partial(dispatch, req.path.rsplit('/', 1)[1], body, person=True))
             return await server.send(writer, 200, server._json(result))
         except Exception as exc:
-            return await server.send(writer, 400, server._json({'error': str(exc), 'action': 'Review the machine, sign-in and caps, then retry.'}))
+            return await server.send(writer, 400, server._json({'error': str(exc), 'action': getattr(exc, 'action', None) or 'Review the machine, sign-in and caps, then retry.'}))
     server.route = route
 
 
