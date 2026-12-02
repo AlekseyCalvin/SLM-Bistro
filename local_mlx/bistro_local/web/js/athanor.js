@@ -138,29 +138,29 @@ function fields(c) {
     { key: 'am_keep_local', label: 'Keep local copy', type: 'toggle', default: false, stage: 'adapters', note_key: 'athanor.adapters-keep-local',
       info: 'When merging on a remote GPU and uploading to the Hub, keep off to avoid downloading a large checkpoint to local disk.' },
     // prune
-    { key: 'method', label: 'Method', type: 'select', default: 'depth', stage: 'prune', note_key: 'athanor.prune-method',
+    { key: 'prune_method', label: 'Method', type: 'select', default: 'depth', stage: 'prune', note_key: 'athanor.prune-method',
       choices: (c.prune?.methods || []).map(m => [m.label, m.id]), info: 'What to remove. Each method\'s settings appear below it; its source is shown under the selector.' },
     { key: 'framework', label: 'Framework', type: 'select', default: 'auto', stage: 'prune', note_key: 'athanor.prune-framework',
       choices: [['Automatic', 'auto'], ['PyTorch', 'torch'], ['MLX', 'mlx']],
       info: 'Which runtime scores the model. Automatic uses the app\'s own choice for the checkpoint (MLX first on Apple silicon for float weights).' },
     { key: 'criterion', label: 'Criterion', type: 'select', default: 'block_influence', stage: 'prune',
-      when: { method: ['depth'] }, note_key: 'athanor.prune-criterion',
+      when: { prune_method: ['depth'] }, note_key: 'athanor.prune-criterion',
       choices: (c.prune?.methods || []).find(m => m.id === 'depth')?.criteria.map(x => [x[0], x[1]]) || [],
       info: 'How the blocks to remove are chosen, and what n means.' },
     { key: 'n', label: 'Blocks', type: 'number', default: 6, min: 1, max: 256, step: 1, stage: 'prune',
-      when: { method: ['depth'] }, note_key: 'athanor.prune-blocks',
+      when: { prune_method: ['depth'] }, note_key: 'athanor.prune-blocks',
       info: 'Blocks removed: the n lowest by influence, the best run of n, or the deepest n above the final block.' },
-    { key: 'blocks', label: 'Choose blocks', type: 'text', default: '', stage: 'prune', when: { method: ['depth'] },
+    { key: 'blocks', label: 'Choose blocks', type: 'text', default: '', stage: 'prune', when: { prune_method: ['depth'] },
       note_key: 'athanor.prune-choose', placeholder: 'e.g. 4,7 or 10-14',
       info: 'Exact block indexes to remove, overriding the criterion. Score the model first (Score only) to see which blocks are quiet.' },
-    { key: 'sparsity', label: 'Sparsity', type: 'slider', default: 0.5, stage: 'prune', when: { method: ['wanda'] },
+    { key: 'sparsity', label: 'Sparsity', type: 'slider', default: 0.5, stage: 'prune', when: { prune_method: ['wanda'] },
       note_key: 'athanor.prune-sparsity', min: 0.1, max: 0.9, step: 0.05,
       info: 'Share of each weight matrix zeroed by Wanda; the paper\'s headline setting is 50%.' },
-    { key: 'pattern', label: 'Pattern', type: 'select', default: 'unstructured', stage: 'prune', when: { method: ['wanda'] },
+    { key: 'pattern', label: 'Pattern', type: 'select', default: 'unstructured', stage: 'prune', when: { prune_method: ['wanda'] },
       note_key: 'athanor.prune-pattern', choices: [['Unstructured', 'unstructured'], ['2:4', '2:4']],
       info: 'Unstructured keeps any weights; 2:4 keeps the two largest scores in each group of four consecutive inputs (hardware-accelerated on recent NVIDIA GPUs).' },
     { key: 'keep', label: 'Experts to keep', type: 'number', default: 32, min: 1, step: 1, stage: 'prune',
-      when: { method: ['expert'] }, note_key: 'athanor.prune-keep',
+      when: { prune_method: ['expert'] }, note_key: 'athanor.prune-keep',
       info: 'How many experts survive per layer after dropping the least-used ones. At least the model\'s experts-per-token must stay.' },
     { key: 'samples', label: 'Calibration samples', type: 'number', default: 4, min: 1, max: 64, step: 1, stage: 'prune',
       note_key: 'athanor.prune-calibration',
@@ -257,7 +257,7 @@ function spec(kind) {
     const goal = lines(v.goal_prompts), keep = lines(v.keep_prompts);
     return {
       kind: 'prune', name: v.name, mode: v.score_only ? 'score' : 'run',
-      base: v.base || menuModel(), framework: v.framework, device: v.device, method: v.method,
+      base: v.base || menuModel(), framework: v.framework, device: v.device, method: v.prune_method,
       depth: { criterion: v.criterion, n: +v.n || 6, blocks: String(v.blocks || '').trim() },
       wanda: { sparsity: +v.sparsity || 0.5, pattern: v.pattern },
       expert: { keep: +v.keep || 32 },
@@ -720,7 +720,7 @@ export function mountAthanor() {
     stops.push(effect(() => {
       if (section.value !== 'prune') return;
       const base = P.get('base') || menuModel();
-      P.get('method'); P.get('n'); P.get('sparsity'); P.get('keep'); P.get('criterion');
+      P.get('prune_method'); P.get('n'); P.get('sparsity'); P.get('keep'); P.get('criterion');
       if (!base) { est.value = null; return; }
       clearTimeout(estT);
       const seq = ++estSeq;
@@ -740,7 +740,7 @@ export function mountAthanor() {
       if (!e) return el('div', { class: 'at-muted' }, 'Choose a base model to see the size after each pruning method.');
       if (e.error) return el('div', { class: 'at-err' }, e.error);
       if (e.pending) return el('div', { class: 'at-muted' }, 'Estimating sizes from the weight headers…');
-      const m = P.get('method');
+      const m = P.get('prune_method');
       const line = (id, label, x) => {
         if (!x) return null;
         const fit = x.fits?.status === 'offload' ? 'may offload' : x.fits?.status === 'ok' ? 'fits this Mac' : '';
@@ -767,7 +767,7 @@ export function mountAthanor() {
         : null;
     });
     const pruneMethodLine = el('div', { class: 'ath-src' }, () => {
-      const m = (cat.value?.prune?.methods || []).find(x => x.id === P.get('method'));
+      const m = (cat.value?.prune?.methods || []).find(x => x.id === P.get('prune_method'));
       if (!m) return null;
       return el('span', null, ...(m.links || []).map(l => el('a', { href: l[1], target: '_blank', rel: 'noopener',
         'data-tip': `${l[0]} · ${l[1]}`, 'data-tiph': 'Source' }, l[0] + ' ↗')));
@@ -810,8 +810,9 @@ export function mountAthanor() {
         mapView),
       prune: el('div', { class: 'ath-sec ath-sec-prune' },
         addCard(P.view(f => f.key === 'base'), 'base', held),
+        P.view(f => f.key === 'prune_method'),
         pruneMethodLine,
-        el('div', { class: 'ath-g3' }, P.view(f => ['method', 'framework', 'device'].includes(f.key))),
+        el('div', { class: 'ath-g3' }, P.view(f => ['framework', 'device'].includes(f.key))),
         el('div', { class: 'ath-g3' }, P.view(f => ['criterion', 'n', 'blocks'].includes(f.key))),
         el('div', { class: 'ath-g3' }, P.view(f => ['sparsity', 'pattern', 'keep'].includes(f.key))),
         el('div', { class: 'ath-g3' }, P.view(f => ['samples', 'tokens', 'seed'].includes(f.key))),
