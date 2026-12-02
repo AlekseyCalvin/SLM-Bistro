@@ -22,8 +22,15 @@ from . import compile_cache
 
 _PREFIX = "BISTRO_INFERENCE "
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_VLLM_LOG_PREFIX = re.compile(
+    r"^(?:\([^)]*pid=\d+\)\s+)*(?:INFO|WARNING|ERROR|DEBUG)\s+\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+"
+)
 _KEYS = frozenset(("load", "unload", "generate", "tokens", "vllm_measure", "vllm_parity", "vllm_cache_export",
                    "vllm_env_export", "compile_key", "compile_pack"))
+
+
+def _log_dedup_key(text: str) -> str:
+    return _VLLM_LOG_PREFIX.sub("", text).strip()
 
 
 def inline_local_media(messages: list[dict]) -> list[dict]:
@@ -134,6 +141,8 @@ class Transport:
         self.vllm_cache = None
         self._log_cursor = 0
         self._log_pending = b""
+        self._recent_logs: list[str] = []
+        self._cast_warned = False
         self.link = KernelLink(self.resource) if self.colab else None
         if not self.colab:
             from ..train.remote import _ssh_target
@@ -271,6 +280,17 @@ class Transport:
         finally:
             self.deadline = deadline
 
+    def _record_remote_activity(self, text: str) -> bool:
+        clipped = text[:240]
+        key = _log_dedup_key(clipped)
+        if key in self._recent_logs:
+            return False
+        self._recent_logs.append(key)
+        if len(self._recent_logs) > 32:
+            del self._recent_logs[:-32]
+        progress.activity("remote", clipped)
+        return True
+
     def _emit_worker_log(self, raw: bytes) -> None:
         if not raw:
             return
@@ -279,8 +299,15 @@ class Transport:
         self._log_pending = rows.pop()
         for line in rows:
             text = _ANSI.sub("", line.decode("utf-8", "replace")).strip()
-            if text and not text.startswith("[BISTRO Activity]"):
-                progress.activity("remote", text[:240])
+            if not text or text.startswith("[BISTRO Activity]"):
+                continue
+            # Collapse per-tensor dtype cast warnings into one Activity summary; full lines stay in log.txt.
+            if "Attempted to load weight " in text and " into parameter with dtype " in text:
+                if not self._cast_warned:
+                    self._cast_warned = True
+                    self._record_remote_activity("Casting checkpoint weights to GPU dtype (per-tensor details in worker log)")
+                continue
+            self._record_remote_activity(text)
 
     def _events(self, prefix, cursor, watch):
         # Short windows stream flushed batches via IOPub and piggyback new worker log lines
@@ -458,6 +485,9 @@ print({_PREFIX!r}+json.dumps(dict(ready=(p/'ready').is_file(),exit=x.read_text()
     def _request(self, name, payload, stop):
         if name not in _KEYS or self.closed:
             raise ValueError("The Compute inference worker is disconnected")
+        if name == "load":
+            self._cast_warned = False
+            self._recent_logs.clear()
         rid = uuid.uuid4().hex
         folder = str(self.root / rid)
         encoded = base64.b64encode(json.dumps(dict(name=name, payload=payload)).encode()).decode()
@@ -703,7 +733,7 @@ def load(settings, stop, transport=None):
                 if not relay and stage in ("setup", "download", "weights"):
                     progress.stage(stage, detail=value["text"])
                 else:
-                    progress.activity("remote", value["text"])
+                    transport._record_remote_activity(value["text"])
             elif not relay and event == "stage" and value.get("stage") == "load":
                 progress.stage("weights", detail=value.get("detail") or "Initialize the serving engine and run its startup checks")
         if not result or not result.get("loaded"):

@@ -19,13 +19,15 @@ import traceback
 _CHOOSER_UNDO = None
 _CACHE_ENV = None
 _VLLM = None
+_LOADED_REPO = ""
 
 
 def _close_vllm():
-    global _VLLM
+    global _VLLM, _LOADED_REPO
     if _VLLM is not None:
         process, _VLLM = _VLLM, None
         process.close()
+    _LOADED_REPO = ""
 
 
 def _load_vllm(spec, study, out, cancel):
@@ -261,12 +263,16 @@ def _measure_cuda_compile(receipt, cache_info, emit, cancel):
 
 
 def _request(row, out, cancel):
+    global _LOADED_REPO
     name, payload = row["name"], row["payload"]
     if name == "load":
         from ..remote_env import inference_requirements, install
         from .rpc import LoadSpec, _load_model
         from .. import dual, progress
 
+        prev_repo = _LOADED_REPO or getattr(dual.DUAL.current, "repo_id", "")
+        if prev_repo:
+            _write(out, "activity", {"text": f"Replacing previously loaded model {prev_repo} on this Compute machine"})
         _release_chooser()
         _close_vllm()
         scheme = payload.pop("_checkpoint_scheme", "")
@@ -283,6 +289,7 @@ def _request(row, out, cancel):
         if not run_chooser and not (study or {}).get("transformers"):
             receipt, vllm_fallback = _load_vllm(spec, study, out, cancel)
             if receipt is not None:
+                _LOADED_REPO = spec.repo
                 _write(out, "end", receipt)
                 return
         t_setup = time.perf_counter()
@@ -359,10 +366,13 @@ def _request(row, out, cancel):
 
                     execution["compile_measurement"] = _arm_chat_compile(dual.DUAL.current, spec, receipt, cache_info)
                     state.write(receipt)
+            if isinstance(receipt, dict) and receipt.get("loaded"):
+                _LOADED_REPO = spec.repo
             progress.ready(receipt.get("name") or spec.repo)
         _write(out, "end", receipt)
     elif name == "unload":
         from .. import dual
+        _LOADED_REPO = ""
         _release_chooser()
         _close_vllm()
         previous = dual.DUAL.current

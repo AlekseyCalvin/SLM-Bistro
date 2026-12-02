@@ -566,3 +566,169 @@ class VllmStreamTests(unittest.IsolatedAsyncioTestCase):
         rows, aborted = await self._case(cancel_first=True)
         self.assertEqual(rows[-1]["value"]["finish"], "cancelled")
         self.assertEqual(len(aborted), 1)
+
+
+class RemotePlanAndActivityTests(unittest.TestCase):
+    def _fake_model(self):
+        return {
+            "repo": "Qwen/Qwen3-8B-AWQ",
+            "source_path": "/nonexistent/qwen3-8b-awq",
+            "backend": "torch-cuda",
+            "family": "qwen3",
+            "max_context": 40960,
+            "hidden": 4096,
+            "layers": 36,
+            "kv_heads": 8,
+            "head_dim": 128,
+            "params": 8_000_000_000,
+            "dtype": "float16",
+            "dtype_bytes": 2,
+            "quantized": {"scheme": "awq", "bits": 4, "group_size": 128},
+            "config": {"num_hidden_layers": 36, "num_key_value_heads": 8, "head_dim": 128,
+                       "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 151936},
+            "raw_config": {"model_type": "qwen3"},
+            "files": [{"name": "model.safetensors", "bytes": 5_800_000_000}],
+            "tensors": [],
+            "weight_bytes": 5_800_000_000,
+            "weight_basis": "Fixture AWQ bytes",
+        }
+
+    def _remote_backend(self, gpu="Tesla T4", mem_gb=15.0, label="Colab T4 · Standard"):
+        total = int(mem_gb * (1 << 30))
+        return {
+            "id": "remote:abc123",
+            "label": label,
+            "device": "cuda",
+            "available": True,
+            "hardware": {
+                "gpu": gpu,
+                "memory_gb": mem_gb,
+                "device_total_bytes": total,
+                "device_free_bytes": int(total * 0.96),
+                "host_total_bytes": 51 * (1 << 30),
+                "host_available_bytes": 46 * (1 << 30),
+                "disk_free_bytes": 120 * (1 << 30),
+            },
+        }
+
+    def test_launch_plan_predicts_vllm_and_paged_kv_for_colab_t4_and_l4(self):
+        from bistro_local import quant_store
+        from bistro_local.engine import host, launch_plan, state
+
+        model = self._fake_model()
+        t4 = self._remote_backend("Tesla T4", 15.0, "Colab T4 · Standard")
+        l4 = self._remote_backend("NVIDIA L4", 22.5, "Colab L4 · Standard")
+        with patch.object(launch_plan, "_facts", return_value=model), \
+             patch.object(launch_plan, "_catalogue", return_value=[]), \
+             patch.object(quant_store, "saved_copies", return_value={}), \
+             patch.object(state, "read", return_value={"loaded": False, "memory": {}}), \
+             patch.object(host, "backends", return_value=[t4]):
+            res = launch_plan.plan("Qwen/Qwen3-8B-AWQ", {"backend": "remote:abc123", "precision": "keep", "context": 40960})
+        self.assertEqual(res["effective"]["backend"], "vLLM on Colab T4")
+        self.assertEqual(res["effective"]["engine"], "vllm")
+        self.assertFalse(res["kv"]["policy"]["live_disk"])
+        self.assertFalse(res["kv"]["policy"]["host_offload"])
+        self.assertEqual(res["kv"]["policy"]["prefix_disk_budget_bytes"], 0)
+        self.assertGreater(res["kv"]["policy"]["paged_bytes"], 0)
+        self.assertGreater(res["kv"]["policy"]["paged_tokens"], 40000)
+        self.assertEqual(res["kv"]["policy"]["steps"], [])
+        self.assertNotIn("cache compresses", res["fit"]["summary"])
+        self.assertEqual(res["kv"]["compression"]["source"], "vllm")
+        self.assertIn("FP16", res["kv"]["compression"]["reason"])
+        self.assertIn("paged tokens", res["kv"]["compression"]["reason"])
+        for fmt in res["kv"]["formats"]:
+            for ev in fmt.get("evidence") or []:
+                self.assertNotIn("mps", str(ev).lower())
+                self.assertNotIn("apple", str(ev).lower())
+                self.assertNotIn("torch-cpu", str(ev).lower())
+
+        with patch.object(launch_plan, "_facts", return_value=model), \
+             patch.object(launch_plan, "_catalogue", return_value=[]), \
+             patch.object(quant_store, "saved_copies", return_value={}), \
+             patch.object(state, "read", return_value={"loaded": False, "memory": {}}), \
+             patch.object(host, "backends", return_value=[l4]):
+            res_l4 = launch_plan.plan("Qwen/Qwen3-8B-AWQ", {
+                "backend": "remote:abc123", "precision": "keep", "context": 40960,
+                "kv": {"format": "torch-fp8"},
+            })
+        self.assertEqual(res_l4["effective"]["backend"], "vLLM on Colab L4")
+        self.assertEqual(res_l4["kv"]["compression"]["format"], "torch-fp8")
+        self.assertEqual(res_l4["kv"]["compression"]["mode"], "fp8")
+        self.assertEqual(res_l4["kv"]["policy"]["prefix_disk_budget_bytes"], 0)
+
+        with patch.object(launch_plan, "_facts", return_value=model), \
+             patch.object(launch_plan, "_catalogue", return_value=[]), \
+             patch.object(quant_store, "saved_copies", return_value={}), \
+             patch.object(state, "read", return_value={"loaded": False, "memory": {}}), \
+             patch.object(host, "backends", return_value=[t4]):
+            res_tf = launch_plan.plan("Qwen/Qwen3-8B-AWQ", {
+                "backend": "remote:abc123", "precision": "bitsandbytes_nf4", "context": 8192,
+            })
+        self.assertEqual(res_tf["effective"]["backend"], "Transformers on Colab T4")
+        self.assertEqual(res_tf["effective"]["engine"], "transformers")
+        for fmt in res_tf["kv"]["formats"]:
+            for ev in fmt.get("evidence") or []:
+                self.assertNotIn("mps", str(ev).lower())
+                self.assertNotIn("apple", str(ev).lower())
+
+    def test_kv_format_evidence_filters_by_device_class(self):
+        from bistro_local import kv_formats
+
+        fmt = kv_formats.get("torch-affine-k8-v8")
+        cuda_ev = fmt.describe(backend="torch-cuda")["evidence"]
+        for ev in cuda_ev:
+            self.assertNotIn("mps", str(ev).lower())
+            self.assertNotIn("apple", str(ev).lower())
+            self.assertNotIn("torch-cpu", str(ev).lower())
+        mps_ev = fmt.describe(backend="torch-mps")["evidence"]
+        self.assertTrue(any("mps" in str(ev.get("backend") or "").lower() for ev in mps_ev))
+        self.assertFalse(any("torch-cpu" in str(ev.get("backend") or "").lower() for ev in mps_ev))
+
+    def test_emit_worker_log_dedupes_and_collapses_cast_warnings(self):
+        from bistro_local.engine import remote_runtime
+
+        transport = remote_runtime.Transport.__new__(remote_runtime.Transport)
+        transport._log_cursor = 0
+        transport._log_pending = b""
+        transport._recent_logs = []
+        transport._cast_warned = False
+        emitted = []
+        raw = (
+            b"[BISTRO Activity] {\"kind\": \"remote\", \"text\": \"skip me\"}\n"
+            b"(EngineCore_DP0 pid=12) WARNING 12-01 06:30:01 [weight_utils.py:1] Attempted to load weight (torch.bfloat16) into parameter with dtype (torch.float16)\n"
+            b"(EngineCore_DP0 pid=12) WARNING 12-01 06:30:02 [weight_utils.py:1] Attempted to load weight (torch.bfloat16) into parameter with dtype (torch.float16)\n"
+            b"INFO 12-01 06:30:03 [core.py:9] EngineCore ready\n"
+            b"(EngineCore_DP0 pid=12) INFO 12-01 06:30:04 [core.py:9] EngineCore ready\n"
+            b"INFO KV cache blocks: 3146\n"
+            b"INFO KV cache blocks: 3146\n"
+        )
+        with patch.object(remote_runtime.progress, "activity", side_effect=lambda kind, text: emitted.append((kind, text))):
+            transport._emit_worker_log(raw)
+        self.assertEqual(emitted, [
+            ("remote", "Casting checkpoint weights to GPU dtype (per-tensor details in worker log)"),
+            ("remote", "INFO 12-01 06:30:03 [core.py:9] EngineCore ready"),
+            ("remote", "INFO KV cache blocks: 3146"),
+        ])
+
+    def test_remote_worker_emits_replacement_activity_note(self):
+        import threading
+
+        events = []
+        fake_receipt = {"loaded": True, "repo": "Qwen/Qwen3-8B-AWQ", "backend": "vllm-cuda"}
+        old_loaded = remote_worker._LOADED_REPO
+        try:
+            remote_worker._LOADED_REPO = "org/previous-model"
+            with patch.object(remote_worker, "_write", side_effect=lambda out, ev, val: events.append((ev, val))), \
+                 patch.object(remote_worker, "_release_chooser"), \
+                 patch.object(remote_worker, "_close_vllm"), \
+                 patch.object(remote_worker, "_load_vllm", return_value=(fake_receipt, None)):
+                remote_worker._request(
+                    {"name": "load", "payload": {"repo": "Qwen/Qwen3-8B-AWQ", "backend": "torch-cuda"}},
+                    out=None,
+                    cancel=threading.Event(),
+                )
+            self.assertEqual(remote_worker._LOADED_REPO, "Qwen/Qwen3-8B-AWQ")
+            activity_texts = [v["text"] for ev, v in events if ev == "activity"]
+            self.assertTrue(any("org/previous-model" in t for t in activity_texts))
+        finally:
+            remote_worker._LOADED_REPO = old_loaded

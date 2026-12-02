@@ -1233,9 +1233,8 @@ async def _load_engine(spec, row, study, root, out, cfg, capability, torch, opti
     gpu_name = torch.cuda.get_device_name()
     route_desc = (f"vLLM on {gpu_name}: {options['dtype']}"
                   + (f" · {quant_planned}" if quant_planned != "none" else "")
-                  + f" · {attn_label} · KV {kv_planned} · graphs {graph_label} · batch≤{options['max_num_seqs']} · spec {spec_label}")
+                  + f" · {attn_label} · KV {kv_planned} · graphs {graph_label} · batch {options['max_num_seqs']} · spec {spec_label}")
     _write(out, "stage", {"stage": "load", "detail": route_desc})
-    _write(out, "activity", {"text": route_desc, "stage": "weights"})
     ready = time.perf_counter()
     if study.get("audit"):
         _audit_mark(root, "engine_start")
