@@ -191,7 +191,7 @@ def build(bw, tw, sw, nw, aw=None,mw=None):
                 if id=='load':c.interactive=bool(state.get('id'))
                 c.constructor_args.update(elem_id=c.elem_id,elem_classes=c.elem_classes,value=c.value,scale=c.scale,min_width=c.min_width,interactive=c.interactive)
                 move(c,row)
-            ui.details=gr.Button('Model…',scale=0,min_width=76)
+            ui.details=gr.Button('Model…',elem_id='nx-setup-action',scale=0,min_width=76)
             ui.folder = gr.Button("Files", elem_id="nx-folder-action", min_width=64, scale=0)
             ui.progress = gr.Button("Activity", elem_id="nx-progress-action", min_width=72, scale=0)
         with gr.Row(elem_classes=['nx-course-context']) as ui.course_anchor:
@@ -435,7 +435,9 @@ def wire_operations(demo,linked,runtime_controls=None):
     if not getattr(DUAL,'_workspace_wrapped',False):
         def load(*a,**k):
             state=W.active()
-            if k.get('load_mode','').startswith('MLX (auto') and state.get('repo'):
+            from ..library import using_inference_request
+            managed=using_inference_request()
+            if not managed and k.get('load_mode','').startswith('MLX (auto') and state.get('repo'):
                 try:meta=M.inspect_repo(state['repo'])
                 except Exception:meta={}
                 if meta.get('custom_generation') and meta.get('controls'):
@@ -443,7 +445,8 @@ def wire_operations(demo,linked,runtime_controls=None):
                     k['load_mode']=GPU_MODE
                     P.update(phase='Using checkpoint-specific generation',detail='Custom inference parameters run through the checkpoint’s Torch implementation; attention remains measured adaptively.')
             b=original_load(*a,**k);W.apply_to_bundle(b)
-            statefiles.update(paths.SETTINGS_DIR/'workspace.json',lambda s:dict(s,runtime_options={name:k[name] for name in ('load_mode','dtype_choice','quant_choice','attn_impl') if name in k}))
+            if managed:return b
+            W.update_runtime({name:k[name] for name in W.RUNTIME_FIELDS if name in k})
             if getattr(b,'runtime','').startswith('torch') and getattr(b,'quant_mode','none') not in ('none','') and not getattr(b,'_workspace_artifact_saved',False):
                 from ..quantized_artifacts import torch_save
                 try:

@@ -151,16 +151,21 @@ class Int4Linear(nn.Module):
         return f"in_features={self.in_features}, out_features={self.out_features}, group={self.group}, bits=4"
 
 
-def quantize_linears(model: nn.Module, group: int = GROUP, skip=("lm_head",), search: bool = True) -> int:
-    """Replace every eligible nn.Linear in place, one at a time (no whole-model copy). Returns the count."""
-    count = 0
-    for name, module in list(model.named_modules()):
-        for child_name, child in list(module.named_children()):
+def quantize_linears(model: nn.Module, group: int = GROUP, skip=("lm_head",), search: bool = True, *, on_layer=None) -> int:
+    """Replace eligible nn.Linear modules in place, reporting each completed replacement."""
+    layers = []
+    for name, module in model.named_modules():
+        for child_name, child in module.named_children():
             full = f"{name}.{child_name}" if name else child_name
             if type(child) is not nn.Linear or any(full == s or full.endswith("." + s) for s in skip):
                 continue
-            if _group(child.in_features, group) is None:
-                continue
-            setattr(module, child_name, Int4Linear(child, group, search))
-            count += 1
-    return count
+            if _group(child.in_features, group) is not None:
+                layers.append((module, child_name))
+    total = len(layers)
+    if on_layer is not None and total:
+        on_layer(0, total)
+    for index, (module, child_name) in enumerate(layers, 1):
+        setattr(module, child_name, Int4Linear(getattr(module, child_name), group, search))
+        if on_layer is not None:
+            on_layer(index, total)
+    return total

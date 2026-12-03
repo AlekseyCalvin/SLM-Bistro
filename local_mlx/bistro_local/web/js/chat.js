@@ -6,6 +6,7 @@ import { pickPaths, fileData, fileUrl, onDrop, reveal } from './native.js';
 import { UI, popover, closePop, menu, toast, openDialog, closeDialog, advice, shown } from './ui.js';
 import { glyph, AGENT_MARKS } from './sigils.js';
 import { agentEditor as _rebuiltAgentEditor } from './agents.js';
+import { mountProxyProgress } from './proxy_agent.js';
 
 const byLabel = (lab, t) => +Object.keys(S.comps).find(k => S.comps[k].p.label === lab && (!t || S.comps[k].t === t));
 const btnByValue = v => +Object.keys(S.comps).find(k => S.comps[k].t === 'button' && S.comps[k].p.value === v);
@@ -32,6 +33,7 @@ export function chatStage(m, stage, sc) {
   comp.append(ci);
   const chat = h('div', { class: 'nx-chat' }, log, comp);
   stage.append(chat);
+  sc.add(mountProxyProgress(chat, comp));
   advice(m, stage, sc);
 
   // ── transcript ──────────────────────────────────────────────────────────────────────────────────────────

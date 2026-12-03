@@ -64,17 +64,134 @@ def _formats(siblings, tags: list[str], library: str) -> tuple[str, list[str]]:
 
 
 def _quant_from_meta(item_id: str, tags: list[str]) -> tuple[dict | None, float | None]:
+    """Bits per weight read from a repository's name and tags. Only explicit markers count ("4bit", "8-bit",
+    "6.5bpw", "Q4_K_M", "int8", "mxfp4", "nvfp4", "fp8", "w4a16", GPTQ/AWQ default 4-bit). A bare number in a
+    name is a size or version ("Qwen3-1.7B"), never a bit width."""
     import re
+    text = " ".join([item_id, *[t for t in tags if ":" not in t]])
+    patterns = (r"(?i)(?<![\d.])(\d(?:\.\d+)?)[-_ ]?(?:bits?|bpw)\b", r"(?i)(?:^|[-_./ ])i?q(\d)(?:_k|_[0-9]|_xs|_xxs|_s|_m|_nl|\b)",
+                r"(?i)\bint(\d)\b", r"(?i)\b(?:mx|nv)fp(\d)\b", r"(?i)\bfp(8)\b", r"(?i)\bw(\d)a\d+\b")
+    bits = None
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            bits = float(m[1])
+            break
+    lower = text.lower()
+    if bits is None and any(k in lower for k in ("gptq", "awq")):
+        bits = 4.0
     quant_tags = [t for t in tags if ":" not in t and any(x in t.lower() for x in (
-        "quant", "gptq", "awq", "fp8", "mxfp", "nvfp", "int4", "int8", "4bit", "8bit", "4-bit", "8-bit", "compressed-tensors"
-    ))]
-    match = re.search(r"(?i)(?:[-_]q|[-_])(\d+(?:\.\d+)?)(?:bits?|bpw|(?:_[a-z])|\b)", item_id)
-    bits = float(match[1]) if match else (4.0 if any("4bit" in t.lower() or "4-bit" in t.lower() or "gptq" in t.lower() or "awq" in t.lower() for t in tags)
-                                           else 8.0 if any("8bit" in t.lower() or "8-bit" in t.lower() or "fp8" in t.lower() for t in tags) else None)
-    if not (quant_tags or match):
+        "quant", "gptq", "awq", "fp8", "mxfp", "nvfp", "int4", "int8", "4bit", "8bit", "4-bit", "8-bit", "compressed-tensors", "gguf", "dwq"))]
+    if bits is None and not quant_tags:
         return None, None
-    return {"scheme": next(iter(quant_tags), "mlx" if "mlx" in tags else "unknown"),
-            "bits": bits, "basis": "tags/name estimate; select to resolve headers"}, bits
+    scheme = ("gguf" if "gguf" in lower else "gptq" if "gptq" in lower else "awq" if "awq" in lower else
+              "dwq" if "dwq" in lower else "mxfp4" if "mxfp4" in lower else "nvfp4" if "nvfp4" in lower else
+              "mlx" if "mlx" in lower else next(iter(quant_tags), "quantized"))
+    return {"scheme": scheme, "bits": bits, "basis": "repository name and tags; select to read the headers"}, bits
+
+
+_DTYPE_BITS = {"F64": 64, "F32": 32, "BF16": 16, "F16": 16, "F8_E4M3": 8, "F8_E5M2": 8, "I8": 8, "U8": 8}
+
+
+def _dtype_bits(safe) -> float | None:
+    """Bits per weight of an unquantized safetensors repo, from the Hub's per-dtype parameter counts.
+    Packed integer dtypes (MLX's U32, GPTQ's I32) say nothing about the real bit width, so they give None."""
+    params = safe.get("parameters") if isinstance(safe, dict) else getattr(safe, "parameters", None)
+    if not params:
+        return None
+    main = max(params.items(), key=lambda kv: kv[1])[0]
+    return _DTYPE_BITS.get(str(main).upper())
+
+
+TREE_RELATIONS = ("quantized", "finetune", "adapter", "merge")
+
+
+def tree(repo_id: str, per_relation: int = 8) -> dict:
+    """The Hub model tree around one repository: its own base model (from the card) and, for each relation,
+    up to `per_relation` most-downloaded children plus whether there are more. Counts above the probe size
+    are reported as a floor, since the Hub's listing API returns no totals."""
+    api = _api()
+    out = {"id": repo_id, "base_model": "", "base_relation": "", "relations": {}}
+    try:
+        info = api.model_info(repo_id, expand=["cardData", "tags"])
+        card = getattr(info, "card_data", None)
+        card = card.to_dict() if hasattr(card, "to_dict") else card or {}
+        base = card.get("base_model") or ""
+        out["base_model"] = base[0] if isinstance(base, list) and base else base
+        out["base_relation"] = card.get("base_model_relation", "")
+        if out["base_model"] and not out["base_relation"]:
+            # Most cards name a base without its relation; the Hub then infers "quantized" from the files and
+            # tags. A bit width or quantization tag in the name or tags is the same evidence.
+            tags = [t for t in (getattr(info, "tags", None) or []) if not str(t).startswith("base_model:")]
+            if _quant_from_meta(repo_id, tags)[0] or any(t in ("mlx", "gguf") for t in tags):
+                out["base_relation"] = "quantized"
+    except Exception as e:  # the children are still useful when the card can't be read
+        out["error"] = str(e)
+    probe = 50
+    for rel in TREE_RELATIONS:
+        try:
+            found = list(api.list_models(filter=f"base_model:{rel}:{repo_id}", sort="downloads", limit=probe,
+                                         expand=["downloads", "likes", "tags", "library_name", "lastModified"]))
+        except Exception:
+            found = []
+        out["relations"][rel] = {
+            "count": len(found), "more": len(found) >= probe,
+            "top": [{"id": m.id, "downloads": getattr(m, "downloads", 0) or 0,
+                     "library": getattr(m, "library_name", "") or "", "tags": list(getattr(m, "tags", None) or [])[:30],
+                     "updated": str(getattr(m, "last_modified", "") or "")} for m in found[:per_relation]],
+        }
+    # Ready-made builds of the same family that run here without conversion, asked for directly: by downloads
+    # alone MLX builds are often outranked by GGUF builds and missing from the top of the quantized list. For a
+    # repository that is itself a quantized build, the family is its base model's, so the list offers siblings.
+    root = out["base_model"] if out["base_relation"] == "quantized" and out["base_model"] else repo_id
+    out["family_root"] = root
+    params = 0
+    try:
+        safe = getattr(api.model_info(root, expand=["safetensors"]), "safetensors", None)
+        params = int((safe.get("total") if isinstance(safe, dict) else getattr(safe, "total", 0)) or 0)
+    except Exception:
+        params = 0
+    out["parameters"] = params
+    from .registration import fit
+    import re
+    stem = root.split("/")[-1].lower()
+    org = root.split("/")[0].lower() if "/" in root else ""
+
+    def same_model(child: str) -> bool:
+        # A build of the model itself is named after it, sometimes behind its maker ("Qwen_Qwen3-8B-GGUF");
+        # a quantized fine-tune names something else first ("RavenX-Conjecture-Qwen3-8B-MLX").
+        name = child.split("/")[-1].lower()
+        if org and name.startswith(org + "_"):
+            name = name[len(org) + 1:]
+        return name.startswith(stem)
+
+    def ready(fmt: str, limit: int) -> list[dict]:
+        try:
+            found = list(api.list_models(filter=[f"base_model:quantized:{root}", fmt], sort="downloads", limit=limit,
+                                         expand=["downloads", "tags", "library_name", "lastModified"]))
+        except Exception:
+            return []
+        rows = []
+        for m in found:
+            if m.id == repo_id:
+                continue
+            tags = list(getattr(m, "tags", None) or [])
+            _, bits = _quant_from_meta(m.id, tags)
+            if len({t for t in tags if re.fullmatch(r"\d+(?:\.\d+)?-bit", t)}) > 1:
+                bits = None   # a repository of several quantizations (typical for GGUF): the file decides the width
+            # MLX stores a bf16 scale and bias per group of 64 weights (+0.5 bit/weight); GGUF K-quants carry
+            # similar block overhead. An estimate until the repository's files are read.
+            est = int(params * (bits + 0.5) / 8) if params and bits else None
+            rows.append({"id": m.id, "downloads": getattr(m, "downloads", 0) or 0, "library": getattr(m, "library_name", "") or fmt,
+                         "format": fmt, "bits": bits, "estimated_bytes": est, "fits": fit(est) if est else None,
+                         "tags": tags[:30], "updated": str(getattr(m, "last_modified", "") or ""),
+                         "same_model": same_model(m.id)})
+        # Builds of the model itself first; quantized fine-tunes that name it as their base after.
+        return sorted(rows, key=lambda r: not r["same_model"])
+
+    out["mlx"] = ready("mlx", 20)
+    out["gguf"] = ready("gguf", 6)
+    return out
 
 
 def _iter_siblings(item) -> list:
@@ -96,10 +213,15 @@ def search(options: Search) -> list[dict]:
         filters.append(options.family)
     if options.dataset:
         filters.append("dataset:" + options.dataset)
-    if options.base_model:
+    tree_rel = {"quantized": "quantized", "finetune": "finetune", "fine-tune": "finetune",
+                "adapter": "adapter", "merge": "merge"}.get(options.relation.lower())
+    if options.base_model and tree_rel:
+        # The Hub's model tree tags children as base_model:<relation>:<parent>; filter on it exactly.
+        filters.append(f"base_model:{tree_rel}:{options.base_model}")
+    elif options.base_model:
         filters.append("base_model:" + options.base_model)
     filters=list(dict.fromkeys(filters))
-    postfilter = any((options.min_parameters_b, options.max_parameters_b, options.relation,
+    postfilter = any((options.min_parameters_b, options.max_parameters_b, options.relation and not (options.base_model and tree_rel),
                       options.quantization, options.max_download_gb))
     kw = dict(search=options.query or None, author=options.author or None, filter=filters or None,
               sort=options.sort, limit=max(1, min(300, int(options.limit) * (4 if postfilter else 1))))
@@ -107,7 +229,7 @@ def search(options: Search) -> list[dict]:
         found = api.list_datasets(**kw, task_categories=options.task or None)
     elif options.kind in ("model", "adapter"):
         found = api.list_models(**kw, pipeline_tag=options.task or None,
-                               expand=["pipeline_tag", "tags", "downloads", "likes", "lastModified",
+                               expand=["pipeline_tag", "tags", "downloads", "likes", "lastModified", "createdAt", "trendingScore",
                                        "library_name", "safetensors", "gated", "cardData", "siblings"])
     else:
         raise ValueError("Search kind must be model, adapter or dataset")
@@ -137,7 +259,9 @@ def search(options: Search) -> list[dict]:
                       'quantized' if any('quant' in t or 'gguf' in t for t in tags) or __import__('re').search(r'(?i)(?:\d[-_ ]?bits?|[-_]q[2-8](?:_|\b))',item.id) else
                       'fine-tune' if base or __import__('re').search(r'(?:instruct|finetun|fine-tun|\bsft\b|\bdpo\b|\brlhf\b|\bchat\b)',evidence) else
                       'base' if 'base' in tags or __import__('re').search(r'(?i)[-_]base(?:$|[-_])',item.id) else 'unknown')
-        if options.relation and options.relation.lower().replace("fine-tune", "finetune") not in str(relation).lower().replace("fine-tune", "finetune"):
+        if options.base_model and tree_rel:
+            relation, relation_source = ("fine-tune" if tree_rel == "finetune" else tree_rel), "Hub model tree"
+        if options.relation and not (options.base_model and tree_rel) and options.relation.lower().replace("fine-tune", "finetune") not in str(relation).lower().replace("fine-tune", "finetune"):
             continue
         haystack = (item.id + " " + " ".join(tags)).lower()
         if options.quantization and options.quantization.lower() not in haystack:
@@ -174,6 +298,8 @@ def search(options: Search) -> list[dict]:
                     "library": lib, "parameters": parameters or 0,
                     "downloads": getattr(item, "downloads", 0) or 0, "likes": getattr(item, "likes", 0) or 0,
                     "updated": str(getattr(item, "last_modified", "") or ""),
+                    "created": str(getattr(item, "created_at", "") or ""),
+                    "dtype_bits": _dtype_bits(safe),
                     "tags": tags_list, "base_model": base, "relation": relation, "relation_source": relation_source,
                     "download_bytes": download_bytes,
                     "parameters_source": parameters_source, "gated": getattr(item, "gated", False),
@@ -374,12 +500,11 @@ def inspect(repo_id: str, kind: str = "model") -> dict:
     card = getattr(info, "card_data", None)
     card = card.to_dict() if hasattr(card, "to_dict") else card
     readme = ""
-    if repo_type == "model":
-        try:
-            from .lean.card import fetch
-            readme = fetch(target).get("readme") or ""
-        except Exception:
-            readme = ""
+    if any(f.rfilename == "README.md" for f in info.siblings or []):
+        # The card is a few kilobytes; read it at the inspected revision. A repository without one shows as such.
+        from huggingface_hub import hf_hub_download
+        path = hf_hub_download(target, "README.md", repo_type=repo_type, revision=info.sha)
+        readme = Path(path).read_text(encoding="utf-8", errors="replace")[:65536]
     facts = None
     if repo_type == "model":
         try:

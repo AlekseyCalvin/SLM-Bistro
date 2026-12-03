@@ -73,6 +73,178 @@ The kit requires compatible equal split widths and optionally multiplies by a le
 
 Update all trainable model weights instead of placing a small adapter beside them. This permits a broader change but needs gradients and optimizer state for far more parameters, and can overwrite useful prior behaviour. Quantized inference weights usually cannot be treated as ordinary full-precision trainable parameters. Begin with a much lower learning rate than an adapter run, a small model and a measured memory check.
 
+#### adalora
+
+Allocate the adapter budget adaptively instead of fixing one rank for every layer. It starts near the requested rank, scores singular directions by their importance to the loss and prunes the least useful ones as training proceeds, approaching the target rank by the end of the run. ATELIER sets the initial rank to `max(2, Rank r)`, the target to about half of it and the schedule to the run's step count. Use it when you do not know which layers need capacity; compare final validation loss against a fixed-rank LoRA at the same parameter count. Source: Zhang et al., "AdaLoRA" (ICLR 2023); PEFT 0.21 tuner documentation.
+
+#### adamss
+
+Train several low-rank subspaces in parallel and allocate more subspaces to the layers that use them most. The adaptive subspace allocation callback updates that allocation during the run, so the effective budget moves toward useful layers rather than staying uniform. ATELIER passes the shared rank and target modules to PEFT's AdamSS tuner. Because it adds state and scheduling, run a few steps first and compare against plain LoRA before committing to a long job. Source: PEFT 0.21 `adamss` tuner configuration.
+
+#### adaption_prompt
+
+Train a small recurrent prompt adapter inserted into a subset of transformer blocks. Each block prepends learned prompt tokens whose length comes from `Virtual tokens`; the rest of the model stays frozen. The approach is compact and touches attention keys and values rather than weight matrices, so it suits a task that can be described by a fixed instruction. ATELIER caps the number of adapted blocks at the model's depth. Compare with prompt tuning before choosing it. Source: Li and Liang, "Prefix-Tuning" (ACL 2021); PEFT 0.21 `adaption_prompt` tuner.
+
+#### beft
+
+Train a binary or sparsely gated set of adapter entries selected by a learned mask. The frozen base weights are combined with a compact set of trainable parameters whose support can change during training, so only a fraction of the adapter is active at any moment. ATELIER builds PEFT's BeFT configuration from the shared rank and target modules. Treat it as an experimental tuner: check that trainable parameters stay small and that validation loss improves before using it on a longer run. Source: PEFT 0.21 `beft` tuner configuration.
+
+#### boft
+
+Butterfly orthogonal fine-tuning: constrain each update to products of small orthogonal rotation blocks, which preserves the norm of the transformed features. ATELIER derives `boft_block_size` from `Block size` by rounding down to a divisor of the hidden width, and forwards `Dropout` as the BOFT dropout. Orthogonality can stabilize training when the update must not rescale activations, but the structured rotations cost more than a plain low-rank product. Compare step time as well as loss with OFT and LoRA. Source: Liu et al., "BOFT" (ICLR 2024); PEFT 0.21 `boft` tuner.
+
+#### c3a
+
+Use circular or convolution-structured low-rank adapters: a small kernel is reused across positions or channels, sharing parameters more aggressively than independent per-layer matrices. ATELIER sets the tuner's block size from `Block size` (clamped to a divisor of the hidden dimension) and passes `Rank r` where the constructor accepts it. That sharing reduces trainable state but restricts which weight changes can be expressed. Try it on a small model first and inspect the reported trainable-parameter count. Source: PEFT 0.21 `c3a` tuner configuration.
+
+#### cartridge
+
+Train a compact retrieval-style adapter that learns a small bank of token-level corrections and a router selecting among them. It is a prompt-adjacent method: trainable state is stored outside the frozen weight matrices and looked up per token. ATELIER supplies `Virtual tokens` where the constructor expects a token count. Because routing is discrete, compare its loss curve with a smoother prompt-tuning baseline on the same data. Source: PEFT 0.21 `cartridge` tuner configuration.
+
+#### cpt
+
+Context prompt tuning trains a set of continuous prompt tokens attached to specified token ids, with masks deciding which positions and token types are trainable. ATELIER defaults the token ids to the first three vocabulary entries and builds matching masks, then uses `Virtual tokens` for the prompt length. It is useful when the task can be steered by a learned prefix without touching weights. Keep the token ids stable across runs, since a different tokenizer changes what they mean. Source: Li and Liang, "Prefix-Tuning" (ACL 2021); PEFT 0.21 `cpt` tuner.
+
+#### deft
+
+Decompose a weight update into a frozen projection and a trainable complement: the weights are projected out of a low-rank subspace, and small matrices learn what that subspace would have contributed. ATELIER passes `Rank r` as the projection rank and the shared target modules. The construction can preserve more of the base model's behaviour than an unconstrained additive update. Verify that the resulting adapter can be saved and loaded by the same PEFT version before relying on it for deployment. Source: PEFT 0.21 `deft` tuner configuration.
+
+#### delora
+
+Constrain the adapter's update norm by normalizing the low-rank product against a learned boundary, so the magnitude of the change stays bounded during training. ATELIER passes `Rank r`, dropout and the target modules to PEFT's DeLoRA tuner. The bound can prevent early logit spikes on small datasets, at the cost of an extra scalar to tune. Compare with LoRA at the same rank before assuming a quality gain. Source: PEFT 0.21 `delora` tuner configuration.
+
+#### fourierft
+
+Train low-rank updates whose basis functions are fixed Fourier frequencies rather than learned matrices: only spectral coefficients are trainable. ATELIER sets the coefficient count from `Frequencies`, clamped to a divisor-safe size derived from the hidden width. Frequency bases are cheap to store and can capture periodic structure, but may underfit tasks needing arbitrary directions. Sweep the frequency count on a small validation set before raising it. Source: PEFT 0.21 `fourierft` tuner configuration.
+
+#### frod
+
+Use a fixed random-orientation decomposition for the adapter update, training only the small coefficients on top of it. Random bases remove the cost of learning directions and keep trainable state compact. ATELIER passes `Rank r`, dropout and the target modules to PEFT's FRoD tuner. Because the bases are random, seed and rank matter more than with LoRA; repeat short runs with different seeds before trusting a single result. Source: PEFT 0.21 `frod` tuner configuration; FRoD (AAAI 2026).
+
+#### glora
+
+Apply one multiplier update and one additive update to every chosen weight, each of which may be parameterized as a vector, a scalar or a low-rank matrix. This lets a small parameter budget touch both the scale and the offset of a projection. ATELIER passes `Rank r` where the constructor uses low-rank factors and initializes the adapter as a no-op where the tuner supports it. More parameterizations mean more hyperparameters; start with the default split. Source: PEFT 0.21 `glora` tuner configuration.
+
+#### gralora
+
+Split the low-rank factors into several smaller blocks so the same parameter count buys more expressivity through a block-diagonal structure. ATELIER passes `Rank r` and `Alpha α`, scaling by `α / (r + hybrid_r)` when a hybrid vanilla-LoRA branch is present. The block count must divide the rank, so adjust rank and block count together. Compare against LoRA at equal trainable parameters. Source: PEFT 0.21 `gralora` tuner configuration.
+
+#### hira
+
+Combine a low-rank branch with a Hadamard product against the frozen weight, giving a high-rank effective update from a small low-rank factorization. ATELIER passes `Rank r`, dropout and the target modules; its default initialization leaves the adapter a no-op before training. Because the update is elementwise-gated by the base weights, its effect depends on the checkpoint's weight distribution. Check the first-step loss to confirm the adapter is active. Source: PEFT 0.21 `hira` tuner configuration.
+
+#### hra
+
+Parameterize the update with Householder reflections, which are norm-preserving orthogonal transformations composed into a low-rank change. ATELIER forwards the shared rank, alpha and dropout to PEFT's HRA tuner. Orthogonal structure can avoid the magnitude drift of unconstrained factors, but adds construction work per step. Measure step time before choosing it over LoRA at the same budget. Source: PEFT 0.21 `hra` tuner configuration.
+
+#### lily
+
+Share the down-projection across several adjacent layers while keeping per-layer up-projections, trading rank for parameter savings. PEFT's documentation recommends a rank two to four times a usual LoRA rank when using that sharing pattern. ATELIER passes `Rank r`, alpha and dropout; the sharing itself is internal to the tuner. Inspect the trainable-parameter count: a large rank with broad sharing can still be cheaper than a small per-layer LoRA. Source: PEFT 0.21 `lily` tuner configuration.
+
+#### ln_tuning
+
+Train scale and bias parameters inside layer normalization modules while every matrix stays frozen. ATELIER discovers normalization module names from the model's own weight headers when available, falling back to common Qwen-style names. It is the cheapest choice here and only shifts activation statistics, so it cannot learn new directions; use it for very small calibration-style adjustments. Source: QA LST and PEFT 0.21 `ln_tuning` tuner.
+
+#### loha
+
+LoHa replaces the rank-$r$ product with the Hadamard product of two low-rank factors, so its effective rank is roughly $r^2$ at a comparable parameter cost. ATELIER passes `Rank r` and `Alpha α`, with alpha scaled by the rank in the tuner's own convention. The richer update is useful when LoRA at the same parameter count underfits, but it is slower and less portable. Check that the deployment loader understands LoHa weights. Source: Fedorov et al., "LoHa" (CVPRW 2023); PEFT 0.21 tuner documentation.
+
+#### lokr
+
+LoKr uses a Kronecker product of two small factors for each update, sharing structure across the input and output dimensions of a weight matrix. ATELIER passes `Rank r` and `Alpha α` to PEFT's LoKr tuner. Kronecker factorization is compact and can be faster than dense low-rank products at large widths, but is restricted to the subspace spanned by its factors. Compare validation loss and step time against LoHa and LoRA. Source: Fedorov et al., "LoKr" (CVPRW 2023); PEFT 0.21 tuner documentation.
+
+#### miss
+
+MiSS constrains the low-rank factors with a structured mask derived from the weight matrix's dimensions, reducing storage while keeping a full-rank pattern of updates. ATELIER rounds the requested rank to the largest divisor of the hidden width and passes it to the tuner. Divisor rounding means the effective rank may differ from the dial; read the run's logged configuration before comparing experiments. Source: PEFT 0.21 `miss` tuner configuration.
+
+#### multitask_prompt_tuning
+
+Learn separate soft prompts for several tasks in one run, with a low-rank decomposition shared across them. ATELIER supplies `Virtual tokens` for the prompt length, `Rank r` for the shared rank, and a task count from the spec's `num_tasks`. Use it when one adapter must serve distinct prompt families; a single-task run is simpler and usually better for one objective. Source: Wang et al., "Multitask Prompt Tuning" (ICLR 2023); PEFT 0.21 tuner.
+
+#### oft
+
+Orthogonal fine-tuning rotates feature spaces with block-orthogonal matrices instead of adding a low-rank delta. ATELIER clamps `Block size` to a divisor of the hidden width and feeds it as `oft_block_size`, with `Dropout` applied as module dropout. Smaller blocks are cheaper but constrain the rotation; larger blocks approach a full orthogonal matrix. Compare the change in feature norms as well as validation loss. Source: Qiu et al., "OFT" (ICLR 2023); PEFT 0.21 tuner.
+
+#### osf
+
+Preserve the top singular directions of a frozen weight as a high subspace and train a complementary low-rank correction. ATELIER passes the shared rank as `effective_rank` and the chosen target modules to PEFT's OSF tuner. Keeping the high subspace fixed protects the model's strongest directions while adapting the rest. Check how the tuner reports parameter count before comparing with LoRA. Source: PEFT 0.21 `osf` tuner configuration.
+
+#### p_tuning
+
+Train a small LSTM-style prompt encoder that produces continuous prefix tokens from learned embeddings. ATELIER supplies `Virtual tokens` for the prefix length and leaves the base model frozen. The encoder adds parameters and sequential work, but can be more expressive than a plain learned prefix on short prompts. Use it when prompt tuning's fixed learned tokens are too restrictive. Source: Liu et al., "P-Tuning v2" (ACL 2022); PEFT 0.21 tuner.
+
+#### peanut
+
+PEANuT inserts small adapter branches between the input and output projections of chosen layers and scales their contribution by a learned scalar. ATELIER passes `Rank r`, alpha and dropout where the tuner accepts them. The extra hidden layers add nonlinearity that a plain low-rank product cannot express, with a modest parameter cost. Start with the default hidden-layer count and vary rank before changing depth. Source: PEFT 0.21 `peanut` tuner configuration.
+
+#### poly
+
+Train a shared pool of skill adapters and a router that selects a small subset per task or input. ATELIER supplies `Rank r` and `Alpha α`; the tuner's own `n_tasks`, `n_skills` and `n_splits` settings decide how many skills exist. It is designed for multitask runs where tasks benefit from both shared and specialized updates. For a single task, a single LoRA is easier to reason about. Source: PEFT 0.21 `poly` tuner configuration.
+
+#### prefix_tuning
+
+Prepend learned continuous vectors to the keys and values of every chosen attention layer while the base weights stay frozen. ATELIER passes `Virtual tokens` for the prefix length and uses the model's tokenizer only for the prompt itself. Attention sees the prefix on every token, so it can influence generation more than an input-only soft prompt. Keep the prefix short on small models to avoid consuming context. Source: Li and Liang, "Prefix-Tuning" (ACL 2021); PEFT 0.21 tuner.
+
+#### prompt_tuning
+
+Learn a short continuous prefix at the input only, with no change to attention keys and values inside the blocks. ATELIER forwards `Virtual tokens` to PEFT's prompt tuner. It is the smallest trainable state in this list and loads quickly, but it has limited influence on deep behavior. Increase the prefix length gradually and check time to first token, since every generated token attends to it. Source: Lester et al., "The Power of Scale for Parameter-Efficient Prompt Tuning" (EMNLP 2021).
+
+#### psoft
+
+Insert an orthogonal rotation between two fixed low-rank subspaces and train that rotation rather than the factors themselves. ATELIER passes `Rank r` and `Alpha α` to PEFT's PSOFT tuner. The fixed subspaces keep parameter count low while the rotation changes how they combine. Initialization of the subspaces matters; keep the tuner's default until you have a baseline. Source: PEFT 0.21 `psoft` tuner configuration.
+
+#### pvera
+
+A prompt-aware variant of VeRA that shares random projections across layers and trains only small scaling vectors, with a prompt-conditioned component. ATELIER uses larger rank values than LoRA, as the PEFT documentation recommends for shared-project methods. Trainable state stays very small, but the random basis and seed matter. Confirm the saved adapter includes everything needed to reconstruct the shared projections. Source: PEFT 0.21 `pvera` tuner configuration.
+
+#### randlora
+
+Freeze a shared random low-rank basis and train only per-layer scaling coefficients on top of it. ATELIER passes `Rank r`, alpha and dropout; PEFT's own scaling convention is typically much larger than the rank. Because the basis is random, results vary with the seed and the chosen sparsity flags. Run a short baseline before trusting one configuration. Source: PEFT 0.21 `randlora` tuner configuration.
+
+#### road
+
+Rotate the decomposition basis across layers so each layer's adapter sees a differently oriented update while sharing the underlying parameters. ATELIER rounds `Block size` to a valid divisor and passes it as the tuner's group size. The rotation spreads capacity across depth, which can help when early and late layers need different directions. Inspect the actual group size in the run log before comparing ranks. Source: PEFT 0.21 `road` tuner configuration.
+
+#### shadow
+
+Place a small trainable parallel network beside frozen decoder blocks and inject a scaled correction into the block input. ATELIER passes `Rank r` and dropout to PEFT's ShadowPEFT tuner and leaves the wrapping to the tuner. Because it operates on whole blocks rather than single projections, it changes computation differently from LoRA. Check the injected strength and step time on a tiny run first. Source: PEFT 0.21 `shadow` tuner configuration.
+
+#### shira
+
+Sparse high-rank adaptation updates a small number of weight entries directly, with the trainable count matched to a rank-$r$ LoRA budget but no low-rank constraint. ATELIER passes `Rank r`, dropout and the target modules. The sparse support can target precise weights, but the saved delta is structured differently from portable LoRA factors. Verify that your inference path accepts the saved format. Source: PEFT 0.21 `shira` tuner configuration.
+
+#### supertuning
+
+Freeze the base weight and train only a sparse support of scalar entries, optionally adding low-rank factors for a hybrid variant. ATELIER passes `Rank r` when the hybrid mode is selected and forwards `Alpha α` and dropout where the tuner uses them. The sparse form is very compact and was reported to work at small parameter budgets, but different support-selection rules give different results. Keep the default scoring until you have a baseline. Source: PEFT 0.21 `supertuning` tuner configuration.
+
+#### tinylora
+
+SVD-decompose a frozen weight and train a tiny vector in the projected subspace, keeping U and V fixed. ATELIER passes `Rank r`, dropout and the target modules; the reference recommends a very small SVD rank. The trainable count can be a few dozen parameters, so it is useful for probing rather than large behavior changes. Do not expect LoRA-level capacity from it. Source: PEFT 0.21 `tinylora` tuner configuration; "Learning to Reason in 13 Parameters" (2026).
+
+#### trainable_tokens
+
+Mark selected embedding rows as trainable while all other weights stay frozen. ATELIER discovers embedding modules from the weight headers and defaults the trainable indices to the first four positions. It changes what specific token ids mean to the model and is best for adding a small number of new control tokens, not for general adaptation. Choose indices that match tokens actually present in your data. Source: PEFT 0.21 `trainable_tokens` tuner configuration.
+
+#### unilora
+
+Fold several low-rank variants into one unified update so one adapter can express multiple adaptation modes. ATELIER forwards the shared rank, alpha and dropout and applies it to linear layers except the output head when `all-linear` is selected. The unified construction is compact but less widely deployed than LoRA. Test a save-and-reload round trip before using it outside this app. Source: PEFT 0.21 `unilora` tuner configuration.
+
+#### vera
+
+Freeze a pair of random projection matrices shared across layers and train only tiny per-layer scaling vectors. ATELIER passes `Rank r` and dropout; PEFT recommends larger rank values here because the random projections carry no trainable parameters. The saved adapter is very small and quick to load. Its quality depends on the random seed, so compare a few short runs. Source: PEFT 0.21 `vera` tuner configuration.
+
+#### vblora
+
+Draw a small vector from a learned bank per layer and use it to scale a fixed low-rank update. ATELIER sets the vector length from a divisor of the hidden width and the number of vectors from the rank, then passes dropout. The shared bank keeps parameters low while allowing per-layer variation. Top-k selection in the tuner affects the saved size; inspect it before exporting. Source: PEFT 0.21 `vblora` tuner configuration.
+
+#### waveft
+
+Like FourierFT but uses a wavelet basis for the fixed spectral functions, training only coefficients. ATELIER sets the coefficient count from `Frequencies`, clamped to a size derived from the hidden width. Wavelets localize in both scale and position, which can suit signals that change over a sequence. Sweep the coefficient count on a validation set; more coefficients increase work without guaranteeing a better fit. Source: PEFT 0.21 `waveft` tuner configuration.
+
+#### xlora
+
+Stack several LoRA adapters and learn a router that mixes them per token, so the run can learn which specialist to use where. ATELIER supplies the hidden size and the adapter dictionary from the spec; other adapters must be named there. The router adds parameters and inference cost but can outperform one adapter on mixed-domain data. Start with two small adapters before growing the stack. Source: PEFT 0.21 `xlora` tuner configuration.
+
 ### atelier.lora_r
 LoRA rank $r$ sets the bottleneck dimension of the trainable low-rank update matrices $A \in \mathbb{R}^{r \times n}$ and $B \in \mathbb{R}^{m \times r}$ attached to each target layer.
 
@@ -2300,24 +2472,58 @@ Typical: `0.01` when `optimizer` is set to `ALSO (All-Layers Second-Order)`.
 Source: pytorch-optimizer Contributors, *Optimizer Reference & Hyperparameters* (2024), [pytorch-optimizer documentation](https://pytorch-optimizers.readthedocs.io/en/latest/optimizer/).
 
 ### atelier.precision
-This selector sets the floating-point compute precision (`auto`, `bfloat16`, or `float32`) used for forward activations and backward gradients during training.
+This selector sets the floating-point compute precision (`auto`, `bfloat16`, `float16`, or `float32`) used for forward activations and backward gradients during training.
 
-Training precision governs both unified memory footprint and numerical dynamic range during forward and backward matrix multiplications. `bfloat16` (1 sign, 8 exponent, 7 mantissa bits) has the exact same exponent range as `float32` ($\sim 10^{-38}$ to $3.4 \times 10^{38}$), so deep residual streams and large attention logits never overflow to `Inf`/`NaN` without needing loss scaling, while cutting activation memory in half compared to `float32`. On Apple Silicon (`M1`/`M2`/`M3`/`M4` Metal GPU in MLX and PyTorch MPS), `bfloat16` runs at full hardware speed; on Intel Xeon CPUs without AVX512-BF16 (`AGENTS.md` §3.1), `bfloat16` arithmetic is emulated in software and `float32` GEMMs are faster. When `auto` is selected, ATELIER chooses `bfloat16` on Apple Metal/MPS and benchmarks the fastest built-in dtype on CPU while keeping master optimizer states ($m_t, v_t$) in `float32` so small gradient updates never underflow the 7-bit mantissa. Leave on `auto` or `bfloat16` for Apple Silicon.
+Training precision governs memory footprint and numerical range across forward activations and backward gradients. `bfloat16` (1 sign, 8 exponent, 7 mantissa bits) matches the full exponent range of `float32` ($\sim 10^{-38}$ to $3.4 \times 10^{38}$), so deep residual streams and large attention logits avoid overflow without loss scaling while cutting activation storage in half. On Colab Tesla T4 (`sm75`), hardware `bfloat16` tensor cores do not exist; IEEE `float16` (5 exponent, 10 mantissa bits) is paired with dynamic `GradScaler` loss scaling so small gradients survive backward passes instead of underflowing to zero. Apple Silicon Metal/MPS and NVIDIA Ampere/Ada GPUs (`L4`, `sm89`) execute `bfloat16` at full speed, whereas Xeon CPUs without AVX512-BF16 emulate it slowly and run faster in `float32`. Full `float32` doubles activation memory for small parity checks. Under `auto`, ATELIER picks `float16` on `sm75` CUDA, `bfloat16` on `sm80+` CUDA and Apple Silicon, and the fastest built-in dtype on CPU while retaining master optimizer moments ($m_t, v_t$) in `float32`.
 
-Typical: `auto` (which selects `bfloat16` on Apple Silicon Metal/MPS and the fastest native dtype on CPU).
+Typical: `auto` (picks `float16` on T4 `sm75`, `bfloat16` on L4 `sm89` and Apple Metal/MPS, and the fastest built-in dtype on CPU).
 Source: PyTorch Contributors, *Numerical Accuracy & Mixed Precision in PyTorch* (2024), [PyTorch numerical accuracy](https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html).
 
 #### auto
 
-Let the kit resolve a supported dtype for the selected torch device and checkpoint. Inspect the resolved run and weight format rather than inferring the dtype from the device name.
+Let the kit resolve a supported dtype for the selected PyTorch device and checkpoint: `float16` on Turing GPUs (`T4`, `sm75`), `bfloat16` on Ampere/Ada GPUs (`L4`, `sm89`) and Apple Silicon, and the fastest built-in dtype on CPU.
 
 #### bfloat16
 
-Use the two-byte bfloat16 format where supported. It has a wide exponent range but fewer precision bits than float32. Kernel support determines speed; it is not an integer quantization scheme.
+Use two-byte `bfloat16` where the device supports it (`L4`/`sm80+` CUDA and Apple Silicon). It matches `float32` exponent range without gradient scaling, and automatically steps down to `float16` on `sm75` CUDA GPUs.
+
+#### float16
+
+Use two-byte IEEE `float16` with dynamic `GradScaler` loss scaling on CUDA. This is the primary half-precision format for Colab Tesla T4 (`sm75`), which lacks hardware `bfloat16` tensor cores.
 
 #### float32
 
-Use four-byte floating-point values on this path. This is useful for a higher-precision diagnostic and costs more weight and activation storage than bfloat16. Quantized modules can retain their own packed format.
+Use four-byte floating-point values on this path. This is useful for higher-precision diagnostics and small CPU runs, at roughly double the weight and activation storage of two-byte formats.
+
+### atelier.cuda_train_backend
+This selector chooses the CUDA training kernel stack (`auto`, `hub_kernels`, `unsloth`, or `builtin`) used when ATELIER trains on a local CUDA GPU, Colab T4/L4, or RunPod machine.
+
+On a 15 GiB Colab T4 (`sm75`) or 22.5 GiB Colab L4 (`sm89`), eager PyTorch training spends substantial VRAM materialising full-vocabulary logits and intermediate norm or MLP activations:
+
+$$
+M_{\text{logits}} = B \cdot L \cdot V \cdot 4\text{ bytes}
+$$
+
+Here $B$ is micro-batch size, $L$ is sequence length, and $V$ is vocabulary size. For `Qwen3` ($V = 151{,}936$) at $B = 2, L = 1024$, an unchunked `float32` logit tensor alone uses $1.16\text{ GiB}$ before gradients. With Hub kernels enabled, ATELIER applies Triton Liger RMSNorm, zero-copy SwiGLU/GeGLU, full-dimension RoPE, and fused chunked cross-entropy (preserving TRL's Triton head when active), routes attention to `flash-attn2` on `sm80+` or `SDPA`/FATuring on `sm75`, loads `fla` and `causal-conv1d` only for hybrid Gated DeltaNet models, and pairs `bitsandbytes` NF4 QLoRA with fused AdamW. Choosing `unsloth` installs Unsloth with `--no-deps` so Colab's PyTorch and Transformers stay intact, falling back to `hub_kernels` unless strict mode is set. Leave on `auto` unless benchmarking kernels directly.
+
+Typical: `auto` (resolves to `hub_kernels` on Colab T4, Colab L4, and RunPod CUDA GPUs).
+Source: LinkedIn Liger-Kernel ([Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), Hugging Face Kernels ([huggingface/kernels](https://github.com/huggingface/kernels)), Dettmers et al., *QLoRA* ([arXiv:2305.14314](https://arxiv.org/abs/2305.14314)), and [Unsloth](https://github.com/unslothai/unsloth).
+
+#### auto
+
+Select the verified CUDA training stack automatically. Currently resolves to `hub_kernels` (Liger Triton norms, MLP, RoPE, fused cross-entropy, FlashAttention-2 on `sm80+`, lazy FLA/Conv1d on hybrids, and `bitsandbytes` NF4 QLoRA).
+
+#### hub_kernels
+
+Use Hugging Face Kernels Hub Triton and CUDA operators (`liger-kernels`, `flash-attn2` on `sm80+`, and lazy `fla` plus `causal-conv1d` for hybrid Gated DeltaNet models) alongside `bitsandbytes` QLoRA and fused AdamW.
+
+#### unsloth
+
+Use Unsloth's `FastLanguageModel` LoRA and 4-bit training kernels, installed with `--no-deps` so the remote Colab environment keeps its pinned PyTorch and Transformers stack; falls back to `hub_kernels` if unavailable.
+
+#### builtin
+
+Disable Hub Triton kernels, FlashAttention-2, TF32 overrides, and fused AdamW, running plain PyTorch SDPA and standard AdamW as a clean baseline for parity checks or diagnosing kernel behaviour.
 
 ### atelier.grad_checkpoint
 Gradient (activation) checkpointing discards intermediate transformer layer activations during the forward pass and recomputes them on the fly during the backward pass, trading ~25% extra compute for massive activation RAM savings.
@@ -2408,12 +2614,20 @@ Typical: `1` for exact every-step QAT simulation; `2`–`4` to reduce overhead o
 Source: Optimum-Quanto Contributors, *Quantization-Aware Training* (2024), [Optimum-Quanto repository](https://github.com/huggingface/optimum-quanto).
 
 ### atelier.target
-This execution target selects where the training job runs: `local` (this Mac's MLX Metal GPU, PyTorch MPS, or CPU) or a provisioned remote GPU instance (`RunPod` / `Colab`).
+This execution target selects where the training job runs: locally on this Mac (`MLX`, PyTorch `MPS`, or `CPU`) or on a budgeted remote GPU session (`Colab` T4/L4 or `RunPod`).
 
-All 18 training methods in ATELIER run locally on your Mac (`target = local`), with automatic routing to the built-in `mlx-lm` / `mlx-lm-lora` Metal trainer when supported (`sft`, `dft`, `cpt`, `dpo`, `orpo`, `grpo`, `klpo`, `ppo`, `online_dpo`, `xpo`) and to the PyTorch MPS/CPU trainer for Torch-specific methods or structured adapters; when you want to run a large multi-epoch sweep or full-weight fine-tune on a cloud A100/H100 GPU without leaving the UI, switching `target` dispatches the exact same `run_spec.json` and dataset to your configured `runpodctl` or `google-colab` tunnel and streams metrics back into the live ATELIER dashboard.
+Every PyTorch method in ATELIER runs the exact same `RunSpec` on local hardware and remote GPUs. Choosing `auto` sends supported methods (`sft`, `dft`, `cpt`, `dpo`, `orpo`, `grpo`, `klpo`, `ppo`, `online_dpo`, `xpo`) to the Mac's `mlx-lm` / `mlx-lm-lora` Metal trainer and Torch-only methods to PyTorch. Click `Colab…` or `RunPod…` to quote and start a time- and spend-capped remote GPU. Once started, that machine appears directly in `Runs on` beside your local devices. Selecting it enables the CUDA kernel selector (`Hub kernels`, `Unsloth`, or `Built-in PyTorch`), updates the memory strata bar for `bitsandbytes` QLoRA VRAM, bundles your `RunSpec` and local dataset, streams live loss curves into ATELIER, and downloads the finished adapter.
 
-Typical: `local` for immediate Apple Silicon Metal / MPS / CPU training.
-Source: Gülmez, *mlx-lm-lora: Full LoRA, DPO, ORPO & GRPO Training on Apple Silicon* (2025), [mlx-lm-lora repository](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora).
+Typical: `auto` for local Apple Silicon runs; a started `Colab` T4/L4 or `RunPod` session for larger checkpoints or CUDA kernel training.
+Source: Gülmez, [mlx-lm-lora](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora), [Google Colab CLI](https://github.com/googlecolab/google-colab-cli), and [RunPod CLI](https://github.com/runpod/runpodctl).
+
+### atelier.target_cost
+This readout tracks the remote training machine's remaining session time, elapsed wall time, compute units (`CU`), and estimated dollar spend against your active Compute caps.
+
+Remote GPUs never start silently in ATELIER. Every Colab or RunPod session stays inside the `max_minutes`, `max_usd`, and Colab `colab_max_units` / `colab_usd_per_unit` caps configured in Compute settings, plus an idle timeout that releases unattended VMs. While a session is live, this strip updates alongside the Compute monitor with the assigned GPU (`Tesla T4` or `NVIDIA L4`), countdown clock, accrued compute units, estimated USD spend, and active CUDA kernel stack (`Hub kernels`, `Unsloth`, or `Built-in PyTorch`) right below `Runs on` and in the Run header. When a remote job stops or finishes, ATELIER writes elapsed time and spend to the run record so earlier runs under `Runs` keep their cost history.
+
+Typical: Check time left and compute-unit cap before starting a multi-epoch Colab run; release the machine from `Colab…` when done.
+Source: [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) and [RunPod CLI](https://github.com/runpod/runpodctl).
 
 ### atelier.name
 This string sets the folder name (`runs/<name>/`) where ATELIER writes the run's `run_spec.json` receipt, live metric logs, intermediate step checkpoints, and final adapter weights.
@@ -3036,3 +3250,131 @@ With 133 PyTorch optimizers (`bistro/optimizers.py`) and 16 MLX optimizers (`bis
 
 Typical: Leave empty (`{}`) for curated defaults, or pass a JSON dict such as `{"betas": [0.9, 0.95]}` for targeted overrides.
 Source: pytorch-optimizer Contributors, *Optimizer Constructor Signatures* (2024), [pytorch-optimizer documentation](https://pytorch-optimizers.readthedocs.io/en/latest/optimizer/).
+
+### atelier.lora_init
+This selector chooses the starting values of the LoRA factors $A$ and $B$ before training; the update is $\Delta W = (\alpha/r)BA$ and only the factors train.
+
+$$A \in \mathbb{R}^{r \times d_{\text{in}}}, \qquad B \in \mathbb{R}^{d_{\text{out}} \times r}, \qquad \Delta W = \tfrac{\alpha}{r} B A$$
+
+Here $r$ is Rank r, $\alpha$ is Alpha α, and the initialization decides whether the adapter starts as a no-op or already carries part of the base weight's structure. The default Kaiming draw gives $A$ random values and $B$ zero, so $\Delta W = 0$ at step zero and training begins from the untouched checkpoint. SVD-based starts such as PiSSA, EVA and LoftQ instead factor the pretrained weight itself and put its principal directions into the trainable factors; early steps then refine existing structure instead of growing an update from nothing. Those starts can converge faster on small data, but they depend on the checkpoint's weights and sometimes need extra setup time. ATELIER only applies this control to torch LoRA-family runs; MLX keeps its own initialization. Source: Hu et al. (2021); Meng et al., PiSSA (2024); PEFT `init_lora_weights` documentation.
+
+Typical: `default` for a portable baseline; `pissa` for short SFT runs on a fixed checkpoint.
+Source: Hu et al., *LoRA* (2021), [arXiv:2106.09685](https://arxiv.org/abs/2106.09685); PEFT 0.21 tuner documentation.
+
+#### default
+Use PEFT's Kaiming initialization for $A$ and zeros for $B$, so the adapter contributes nothing at step zero. This is the portable baseline: it needs no extra model passes, works with any checkpoint and is what a plain LoRA run uses. Source: PEFT `init_lora_weights="default"`.
+
+#### gaussian
+Draw the adapter factors from a Gaussian distribution instead of Kaiming uniform scaling. The update still starts near zero when $B$ is zeroed, but the variance of $A$ differs, which changes the scale of early gradients. Use it only when matching a published recipe that names Gaussian initialization. Source: PEFT 0.21 tuner documentation.
+
+#### pissa
+Initialize from a truncated SVD of the pretrained weight, putting its principal singular directions into the trainable factors and leaving the residual frozen. Training then refines the checkpoint's dominant structure from the first step. It needs a one-time decomposition of the selected target matrices and is tied to that checkpoint; a different base means a different start. Source: Meng et al., *PiSSA: Principal Singular Values and Singular Vectors Adaptation* (2024).
+
+#### pissa_niter_4
+Run four randomized SVD iterations for PiSSA's decomposition instead of the default smaller count. The extra iterations approximate the leading singular directions more accurately, at the cost of a longer setup pass over the weights. Choose it when initialization quality matters more than a few seconds of startup. Source: PEFT PiSSA initialization options.
+
+#### olora
+Factor the base weight once, keep the orthogonal part frozen and train only the low-rank residual. The update starts from a well-conditioned decomposition of the checkpoint rather than from random noise, which can stabilize early steps. It adds an SVD setup pass and is specific to the selected base. Source: Bu et al., *OLoRA* (2024); PEFT initialization options.
+
+#### corda
+Build the adapter factors from a covariance-aware decomposition of the checkpoint and its calibration data, preserving directions important to a chosen corpus. In ATELIER this is the knowledge-oriented variant, so the init needs the illustrative data the tuner expects. It costs more setup than random starts and is not portable across datasets. Source: PEFT CorDA initialization documentation.
+
+#### eva
+Use eigenvalue-based initialization: decompose the pretrained weight's covariance and start the adapter from its dominant eigen-directions. It targets the same goal as PiSSA, retaining the checkpoint's strongest structure, with a different factorization cost. Compare a short run against `default` before committing to a long one. Source: PEFT EVA initialization documentation.
+
+#### loftq
+Quantization-aware initialization that chooses low-rank factors to minimize the error introduced by a low-bit base weight. It is most useful with 4-bit or 8-bit QLoRA, where a random start can amplify weight round-off. Setup takes longer because it works layer by layer against the quantized weights. Source: Li et al., *LoftQ* (2023); PEFT initialization documentation.
+
+### atelier.peft_block_size
+This number sets the block width of structured rotation adapters such as OFT, BOFT and Road, clamped to a divisor of each target layer's hidden dimension.
+
+$$b = \max\{\,d : d \mid d_{\text{hidden}},\ d \le b_{\text{requested}}\,\}$$
+
+Here $b$ is the applied block size, $d_{\text{hidden}}$ is the width of the chosen weight matrix and $b_{\text{requested}}$ is this control. A small block constrains each rotation to act on a few channels, which is cheaper but expresses less; a large block approaches a full orthogonal rotation and costs more compute and parameters. ATELIER reads the real hidden widths from weight headers and rounds down to a valid divisor, so the applied value can be smaller than the dial. OFT and BOFT use it as their block width, Road as the layer-grouping width, and C3A as a structured-kernel size. Other adapters ignore it. Source: Qiu et al., OFT (ICLR 2023); Liu et al., BOFT (ICLR 2024).
+
+Typical: `32` for a small model; `64`–`128` when the hidden width is large and step time allows.
+Source: PEFT 0.21 OFT/BOFT tuner configurations; kit `train/methods.py` (`_largest_divisor`).
+
+### atelier.peft_n_frequency
+This number sets how many fixed spectral coefficients FourierFT and WaveFT train for each adapted weight, instead of learning a full low-rank matrix.
+
+$$\Delta W = \sum_{k=1}^{n} c_k\,\Phi_k$$
+
+Here $n$ is this control, $c_k$ are the trainable coefficients and $\Phi_k$ are fixed Fourier or wavelet basis matrices determined by the weight's shape. The basis never trains, so storage is small; expressivity is bounded by the number of frequencies kept, a limit that differs from a low-rank factor's rank even when both are called a budget. ATELIER caps the request against a size derived from the hidden dimension. It then passes the result to the tuner. Raise the number when a validation loss plateau suggests the basis is too small, or lower it when memory and step time dominate the run. Source: PEFT 0.21 FourierFT/WaveFT tuner documentation.
+
+Typical: `1000` as a starting sweep point; increase only when the loss curve is still improving.
+Source: PEFT 0.21 `fourierft` and `waveft` tuner configurations.
+
+### atelier.num_virtual_tokens
+This number sets the length of the learned continuous prefix used by prompt, prefix, P-tuning, multitask prompt and cartridge adapters.
+
+$$P \in \mathbb{R}^{n \times d}, \qquad n = \text{this control}$$
+
+Here $P$ is the trainable prefix, $n$ is its token count and $d$ is the model's hidden width. Every generated token attends to those prefix positions, so a longer prefix gives the adapter more room to steer attention but consumes context and adds work to each step. It has no effect on LoRA-style adapters, which change weights rather than prompts. ATELIER passes it to prompt-family tuners and uses it as the adapter length for Adaption Prompt. Start short, then increase while watching validation loss and time to first token. Source: Lester et al. (2021); Li and Liang (2021).
+
+Typical: `16` for a prompt adapter; `64` when the task needs more learned context.
+Source: Lester et al., *The Power of Scale for Parameter-Efficient Prompt Tuning* (EMNLP 2021); Li and Liang, *Prefix-Tuning* (ACL 2021).
+
+### atelier.merge_when_done
+This switch folds the trained adapter into the base weights at the end of a torch run, producing one checkpoint with no separate adapter file.
+
+$$W_{\text{merged}} = W_0 + \tfrac{\alpha}{r} B A$$
+
+Here $W_0$ is the frozen base matrix and $B A$ is the learned low-rank update. Merging removes PEFT dispatch from later inference, so generation follows the ordinary model path and the adapter can no longer be detached or blended with another one. It is a post-training step: the training itself still uses the adapter. Keep it off while experimenting, and turn it on when exporting a standalone model. Structured adapters and prompt-learning tuners may not be mergeable; the run reports that case instead of silently producing an incomplete model. Source: PEFT `merge_and_unload`.
+
+Typical: off during ablations; on for an export meant to load without PEFT.
+Source: Mangrulkar et al., *PEFT model merging* (2023), [PEFT model merging](https://huggingface.co/docs/peft/main/en/developer_guides/model_merging).
+
+### atelier.merged_precision
+This selector chooses the numeric dtype of the weights after an adapter is merged into the base, when `Merge into base when done` is on.
+
+Here the request is resolved against what the run actually loaded: `trained` keeps the precision used during training, `unquantized` writes a full-precision copy when the source was quantized, and the explicit bf16, fp16 and fp32 choices force a cast. The 8-bit and 4-bit choices keep a quantized base and are only valid when the loaded checkpoint carries a compatible quantization map. A cast can round away small adapter deltas, so compare a few greedy generations after merging rather than assuming the exported model equals the peft-wrapped one. A wider dtype preserves detail but increases download size and memory. Source: PEFT merging and Optimum-Quanto serialization.
+
+Typical: `trained` for a faithful export; `bfloat16` when the serving runtime prefers it.
+Source: Hugging Face PEFT merge guide; Optimum-Quanto, [Optimum-Quanto](https://github.com/huggingface/optimum-quanto).
+
+#### trained
+Keep the dtype the model used during the run. This is the faithful default: no extra cast is applied, and the merged weights match what inference saw. Choose it when comparing the exported model against an adapter-attached checkpoint.
+
+#### unquantized
+Write a full-precision merged model even when the base was quantized during training. This maximizes compatibility with loaders that cannot read the quantization map, at the cost of a much larger checkpoint. Check that the original quantized weights are still available to reconstruct from.
+
+#### bfloat16
+Cast the merged weights to bfloat16. It keeps a wide exponent range with half the bytes of fp32 and is the usual serving choice on Apple silicon and recent accelerators. Verify that the deployment runtime handles bfloat16 before selecting it.
+
+#### float16
+Cast the merged weights to float16. It is compact and widely supported, but its narrower exponent range can overflow on models with large activations. Prefer bfloat16 when the runtime supports it.
+
+#### float32
+Keep or cast the merged weights to single precision. It preserves the most detail and is the safest reference for numerical comparisons, but doubles the file size against 16-bit formats and increases load time.
+
+#### q8
+Merge while keeping an 8-bit quantized base where the loaded checkpoint supports it. The result stays small, but adapter deltas are rounded to the base's quantization grid. Use it only when the serving path can read that format.
+
+#### q4
+Merge while keeping a 4-bit quantized base where the loaded checkpoint supports it. This gives the smallest export and the largest quantization error. Compare generated text against the unquantized merged model before publishing.
+
+### atelier.upload_mode
+This selector decides which finished artifacts a run publishes to the Hub: the adapter alone, the adapter plus a merged model, or the merged model alone.
+
+Here `adapter` writes only the small PEFT folder and is the usual choice for reversible experiments; `both` also writes a standalone merged checkpoint into a second repository; `merged` writes only that complete model. Each mode needs the matching repository field filled before publishing. A merged artifact loses the ability to detach or blend adapters, but loads without PEFT; an adapter-only artifact is small and keeps the base reusable. The run still produces local artifacts regardless of this choice, so publishing is a separate decision from saving. Source: PEFT `save_pretrained` and Hub commit helpers.
+
+Typical: `adapter` for experiments; `both` when one model must be shared with people who do not use adapters.
+Source: Hugging Face PEFT documentation; Hugging Face Hub `create_commit`.
+
+#### adapter
+Publish only the trained adapter folder. This is small, quick to upload and keeps the base checkpoint untouched. The reader needs the same base model and PEFT to use it.
+
+#### both
+Publish the adapter and a merged standalone model in two repositories. This costs more upload time and storage but serves both workflows. Fill both repository fields; the merged one must be separate from the adapter's.
+
+#### merged
+Publish only the merged standalone model. It loads as an ordinary checkpoint without PEFT, but later runs cannot detach or reblend the adapter. Fill the merged-model repository field.
+
+### atelier.merged_repo
+This text field names a separate Hub repository for the merged model when `Upload` includes one.
+
+Leave it blank to use the kit's default naming, or give an `owner/name` id you can write to. Blank is fine. The adapter and merged model need different repositories: writing both into one folder would mix incompatible config and weight files, so a name that looks convenient for one will corrupt the other if reused. A write-capable token is required; a read token can load models but cannot publish. The field appears only when the upload mode requests a merged artifact. Local saving works without it. Use a fresh repository for each ablation so earlier merges remain available for comparison. Source: Hugging Face Hub repository commit API.
+
+Typical: blank for the default name; an explicit `you/model-name` when publishing a standalone merge.
+Source: Hugging Face Hub, `HfApi.create_commit`.

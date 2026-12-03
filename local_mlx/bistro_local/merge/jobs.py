@@ -35,10 +35,24 @@ def _dir(job: str) -> Path:
 def validate(spec):
     if not isinstance(spec, dict): raise ValueError('A job spec must be an object')
     kind = spec.get('kind')
-    if kind not in ('edit', 'merge', 'agent'): raise ValueError('kind is edit, merge or agent')
+    if kind not in ('edit', 'merge', 'adapter_merge', 'agent', 'prune'): raise ValueError('kind is edit, merge, adapter_merge, agent or prune')
+    if kind == 'prune':
+        from ..prune.registry import validate as validate_prune
+        return validate_prune(spec)
     if not isinstance(spec.get('name'), str) or not spec['name'].strip(): raise ValueError('Name the output')
-    if kind in ('edit', 'agent') and not isinstance(spec.get('base'), str): raise ValueError('Choose a base model')
-    if kind in ('edit', 'agent') and not spec['base'].strip(): raise ValueError('Choose a base model')
+    if kind in ('edit', 'agent', 'adapter_merge') and not isinstance(spec.get('base'), str): raise ValueError('Choose a base model')
+    if kind in ('edit', 'agent', 'adapter_merge') and not spec['base'].strip(): raise ValueError('Choose a base model')
+    if kind == 'adapter_merge':
+        from . import adapter_merge
+        adapter_merge.normalize_adapters(spec.get('adapters'))
+        dtype = str(spec.get('dtype') or 'bfloat16').strip().lower()
+        if dtype not in ('bfloat16', 'float16', 'float32'):
+            raise ValueError('Precision must be bfloat16, float16 or float32')
+        if spec.get('push'):
+            repo = str(spec.get('hub_repo') or '').strip()
+            if not repo or '/' not in repo:
+                raise ValueError('Hub repository must be in the form owner/name when Upload to Hub is enabled')
+        return spec
     for key in ('goal_prompts', 'keep_prompts', 'donors'):
         if key in spec and (not isinstance(spec[key], list) or any(not isinstance(x, str) or not x.strip() for x in spec[key])):
             raise ValueError(f'{key} must be a list of nonempty strings')
@@ -60,7 +74,15 @@ def validate(spec):
         rules = wsl.parse(spec['program'])
         missing = set(wsl.concepts_used(rules)) - set(defs)
         if missing: raise ValueError('Undefined concepts: ' + ', '.join(sorted(missing)))
-    if kind == 'merge' and not isinstance(spec.get('merge'), dict): raise ValueError('Choose a merge configuration')
+    if kind == 'merge':
+        merge = spec.get('merge')
+        if not isinstance(merge, dict): raise ValueError('Choose a merge configuration')
+        if merge.get('device', 'auto') not in ('auto', 'cpu', 'mps', 'cuda'):
+            raise ValueError('Device is auto, cpu, mps or cuda')
+        if merge.get('seed') is not None and type(merge['seed']) is not int:
+            raise ValueError('Seed must be a whole number')
+        if 'allow_crimes' in merge and type(merge['allow_crimes']) is not bool:
+            raise ValueError('Architecture mismatch must be true or false')
     if kind == 'agent':
         if not spec.get('goal_prompts') or not spec.get('goal') or not spec.get('llm'):
             raise ValueError('The agent needs a goal, comparison prompts and an LLM')
@@ -112,6 +134,9 @@ def _signal_tree(pid, sig, records):
 
 
 def _alive(job, d):
+    from . import remote as R
+    if R.is_alive(job):
+        return True
     p = _PROCS.get(job)
     if p is not None: return p.poll() is None
     try:
@@ -184,21 +209,33 @@ def _watch(job, d, p):
 def start(spec: dict) -> dict:
     import uuid
     import threading
+    from . import remote as R
     validate(spec)
+    remote_job = spec.get('kind') == 'adapter_merge' and R.is_remote(spec)
     from .. import workspace
-    if workspace.runtime_state().get('status') == 'loaded':
+    if not remote_job and workspace.runtime_state().get('status') == 'loaded':
         raise ValueError('Unload the Menu model before starting ATHANOR so comparison can load one model at a time')
-    out = _out(spec['name'])
-    if out.exists(): raise FileExistsError(f'{out} already exists; choose a new output name')
-    if out.with_name(out.name+'.partial').exists(): raise FileExistsError('An incomplete output already exists; choose a new name')
-    out.parent.mkdir(parents=True, exist_ok=True)
+    no_local_out = (
+        (spec.get('kind') == 'prune' and spec.get('mode') in ('compare', 'score'))
+        or (remote_job and not bool(spec.get('keep_local', not bool(spec.get('push')))))
+    )
+    out = _out(spec['name']) if not no_local_out else None
+    if out is not None and out.exists(): raise FileExistsError(f'{out} already exists; choose a new output name')
+    if out is not None and out.with_name(out.name+'.partial').exists(): raise FileExistsError('An incomplete output already exists; choose a new name')
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
     job = time.strftime('%Y%m%d-%H%M%S') + '-' + spec['kind'] + '-' + uuid.uuid4().hex[:8]
-    reservation = out.with_name(out.name + '.reservation')
-    with reservation.open('x') as s: s.write(job)
+    reservation = None
+    if out is not None:
+        reservation = out.with_name(out.name + '.reservation')
+        with reservation.open('x') as s: s.write(job)
     d = ROOT / job
     try:
         d.mkdir(parents=True)
         (d/'spec.json').write_text(json.dumps(spec, indent=1, allow_nan=False))
+        if remote_job:
+            R.start_remote(d, spec)
+            return {'job': job, 'remote': True}
         env = {**os.environ, 'PYTHONDONTWRITEBYTECODE':'1'}
         env['PYTHONPATH'] = os.pathsep.join([str(Path(__file__).resolve().parents[2]), env.get('PYTHONPATH', '')])
         with (d/'child.log').open('w') as log:
@@ -210,7 +247,7 @@ def start(spec: dict) -> dict:
         _PROCS[job] = p
         threading.Thread(target=_watch, args=(job,d,p), daemon=True).start()
     except BaseException:
-        reservation.unlink(missing_ok=True)
+        if reservation is not None: reservation.unlink(missing_ok=True)
         raise
     return {'job':job}
 
@@ -243,7 +280,11 @@ def listing() -> list[dict]:
 
 
 def stop(job: str) -> dict:
+    from . import remote as R
     d=_dir(job)
+    if R.is_alive(job):
+        R.stop_remote(job)
+        return {'stopped': job, 'running': R.is_alive(job)}
     records = []
     if _alive(job,d):
         (d/'stop').touch()
@@ -276,8 +317,9 @@ class Emit:
     def __call__(self, kind: str, **kw):
         if kind == 'artifact':
             from .. import workspace
+            extra = kw.pop('metadata', None) or {}
             entry = workspace.add(kw['path'], 'model', name=Path(kw['path']).name,
-                                  metadata={'athanor': {'job': Path(self.f.name).parent.name}})
+                                  metadata={'athanor': {'job': Path(self.f.name).parent.name}, **extra})
             kw['registered'] = entry['id']
         self.f.write(json.dumps({"t": time.time(), "kind": kind, **kw}, default=str) + "\n")
 
@@ -394,6 +436,26 @@ def run_merge(spec: dict, emit):
                 emit("compare", **summary)
 
 
+def run_adapter_merge(spec: dict, emit):
+    from . import adapter_merge
+    out = _out(spec["name"])
+    tmp = out.with_name(out.name + ".partial")
+    res = adapter_merge.run(spec, tmp, emit)
+    if out.exists():
+        raise FileExistsError(f"{out} already exists")
+    tmp.rename(out)
+    emit(
+        "artifact",
+        path=str(out),
+        base=res["base"],
+        dtype=res["dtype"],
+        adapters=res["adapters"],
+        size_bytes=res["size_bytes"],
+        hub_repo=(res.get("uploaded") or {}).get("repo", ""),
+        hub_private=(res.get("uploaded") or {}).get("private", True),
+    )
+
+
 def run_agent(spec: dict, emit, *, ask=None):
     from . import agent
     ask = ask or agent.ask
@@ -475,7 +537,11 @@ def main(d: str):
         emit('stage', text='waiting for the shared model lease')
         with _gpu_lease() as inode:
             if inode: (d/'gpu-lease').write_text(str(inode))
-            {"edit": run_edit, "merge": run_merge, "agent": run_agent}[spec["kind"]](spec, emit)
+            if spec["kind"] == "prune":
+                from ..prune.job import run as run_prune
+                run_prune(spec, emit)
+            else:
+                {"edit": run_edit, "merge": run_merge, "adapter_merge": run_adapter_merge, "agent": run_agent}[spec["kind"]](spec, emit)
         emit("done", text="finished")
     except InterruptedError as e:
         emit('stopped', text=str(e))

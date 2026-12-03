@@ -18,7 +18,9 @@ export function loadKatex() {
   }
   return katexLoading;
 }
-const MATH = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)[^$\n]+?\$/;
+// Inline $…$ follows Pandoc's rule so prices stay prices: the closing $ needs a non-space before it and no digit
+// after it ("$0.12 an hour, an L4 at $0.17" is text), and \$ is a literal dollar.
+const MATH = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<![\\\w$])\$(?![\s$])[^$\n]*?[^\s\\$]\$(?!\d)/;
 export const hasMath = s => MATH.test(s || '');
 
 function mathHTML(src, display) {
@@ -42,7 +44,8 @@ function inline(s) {
   s = s.replace(/`([^`]+)`/g, (_, c) => stash(`<code>${esc(c)}</code>`));
   if (!safe) {
     s = s.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => stash(mathHTML(a ?? b, true)));
-    s = s.replace(/\\\(([\s\S]+?)\\\)|\$(?!\s)([^$\n]+?)\$/g, (_, a, b) => stash(mathHTML(a ?? b, false)));
+    s = s.replace(/\\\(([\s\S]+?)\\\)|(?<![\\\w$])\$(?![\s$])([^$\n]*?[^\s\\$])\$(?!\d)/g, (_, a, b) => stash(mathHTML(a ?? b, false)));
+    s = s.replace(/\\\$/g, () => stash('$'));
   }
   s = esc(s);
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) => stash(safe ? `<span class="nx-noimg">[image${alt ? ': ' + alt : ''}]</span>` : `<img alt="${alt}" src="${safeUrl(src)}">`));

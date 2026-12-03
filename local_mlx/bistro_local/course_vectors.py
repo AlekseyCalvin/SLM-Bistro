@@ -7,7 +7,8 @@ from . import projects as P,paths,statefiles
 
 def cached_source(model):
     if not model:raise ValueError('Choose an embedding model in Course settings first')
-    from .representations import source
+    from .representations import source, is_api_model
+    if is_api_model(model):return model
     p=Path(source(model)).expanduser()
     if not p.is_dir() or not any(p.glob('*.safetensors')):
         raise ValueError('Download that embedding model through Menu or Retrieval first, or choose a local cached model folder. Course indexing does not download weights automatically.')
@@ -26,7 +27,9 @@ def build(cid=None):
         rows=[]
         for i in range(0,len(texts),8):
             rows.extend(ENGINE.embed(src,texts[i:i+8],backend=c['options'].get('embedding_backend','auto')).tolist())
-            provenance['backend']=ENGINE.current.backend
+            provenance['backend']=ENGINE.last.get('backend',c['options'].get('embedding_backend','auto'))
+            provenance['pooling']=ENGINE.last.get('pooling')
+            provenance['dimensions']=ENGINE.last.get('dimensions')
             progress.update(phase='Embedding saved activities',completed=len(rows),total=len(texts),unit='activities')
         return rows
     with progress.operation('Index Course activities',c['folder'],model=model,source=src,runtime=c['options'].get('embedding_backend','auto')):
@@ -42,7 +45,8 @@ def query_vector(query):
     if e.get('content_hash')!=P.activity_hash(c):raise ValueError('Activities changed; update embeddings first. Search traces remains available immediately.')
     src=cached_source(e['model'])
     from .representations import ENGINE
-    return ENGINE.embed(src,[query],backend=c['options'].get('embedding_backend','auto'))[0]
+    backend=(e.get('provenance') or {}).get('requested_backend') or c['options'].get('embedding_backend','auto')
+    return ENGINE.embed(src,[query],backend=backend)[0]
 
 
 def refresh_for_backup(c):

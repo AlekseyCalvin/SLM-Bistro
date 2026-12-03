@@ -34,7 +34,7 @@ _CLI_INFO: dict[str, dict] = {}
 LIVE = {"connecting", "running", "stopping"}
 PROVIDERS = {"claude": "Claude Code", "codex": "Codex CLI", "antigravity": "Antigravity",
              "opencode": "OpenCode", "openrouter": "OpenRouter", "external": "External MCP / CLI"}
-SECRET = re.compile(r"password|token|api.?key|secret|credential", re.I)
+SECRET = re.compile(r"password|api.?key|openrouter.?key|access.?token|auth.?token|hf.?token|hub.?token|secret|credential|authorization|bearer", re.I)
 PERSON_ONLY = re.compile(r"sign.?in|sign.?out|login|logout|oauth|api.?key|secret|permission|ops.config|shell|terminal", re.I)
 
 
@@ -54,12 +54,16 @@ def _need(level):
     ops._need(level, ops.config()["level"])
 
 
+def _secret_component(c):
+    p = c.get("p", {})
+    return p.get("type") == "password" or bool(SECRET.search(str(p.get("label") or "")))
+
+
 def _safe_component(cid, schema=None):
     c = (schema or _schema())["comps"].get(str(cid))
     if c is None:
         raise ValueError(f"Unknown page control: {cid}")
-    p = c.get("p", {})
-    if p.get("type") == "password" or SECRET.search(str(p.get("label") or "")):
+    if _secret_component(c):
         raise PermissionError("Account credentials are managed by the person on the page.")
     return c
 
@@ -129,7 +133,7 @@ def values(ids=None):
             if ids is not None: raise
             continue
         if c["t"] == "state": continue
-        out[str(i)] = copy.deepcopy(saved.get(int(i), c["p"].get("value")))
+        out[str(i)] = copy.deepcopy(saved.get(int(i), saved.get(str(i), c["p"].get("value"))))
     return out
 
 
@@ -200,18 +204,27 @@ def action(action_id, inputs=None, _seen=None):
     supplied = {int(k): v for k, v in (inputs or {}).items()}
     if set(supplied) - set(d["in"]): raise ValueError("Inputs must belong to this action")
     for cid, v in supplied.items():
-        c = _safe_component(cid, s)
+        c = _safe_component(cid, s)   # a supplied credential is always the person's own action
         _validate_value(c, v)
-        supplied[cid] = ops.map_paths(v, force=c["t"] in ("file", "image", "audio", "video"))
+        path_field = re.search(r"folder|path|directory|repo|model|dataset", str(c["p"].get("label") or ""), re.I)
+        supplied[cid] = ops.map_paths(v, force=c["t"] in ("file", "image", "audio", "video") or bool(path_field))
     saved = host().STATE["runner"].values.get("desk", {})
-    vals = [copy.deepcopy(supplied.get(cid, saved.get(cid, s["comps"].get(str(cid), {}).get("p", {}).get("value")))) for cid in d["in"]]
+    vals = []
     for cid in d["in"]:
+        c = s["comps"].get(str(cid), {})
+        # Hidden token boxes stay blank: the existing loader falls back to the person's saved sign-in.
+        if _secret_component(c):
+            vals.append("")
+            continue
         _safe_component(cid, s)
-    rows, notes = [], []
+        vals.append(copy.deepcopy(supplied.get(cid, saved.get(cid, saved.get(str(cid), c.get("p", {}).get("value"))))))
+    rows, notes, skipped = [], [], False
     if supplied: _change([{"id": cid, "value": v} for cid, v in supplied.items()])
     ops.activity(f"{d.get('n') or 'Action'} · {d['id']}")
     for msg in host().run_stream({"fn": d["id"], "values": vals, "session": "desk"}):
         ops.check_cancelled()
+        if msg.get("skip"):
+            skipped = True
         if "data" in msg:
             rows = [{"id": cid, "value": v} for cid, v in zip(d["out"], msg["data"])]
             _change(rows)
@@ -222,7 +235,11 @@ def action(action_id, inputs=None, _seen=None):
     for nxt in s["deps"]:
         if nxt.get("after") == d["id"] and not nxt.get("fail"):
             chained.append(action(nxt["id"], _seen=seen))
-    return {"action": d["id"], "rows": rows, "notes": notes, "then": chained}
+    outputs = [{"id": cid, "type": s["comps"].get(str(cid), {}).get("t", ""),
+                "label": s["comps"].get(str(cid), {}).get("p", {}).get("label", ""), "value": v}
+               for cid, v in rows]
+    return {"action": d["id"], "callback": d.get("n") or "", "level": lv, "rows": rows,
+            "outputs": outputs, "notes": notes, "then": chained, "skipped": skipped}
 
 
 def route_level(path):
@@ -242,6 +259,10 @@ def request(path, body=None):
     """Call the same named JSON handler as the page, with live permission and path checks."""
     _need("observe")
     if not isinstance(path, str) or not path.startswith("/api/") or "?" in path: raise ValueError("Use an exact /api/ route")
+    if path in {"/api/proxy-agent", "/api/agent-link", "/api/ops/config", "/api/modules"} \
+            or path.startswith("/api/term/") \
+            or (path.startswith("/api/packs/") and path.endswith(("/install", "/remove"))):
+        raise PermissionError("This route belongs to the person on the page")
     fn = host().ROUTES.get(path)
     if fn is None: raise ValueError(f"No page API named {path}")
     lv = route_level(path)
@@ -333,7 +354,11 @@ def call_presence(call_id, client, active=True):
 def owned_job(client, path, result):
     with _LOCK:
         s = _SESSIONS.get(client)
-        jid = result.get("id") or result.get("job") if isinstance(result, dict) else None
+        jid = result.get("id") if isinstance(result, dict) else None
+        if not jid and isinstance(result, dict) and isinstance(result.get("job"), dict):
+            jid = result["job"].get("id")
+        if not jid and isinstance(result, dict) and isinstance(result.get("job"), str):
+            jid = result["job"]
         if s and jid and path.endswith(("/start", "/run")):
             pair = {"path": path.rsplit("/", 1)[0] + "/stop", "id": jid}
             if pair not in s["jobs"]: s["jobs"].append(pair)
@@ -469,37 +494,12 @@ def _cli_run(s):
 
 
 def _openrouter_run(s):
-    from . import ops, account
-    import openai
+    from . import account
     key = os.environ.get("OPENROUTER_API_KEY") or account.secret_get("openrouter")
     try:
         if not key: raise ValueError("Add the OpenRouter key in the masthead first")
-        client = openai.OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, timeout=30, max_retries=0)
-        s["client"] = client
-        messages = [{"role": "system", "content": "Operate Bistro through bistro_run. Call catalog() to discover page controls/actions and routes. " + ops.DOC},
-                    {"role": "user", "content": s["task"]}]
-        tool = {"type": "function", "function": {"name": "bistro_run", "description": "Run sandboxed Python: import bistro; use its operator API",
-                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": False}}}
-        _update(s, state="running", activity="OpenRouter connected")
-        for turn in range(12):
-            if s["cancel"].is_set(): break
-            r = client.chat.completions.create(model=s["model"], messages=messages, tools=[tool], max_tokens=1500,
-                extra_body={"provider": {"require_parameters": True}})
-            if s["cancel"].is_set(): break
-            m = r.choices[0].message
-            messages.append(m.model_dump(exclude_none=True))
-            if m.content: _update(s, output=(s["output"] + m.content + "\n")[-32_000:])
-            if not m.tool_calls: break
-            for call in m.tool_calls:
-                if s["cancel"].is_set(): break
-                try:
-                    if call.function.name != "bistro_run": raise ValueError("Unknown tool")
-                    args = json.loads(call.function.arguments)
-                    result = ops.run(str(args["code"]), s["id"])
-                except Exception as exc: result = {"ok": False, "error": str(exc)}
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, default=str)[:50_000]})
-        else: raise RuntimeError("Stopped after twelve model turns. Review the activity before continuing.")
-        _update(s, state="stopped" if s["cancel"].is_set() else "done", activity="Finished", ended=time.time())
+        from .proxy_agent.runtime import run_connection
+        run_connection(s)
     except Exception as exc:
         _update(s, state="stopped" if s["cancel"].is_set() else "error", error=str(exc), ended=time.time())
     finally:
@@ -524,6 +524,8 @@ def connect(body):
         s = dict(id=sid, name=str(body.get("name") or PROVIDERS[provider])[:80], provider=provider,
                  model=model, task=task, state="connecting", started=time.time(), ended=None, output="", error="", pid=None,
                  activity="Connecting", token="bsa_" + secrets.token_urlsafe(32), cancel=threading.Event(), jobs=[],
+                 required_steps=[str(x)[:120] for x in body.get("required_steps") or []][:50],
+                 requirements=body.get("requirements") or {},
                  max_usd=ops.config()["max_usd"], deadline=time.monotonic() + ops.config()["max_seconds"])
         _SESSIONS[sid] = s
     if attached:
@@ -651,6 +653,9 @@ def install_routes(server):
         install = getattr(compute_remote, "install_routes", None)
         if install: install(server)
     except ImportError: pass
+    # OR-B: the OpenRouter proxy uses the same page-only host and state-topic relay.
+    from .proxy_agent import server as proxy_server
+    proxy_server.install_routes(server)
     thread = threading.Thread(target=_watch, daemon=True, name="bistro-presence")
     thread.start()
     atexit.register(close)

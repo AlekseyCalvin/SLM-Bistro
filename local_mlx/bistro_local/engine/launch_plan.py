@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 from math import ceil
 from pathlib import Path
+import re
 import time
 
 from .. import headroom, kv_formats, paths, registration
@@ -17,10 +18,22 @@ MIB = 1 << 20
 _FLOAT = {"fp16": 2, "bf16": 2, "fp32": 4}
 
 
+_FP8_GPU_TOKENS = ("l4", "g4", "h100", "h200", "b200", "rtx pro 6000", "rtx 40", "rtx 50", "ada", "hopper", "blackwell")
+
+
+def _is_fp8_gpu(gpu_name: str) -> bool:
+    low = str(gpu_name or "").lower()
+    if "t4" in low or "a100" in low or "v100" in low:
+        return False
+    return any(tok in low for tok in _FP8_GPU_TOKENS)
+
+
 def _compute_bytes(model, precision, backend):
     if precision in _FLOAT:
         return _FLOAT[precision]
-    if backend in kv_formats.GGUF or not str(backend).startswith("torch") or model.get("dtype_stored") in ("BF16", "F16", "bfloat16", "float16"):
+    if (backend in kv_formats.GGUF or not str(backend).startswith("torch")
+            or model.get("dtype_stored") in ("BF16", "F16", "bfloat16", "float16")
+            or (backend == "torch-cuda" and (model.get("quantized") or model.get("dtype_stored") != "F32"))):
         return 2
     return 4
 
@@ -69,6 +82,28 @@ def _module_bytes(module, group, value, layer_count, dtype):
         schedule = parse(value.removeprefix("mlx "))
         if schedule:
             return round(matrix * schedule[2] / 8) + extras
+    if value.startswith("mlx turbo") and group != "vision_audio" and not module.get("replicas"):
+        bits = int(value.removeprefix("mlx turbo"))
+        width = 1 << (max(1, inside) - 1).bit_length()      # the Hadamard transform pads each row
+        return (ceil(width * bits / 8) + 2) * outside + extras
+    if value.startswith(("mlx gptq", "mlx awq", "mlx dwq")) and group != "vision_audio" \
+            and not module.get("replicas"):
+        name = value.removeprefix("mlx ")
+        bits = int(re.search(r"\d", name)[0])
+        g = int((re.search(r"-g(\d+)", name) or [None, 64])[1])
+        if inside % g:
+            return stored
+        # GPTQ leaves embeddings and the head at its 6-bit fallback; AWQ/DWQ keep their own widths.
+        width = 6 if name.startswith("gptq") and group in ("embeddings", "per_layer_embeddings", "lm_head") else bits
+        return round(matrix * (width + 32 / g) / 8) + extras
+    if value in ("bnb_nf4", "bnb_fp4") and not module.get("replicas"):
+        return ceil(matrix * 0.55) + extras
+    if value in ("bnb_int8", "torchao_int8", "hqq_int8") and not module.get("replicas"):
+        return matrix + outside * 4 + extras
+    if value == "fp8" and group not in ("embeddings", "per_layer_embeddings", "lm_head", "vision_audio") and not module.get("replicas"):
+        return matrix + outside * 4 + extras
+    if value in ("torchao_int4", "hqq_int4") and not module.get("replicas"):
+        return ceil(matrix / 2) + ceil(matrix / 128) * 4 + extras
     if fmt and inside % fmt["group_size"] == 0:
         scales = 2 * dtype if fmt["mode"] == "affine" else 1
         return ceil(matrix * fmt["bits"] / 8) + (matrix // fmt["group_size"]) * scales + extras
@@ -121,14 +156,17 @@ def _facts(repo, revision, epoch):
 
 @lru_cache(maxsize=32)
 def _catalogue(repo, revision, backend, epoch):
-    from .host import _precision_choices
+    from ..quant_formats import choices
 
     model = _facts(repo, revision, epoch)
+    effective = "llama.cpp" if backend in kv_formats.GGUF else backend
+    project = None if backend in kv_formats.GGUF else weight_projection
     rows = []
-    for row in _precision_choices(model, "llama.cpp" if backend in kv_formats.GGUF else backend):
+    for row in choices(model, effective, project=project):
         value = row["value"]
-        estimate = weight_projection(model, value, backend) if backend not in kv_formats.GGUF and value != "custom" else {}
-        rows.append(dict(row, speed=None, size_bytes=estimate.get("bytes") or row["size_bytes"],
+        estimate = weight_projection(model, value, backend) if project and value != "custom" else {}
+        rows.append(dict(row, speed=row.get("speed") or None,
+                         size_bytes=estimate.get("bytes") or row["size_bytes"],
                          part_bytes=estimate.get("parts", {}), basis=estimate.get("basis") or row["source"]))
     return rows
 
@@ -230,10 +268,12 @@ def _fit(model, backend, weights, memory, required, request):
 
 
 def adaptive_start(model, backend, dtype, kv, budget, context, source_tokens=0):
-    """Where the automatic format converts the cache. It stays exact while it fits and converts as a whole
-    (mlx-lm's quantized_kv_start) only from the length where it would not; if the whole limit fits exact, it never
-    converts. A compressed cache decodes slower: Qwen2.5-0.5B 4-bit on MLX ran 147 → 115 tok/s at 4K and 76 → 39 at
-    32K with K8/V8 (SOL4 matrix, 2026-11-21), so memory the talk does not need is not traded for speed."""
+    """Where the deferred automatic formats convert the cache. They stay exact while it fits and convert as a
+    whole (mlx-lm's quantized_kv_start) only from the length where it would not; if the whole limit fits exact,
+    they never convert. This is the path for formats whose attention reads a decoded cache, which decodes slower
+    than the exact one: Qwen2.5-0.5B 4-bit on MLX ran 147 → 115 tok/s at 4K and 76 → 39 at 32K with K8/V8 (SOL4
+    matrix, 2026-11-21), so memory the talk does not need is not traded for speed. The fused formats read their
+    codes in place and take the measured default instead (auto_cache)."""
     from dataclasses import replace
     never = context + 1
     exact = layout(model, backend, dtype, replace(kv, start=never), source_tokens)
@@ -248,6 +288,61 @@ def adaptive_start(model, backend, dtype, kv, budget, context, source_tokens=0):
     while n > 1 and layout(model, backend, dtype, replace(kv, start=n), source_tokens).peak(n) > budget:
         n //= 2
     return n
+
+
+def auto_cache(model, backend, dtype, kv, budget, context, repo="", revision="", source_tokens=0, precision="keep"):
+    """Choose the measured decode winner with an exact prefix where possible."""
+    if backend not in (*kv_formats.MLX, "torch-mps"):
+        return None
+    from dataclasses import replace
+    from .. import kv_verdicts
+
+    exact = kv_formats.FULL
+    exact_layout = layout(model, backend, dtype, replace(kv, format=exact.id, start=0), source_tokens)
+    exact_peak = exact_layout.peak(context)
+    exact_fits = exact_peak is None or budget is None or exact_peak <= budget
+    available = {f.id: f for f in kv_formats.formats(backend, model=model)}
+    rows = kv_verdicts.measurements(repo, revision, backend, precision, kv_formats.boundary_count(kv))
+    eligible = []
+    for fid, crossover, measured_to, row in kv_verdicts.winning_starts(rows):
+        fmt = available.get(fid)
+        if fmt is None or not crossover <= context <= measured_to or kv.window:
+            continue
+        start = row.get("start")
+        if not isinstance(start, int) or start < 0 or start > crossover:
+            continue
+        if start:
+            # Timing an always-compressed cache does not measure conversion
+            # or the exact-tail mix of a deferred schedule.
+            if not fmt.can_defer(backend) or start != crossover:
+                continue
+        elif crossover > 1:
+            # A fixed format must have measurements from the short-context
+            # range as it cannot defer until a later crossover.
+            continue
+        projected = layout(model, backend, dtype, replace(kv, format=fid, start=start), source_tokens)
+        peak = projected.peak(context)
+        if budget is not None and (peak is None or peak > budget):
+            continue
+        measured = row["decode"][str(max(int(n) for n in row["decode"] if n.isdecimal() and int(n) <= context))]
+        eligible.append((measured["compressed"] / measured["exact"], fmt, start, row))
+    if eligible:
+        _, fmt, start, row = max(eligible, key=lambda choice: choice[0])
+        return fmt, start, dict(row, mode="default",
+                                reason="Paired decode is faster and meets both alignment limits on this setup.")
+
+    if exact_fits:
+        reason = ("No measured compressed format wins throughout this context on this setup."
+                  if rows else "The exact cache fits. There is no paired decode measurement for this setup.")
+        return exact, 0, dict(mode="exact", source="measured" if rows else "fit",
+                              reason=reason, comparisons=list(rows.values()))
+    prefix = "mlx" if backend in kv_formats.MLX else "torch"
+    fallback = kv_formats.get(f"{prefix}-affine-k8-v8")
+    start = adaptive_start(model, backend, dtype, replace(kv, format=fallback.id, start=1),
+                           budget, context, source_tokens)
+    return fallback, start, dict(mode="context", source="fit", comparisons=list(rows.values()),
+                                 reason="The exact cache exceeds the memory budget. Affine K8/V8 saves memory "
+                                        "and may decode more slowly.")
 
 
 GGUF_AUTOMATIC = (("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"))
@@ -340,7 +435,8 @@ def _fit_summary(fit, at_length, context, threshold):
     return text
 
 
-def _cache_policy(model, backend, precision, context, kv, memory, weights, runtime, fit, speed, source_tokens):
+def _cache_policy(model, backend, precision, context, kv, memory, weights, runtime, fit, speed, source_tokens,
+                  *, remote_vllm=False):
     geometry = layout(model, backend, _compute_bytes(model, precision, backend), kv, source_tokens)
     startup_tokens = min(context, headroom.RUNWAY_TOKENS)
     startup = cache_projection(model, backend, precision, startup_tokens, kv, source_tokens)
@@ -350,17 +446,24 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
     placed = placed - runtime - runway if placed is not None and runway is not None else weights["bytes"]
     budget = memory["budget_bytes"]
     remaining = max(0, budget - runtime - placed) if budget is not None and placed is not None else None
+    if remote_vllm and memory.get("remote"):
+        hw = memory["remote"].get("hardware") or {}
+        gpu_total = hw.get("device_total_bytes") or int((hw.get("memory_gb") or 0) * GIB)
+        if gpu_total and placed is not None:
+            # vLLM reserves gpu_memory_utilization (0.90) of VRAM for weights, activations/CUDA graphs, and paged KV.
+            vllm_overhead = runtime + 512 * MIB
+            remaining = max(0, int(gpu_total * 0.90) - vllm_overhead - placed)
     if fit.get("status") == "backend_fit" and backend in kv_formats.GGUF and budget is not None:
         # llama.cpp --fit places layers around the cache and reads the rest of the weights from the mmapped file;
         # half the memory stays with the weights' pages, so decoding does not read every layer from disk.
         remaining = max(remaining or 0, max(0, budget - runtime) // 2)
-    if kv.resident_mb:
+    if kv.resident_mb and not remote_vllm:
         cap = kv.resident_mb * MIB
         remaining = min(remaining, cap) if remaining is not None else cap
     resident_limit = _tokens_that_fit(geometry, remaining, context)
     from .kv_store import PAGE_TOKENS, supports_live_tier
-    host_offload = backend == "torch-cuda" and kv.host_offload and geometry.architecture != "Encoder–decoder"
-    live_disk = bool(kv.disk and not kv.window and not host_offload and supports_live_tier(backend, geometry))
+    host_offload = (not remote_vllm) and backend == "torch-cuda" and kv.host_offload and geometry.architecture != "Encoder–decoder"
+    live_disk = bool((not remote_vllm) and kv.disk and not kv.window and not host_offload and supports_live_tier(backend, geometry))
     if live_disk and resident_limit is not None and resident_limit < context:
         # Active pages are aligned across layers and at least one stays available
         # for pending writes and the next token.
@@ -411,11 +514,17 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
                          growth_v_bytes_per_1k=size["growth_v"] * 1024, state=state, decode=decode,
                          total_ram_bytes=placed + runtime + resident if placed is not None and resident is not None else None))
     active_formats = {layer.format for layer in geometry.layers}
-    used = [f.describe(group=kv.group if f.codec in ("affine", "turbo", "quanto", "hqq") else None)
+    used = [f.describe(group=kv.group if f.codec in ("affine", "turbo", "quanto", "hqq") else None, backend=backend)
             for f in ({geometry.selected.id: geometry.selected, "full": kv_formats.FULL}).values()
             if f.id in active_formats]
     steps = []
-    if geometry.start is not None and geometry.start <= context and geometry.selected.id in active_formats:
+    codec = geometry.selected.codec
+    if codec in ("age", "kv800"):
+        first = (kv_formats.KV800_BLOCK + kv_formats.KV800_LAG if codec == "kv800"
+                 else kv_formats.AGE_RECENT + kv_formats.AGE_BLOCK)
+        if first <= context:
+            steps.append(dict(kind="age", tokens=first, format=geometry.selected.id))
+    elif (not remote_vllm or not geometry.selected.exact) and geometry.start is not None and geometry.start <= context and geometry.selected.id in active_formats:
         steps.append(dict(kind="compress" if not geometry.selected.exact else "format",
                           tokens=max(1, geometry.start), format=geometry.selected.id))
     if threshold is not None:
@@ -433,16 +542,29 @@ def _cache_policy(model, backend, precision, context, kv, memory, weights, runti
         steps.append(dict(kind="resident_limit", tokens=resident_limit + 1))
     if geometry.declared_window and geometry.declared_window < context:
         steps.append(dict(kind="sliding", tokens=geometry.declared_window))
+    if codec == "kv800" and context > kv_formats.KV800_WINDOW:
+        steps.append(dict(kind="kv800_window", tokens=kv_formats.KV800_WINDOW))
     if geometry.requested_window:
         steps.append(dict(kind="rotate", tokens=geometry.requested_window))
+    paged_tokens = None
+    if remote_vllm and remaining is not None and geometry.known and geometry.fixed is not None:
+        per_tok = sum(sum(layer.packed if geometry.start == 0 else layer.full)
+                      for layer in geometry.layers if not layer.limit)
+        if per_tok > 0:
+            paged_tokens = int(max(0, remaining - geometry.fixed) // per_tok)
+        else:
+            paged_tokens = resident_limit
     last = rows[-1]
     policy = dict(format=geometry.selected.id, context_limit=context, resident_budget_bytes=remaining, resident_window_tokens=resident_limit,
                   startup_tokens=startup_tokens, startup_bytes=runway, disk_budget_bytes=disk_limit,
                   live_disk=live_disk, disk_at=threshold, host_offload=host_offload,
                   page_tokens=PAGE_TOKENS if live_disk else None,
                   startup_capacity_tokens=startup_tokens if backend in kv_formats.GGUF else None,
-                  prefix_reuse=bool(kv.reuse and backend != "mlx-vlm"),
-                  prefix_disk_budget_bytes=int(kv.cold_gb * GIB), steps=sorted(steps, key=lambda x: x["tokens"]),
+                  prefix_reuse=bool(kv.reuse and backend != "mlx-vlm" and codec not in ("age", "turbo-fused")),
+                  prefix_disk_budget_bytes=0 if remote_vllm else int(kv.cold_gb * GIB),
+                  paged_bytes=remaining if remote_vllm else None,
+                  paged_tokens=paged_tokens if remote_vllm else None,
+                  steps=sorted(steps, key=lambda x: x["tokens"]),
                   requested_window=geometry.requested_window or None, source_tokens=source_tokens)
     return dict(startup, context=context, formats=used, policy=policy, projection=rows,
                 growth_k_bytes_per_1k=last["growth_k_bytes_per_1k"],
@@ -491,10 +613,13 @@ def plan(repo, spec):
     backend = request.get("backend", "auto")
     gguf = request.get("gguf_file", "")
     remote = None
+    remote_vllm = False
+    remote_label = ""
     if backend.startswith("remote:"):
         remote = next((b for b in backends() if b["id"] == backend), None)
         if not remote:
             raise ValueError("Choose a connected Compute session.")
+        remote_label = str(remote.get("label") or "Remote machine").removesuffix(" · Standard")
         backend = ("llama.cpp-cuda" if remote["device"] == "cuda" else "llama.cpp-cpu") if (
             gguf or model.get("backend") == "llama.cpp") else "torch-cuda" if remote["device"] == "cuda" else "torch-cpu"
     if backend == "auto":
@@ -509,6 +634,12 @@ def plan(repo, spec):
                                         "llama.cpp" if backend in kv_formats.GGUF else backend)
     if warning and precision != "keep":
         precision = "keep"
+    if remote and backend == "torch-cuda":
+        from . import rpc as _rpc, vllm_remote
+        _known = {f.name for f in _rpc.LoadSpec.__dataclass_fields__.values()}
+        _probe_fields = {k: v for k, v in request.items() if k in _known and v is not None}
+        _probe_spec = _rpc.LoadSpec(**(_probe_fields | {"repo": repo, "backend": backend, "precision": precision}))
+        remote_vllm = vllm_remote.eligible(_probe_spec) and str(_probe_spec.kernel_policy or "builtin").lower() == "builtin"
     ceiling = model.get("max_context")
     context = int(request.get("context") or ceiling or 4096)
     context = max(1, min(context, ceiling)) if ceiling else max(1, context)
@@ -529,16 +660,32 @@ def plan(repo, spec):
     catalogue = [dict(row, loads_directly=row["value"] in copies or row["value"] == "keep" and bool(saved or
                       Path(model["source_path"]).exists()), artifact=copies.get(row["value"])) for row in
                  _catalogue(repo, revision or None, backend, epoch)]
-    weights = weight_projection(model, precision, backend)
+    effective_fp8_weights = False
+    if remote_vllm and remote:
+        _gpu_name = str((remote.get("hardware") or {}).get("gpu") or remote_label)
+        if _is_fp8_gpu(_gpu_name) and not model.get("quantized") and precision in ("keep", "auto", "fp8"):
+            effective_fp8_weights = True
+    weights = weight_projection(model, "fp8" if effective_fp8_weights else precision, backend)
+    if effective_fp8_weights:
+        weights = dict(weights, basis="vLLM online FP8 per-channel (CUTLASS SM89 GEMM)")
+    if precision.startswith("mlx turbo"):
+        # The codec shrinks the folder, not the model: loading decodes every matrix into float weights. Fit and the
+        # memory readout must use the float size; the catalogue row keeps the smaller stored size.
+        resident = weight_projection(model, "keep", backend)
+        weights = dict(resident, bytes=resident["bytes"],
+                       basis="TurboQuant codes rebuilt as float weights at load; RAM is the float size")
     disk_bytes = _disk_weights(model, gguf)
     path = model["source_path"]
     if saved:
         path = saved["path"]
         disk_bytes = saved["size_bytes"]
-        stored = _facts(path, None, epoch)
-        weights = weight_projection(stored, "keep", backend)
-        weights["bytes"] = weights["bytes"] or disk_bytes
-        weights["basis"] = "Verified saved copy · stored tensor bytes"
+        if precision.startswith("mlx turbo"):
+            weights = dict(weights, basis=weights["basis"] + " · verified saved codebook")
+        else:
+            stored = _facts(path, None, epoch)
+            weights = weight_projection(stored, "keep", backend)
+            weights["bytes"] = weights["bytes"] or disk_bytes
+            weights["basis"] = "Verified saved copy · stored tensor bytes"
     elif backend in kv_formats.GGUF:
         entry = next((row for row in catalogue if row["value"] == precision), None)
         disk_bytes = _disk_weights(model, gguf) if gguf else entry["size_bytes"] if entry else disk_bytes
@@ -592,7 +739,8 @@ def plan(repo, spec):
                  floor=headroom.floor_bytes(total))
         reclaim = 0
         gpu_total = hardware.get("device_total_bytes") or int((hardware.get("memory_gb") or 0) * GIB)
-        gpu_free = hardware.get("device_free_bytes") or gpu_total
+        same_remote = bool(live["loaded"] and (live.get("remote") or {}).get("session_id") == remote["id"].removeprefix("remote:"))
+        gpu_free = gpu_total if same_remote else (hardware.get("device_free_bytes") or gpu_total)
         device = max(0, gpu_free - max(256 * MIB, gpu_total // 50)) if gpu_free else None
     memory = dict(total_bytes=h["total"], available_bytes=h["available"], reserve_bytes=h["reserve"],
                   load_floor_bytes=h["floor"], reclaimable_loaded_weights_bytes=reclaim, device_budget_bytes=device)
@@ -603,6 +751,7 @@ def plan(repo, spec):
         memory["remote"] = remote
         memory["disk_free_bytes"] = remote["hardware"].get("disk_free_bytes")
     memory["budget_bytes"] = max(0, budget) if budget is not None else None
+    verdict = None
     if (backend in kv_formats.GGUF and str(kv_settings.format or "auto") == "auto"
             and memory["budget_bytes"] is not None and weights["bytes"] is not None):
         room = memory["budget_bytes"] - runtime - weights["bytes"]
@@ -610,30 +759,105 @@ def plan(repo, spec):
             room = min(room, kv_settings.resident_mb * MIB)
         kv_settings.format = gguf_automatic(model, backend, _compute_bytes(model, precision, backend), kv_settings,
                                             room, context, source_tokens)
+        exact = kv_formats.get(kv_settings.format).exact
+        verdict = dict(mode="exact" if exact else "context", source="fit",
+                       reason="The exact cache fits the selected context." if exact else
+                       "The server selected a smaller cache for this context. Compressed storage may decode more slowly.")
         startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
                                    source_tokens)
         required = (weights["bytes"] + startup["peak_bytes"] + runtime
                     if startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
+    elif remote_vllm:
+        # vLLM uses GPU paged attention directly in VRAM (no local disk spill, no Mac affine KV schedule).
+        req_fmt = str((request.get("kv") or {}).get("format") or "auto").lower()
+        gpu_name = str((remote.get("hardware") or {}).get("gpu") or remote_label)
+        is_t4 = "t4" in gpu_name.lower()
+        is_fp8_gpu = _is_fp8_gpu(gpu_name)
+        if req_fmt in ("fp8", "torch-fp8") and is_fp8_gpu:
+            fmt = kv_formats.get("torch-fp8") or kv_formats.FULL
+            kv_dtype_label = "FP8 e4m3"
+        else:
+            fmt = kv_formats.FULL
+            kv_dtype_label = "FP16" if is_t4 else "BF16"
+        kv_settings.format, kv_settings.scheme = fmt.id, fmt.codec
+        kv_settings.k_bits, kv_settings.v_bits = fmt.k_bits, fmt.v_bits
+        kv_settings.start = 0
+        kv_settings.disk = False
+        weight_tag = "FP8 per-channel weights (CUTLASS SM89) · " if effective_fp8_weights else ""
+        verdict = dict(mode="fp8" if fmt.id == "torch-fp8" else "exact", source="vllm",
+                       reason=f"{weight_tag}vLLM paged KV cache ({kv_dtype_label}) in {remote_label} VRAM; no disk spill.")
+        startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
+                                   source_tokens)
+        required = (weights["bytes"] + startup["peak_bytes"] + runtime
+                    if weights["bytes"] is not None and startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
     elif kv_settings.auto_start and memory["budget_bytes"] is not None and weights["bytes"] is not None:
-        room = memory["budget_bytes"] - runtime - weights["bytes"]
-        kv_settings.start = adaptive_start(model, backend, _compute_bytes(model, precision, backend), kv_settings,
-                                           room, context, source_tokens)
+        room = max(0, memory["budget_bytes"] - runtime - weights["bytes"])
+        if kv_settings.resident_mb:
+            room = min(room, kv_settings.resident_mb * MIB)
+        from .execution import _adapter_rows
+        measured_repo = "" if _adapter_rows(request.get("adapters", []))[0] else repo
+        choice = auto_cache(model, backend, _compute_bytes(model, precision, backend), kv_settings, room,
+                            context, repo=measured_repo, revision=revision, source_tokens=source_tokens, precision=precision)
+        if choice is not None:
+            fmt, start, verdict = choice
+            kv_settings.format, kv_settings.scheme = fmt.id, fmt.codec
+            kv_settings.k_bits, kv_settings.v_bits = fmt.k_bits, fmt.v_bits
+            kv_settings.group = fmt.group or kv_settings.group
+            if fmt.codec == "extension":
+                kv_settings.start = int(start or 0)
+                kv_settings.boundary_layers = kv_formats.boundary_count(kv_settings)
+            else:
+                kv_settings.start = start if start is not None else context + 1
+        else:
+            kv_settings.start = adaptive_start(model, backend, _compute_bytes(model, precision, backend),
+                                               kv_settings, room, context, source_tokens)
         startup = cache_projection(model, backend, precision, min(context, headroom.RUNWAY_TOKENS), kv_settings,
                                    source_tokens)
         required = (weights["bytes"] + startup["peak_bytes"] + runtime
                     if startup.get("peak_bytes") is not None and startup.get("recurrent_known") else None)
     fit = _fit(model, backend, weights, memory, required, request)
-    speed = history.measured(repo, request, backend)
+    speed = None if remote else history.measured(repo, request, backend)
     kv, safe_context, threshold = _cache_policy(model, backend, precision, context, kv_settings, memory,
-                                              weights, runtime, fit, speed, source_tokens)
+                                              weights, runtime, fit, speed, source_tokens, remote_vllm=remote_vllm)
+    if verdict is not None:
+        if remote_vllm and verdict.get("source") == "vllm":
+            paged_b = kv["policy"].get("paged_bytes")
+            paged_t = kv["policy"].get("paged_tokens")
+            if paged_b is not None and paged_t:
+                base_reason = verdict["reason"].removesuffix("; no disk spill.").rstrip(".")
+                verdict = dict(
+                    verdict,
+                    reason=(f"{base_reason} · ~{paged_b / GIB:.2f} GiB VRAM headroom "
+                            f"(~{paged_t:,} paged tokens); no disk spill."),
+                )
+        effective_fmt = kv_formats.get(kv_settings.format)
+        kv["compression"] = dict(verdict, format=kv_settings.format,
+                                 start=kv_settings.start if effective_fmt and not effective_fmt.exact
+                                 and kv_settings.start <= context else None)
+        for row in kv["projection"]:
+            measured = verdict.get("decode", {}).get(str(row["tokens"]))
+            if measured and row["tokens"] >= kv_settings.start:
+                row["decode"] = dict(kind="measured", tok_s=measured["compressed"],
+                                     basis="Paired local cache comparison")
     fit["tight"] = fit["status"] == "fits" and required > .85 * budget
     fit["summary"] = _fit_summary(fit, kv["projection"], context, threshold)
+    for step in kv["policy"].get("steps") or []:
+        if step["kind"] == "compress" and step["tokens"] <= context:
+            fit["summary"] += (f" · cache compresses from {step['tokens']:,} tokens"
+                               if step["tokens"] > 1 else " · compressed KV cache")
+            break
+    effective_backend = backend
+    if remote:
+        engine_name = ("vLLM" if remote_vllm else
+                       "llama.cpp" if backend in kv_formats.GGUF else "Transformers")
+        effective_backend = f"{engine_name} on {remote_label}"
     performance = _performance(model, traffic_weights, backend, precision, context, kv_settings, source_tokens,
                                request, remote)
     return dict(repo=repo, backend=backend, precision=precision, name=Path(path).name if saved else short_name(
                 repo, {"scheme": precision} if precision != "keep" else model.get("quantized")),
                 context=context, max_context=ceiling, memory_safe_context=safe_context,
-                requested=request, effective=dict(backend=backend, precision=precision, context=context, kv=kv),
+                requested=request, effective=dict(backend=effective_backend, precision="fp8" if effective_fp8_weights else precision, context=context, kv=kv,
+                                                  engine="vllm" if remote_vllm else ("llama.cpp" if backend in kv_formats.GGUF else "transformers" if remote else backend)),
                 weights=weights, precisions=catalogue,
                 saved_copies=list(copies.values()), kv=kv, runtime=dict(bytes=runtime, basis="Prefill activations and 128 MiB scratch estimate"),
                 memory=memory, required_bytes=required, fit=fit,

@@ -145,6 +145,17 @@ def run(spec: dict, out: str | Path, log=print) -> dict:
     from .api import _local   # library entries and cached Hub snapshots go to MergeKit as folders: no network needed
     def here(ref):
         p = _local(ref) if isinstance(ref, str) and ref else None
+        if p is not None:
+            c = p / "config.json"
+            if c.is_file():
+                try:
+                    cfg_raw = json.loads(c.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"{p}: config.json cannot be read ({exc})") from None
+                arch = cfg_raw.get("architectures")
+                if not isinstance(arch, list) or len(arch) != 1:
+                    raise ValueError(f"{p}: MergeKit needs exactly one architecture in config.json "
+                                     f"(`architectures: [\"...ForCausalLM\"]`); found {arch!r}")
         return str(p) if p else ref
     run_cfg = json.loads(json.dumps(cfg))
     for m in run_cfg.get("models", []):

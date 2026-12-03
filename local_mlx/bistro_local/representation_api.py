@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import numpy as np
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
 
@@ -27,17 +26,15 @@ def mount(app, body_of):
         def run():
             with S.LOCK:
                 values = ENGINE.embed(body["model"], inputs, body.get("backend", "auto"),
-                                      max_length=int(body.get("max_length", 512)), pooling=body.get("pooling", "auto"))
-                tokens = sum(min(int(body.get("max_length", 512)), len(ENGINE.current.tokenizer.encode(v)))
-                             for v in inputs if isinstance(v, str))
+                                      batch_size=int(body.get("batch_size", 8)),
+                                      max_length=int(body.get("max_length", 512)), pooling=body.get("pooling", "auto"),
+                                      dimensions=int(body["dimensions"]) if body.get("dimensions") not in (None, "") else None)
+                tokens = ENGINE.last.get("prompt_tokens")
+                if tokens is None:
+                    tokens = sum(min(int(body.get("max_length", 512)), len(ENGINE.current.tokenizer.encode(v)))
+                                 for v in inputs if isinstance(v, str))
                 return values, tokens
         values, tokens = await run_in_threadpool(run)
-        if body.get("dimensions") is not None:
-            dim = int(body["dimensions"])
-            if not 0 < dim <= values.shape[1]:
-                raise S.ApiError(400, "dimensions must lie within the model's embedding width")
-            values = values[:, :dim]
-            values /= np.maximum(np.linalg.norm(values, axis=1, keepdims=True), 1e-12)
         return {"object": "list", "model": body["model"], "data": [
             {"object": "embedding", "index": i, "embedding": v.tolist() if encoding == "float" else
              base64.b64encode(v.astype("<f4").tobytes()).decode()} for i, v in enumerate(values)],
@@ -71,4 +68,12 @@ def mount(app, body_of):
         from .decisions import predict
         body = await body_of(request)
         return await run_in_threadpool(predict, body["model"], body.get("state"), body["questions"],
-                                       body.get("backend", "auto"), body.get("media"))
+                                       body.get("backend", "auto"), body.get("media"),
+                                       int(body.get("samples", 1)), body.get("calibration_rows"))
+
+    @app.post("/v1/bistro/decisions/calibrate")
+    async def decision_calibration(request: Request):
+        from .decisions import calibrate_remote
+        body = await body_of(request)
+        return await run_in_threadpool(calibrate_remote, body["model"], body.get("rows") or [],
+                                       int(body.get("samples", 1)), int(body.get("max_rows", 32)))

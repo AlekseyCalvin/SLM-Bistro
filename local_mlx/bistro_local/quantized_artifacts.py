@@ -160,7 +160,12 @@ def mlx_save(model, config, tokenizer, source, repo, scheme, *, revision="", out
     quant = {name: {"bits": mod.bits, "group_size": mod.group_size, "mode": getattr(mod, "mode", "affine")}
              for name, mod in model.named_modules() if hasattr(mod, "bits") and hasattr(mod, "group_size")}
     if quant:
-        cfg["quantization"] = {**next(iter(quant.values())), **quant}
+        # GPTQ, AWQ and DWQ write a per-layer plan into the config (fallback widths for the layers they left alone);
+        # keep its defaults and let the modules correct the entries they own.
+        existing = cfg.get("quantization") if isinstance(cfg.get("quantization"), dict) else {}
+        defaults = ({k: v for k, v in existing.items() if k in ("bits", "group_size", "mode")}
+                    or next(iter(quant.values())))
+        cfg["quantization"] = {**defaults, **existing, **quant}
         cfg["quantization_config"] = cfg["quantization"]
     elif scheme not in FLOATS:
         return None

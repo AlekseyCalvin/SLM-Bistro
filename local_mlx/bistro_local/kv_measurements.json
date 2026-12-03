@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "rows": [
+    {
+      "repo": "mlx-community/Qwen3-1.7B-4bit",
+      "revision": "main",
+      "backend": "mlx",
+      "machine": "Apple M3 \u00b7 16 GB",
+      "runtime": "0.32.4",
+      "precision": "keep",
+      "boundary_layers": 2,
+      "format": "fused_k8v4_v2",
+      "source": "measured",
+      "decode": {
+        "4096": {
+          "exact": 41.097649313298504,
+          "compressed": 39.11107112452981,
+          "kl_mean": 0.006191938649863005,
+          "kl_row": 0.03266741335391998,
+          "rows": 21,
+          "top1": 0.9523809552192688,
+          "exact_bytes": 499122176,
+          "compressed_bytes": 322961408
+        },
+        "8192": {
+          "exact": 21.732614408589175,
+          "compressed": 19.530487045036,
+          "kl_mean": 0.011865013279020786,
+          "kl_row": 0.08334794640541077,
+          "rows": 21,
+          "top1": 0.9047619104385376,
+          "exact_bytes": 968884224,
+          "compressed_bytes": 566231040
+        }
+      },
+      "tested_revision": "3b1b1768f8f8cf8351c712464f906e86c2b8269e",
+      "start": 0,
+      "date": "2026-11-30"
+    },
+    {
+      "repo": "mlx-community/Qwen3-0.6B-4bit",
+      "revision": "main",
+      "backend": "mlx",
+      "machine": "Apple M3 \u00b7 16 GB",
+      "runtime": "0.32.4",
+      "precision": "keep",
+      "boundary_layers": 2,
+      "format": "fused_k8v4_v2",
+      "source": "measured",
+      "decode": {
+        "4096": {
+          "exact": 43.34038741939358,
+          "compressed": 37.703954232967824,
+          "kl_mean": 0.0029530120082199574,
+          "kl_row": 0.011429370380938053,
+          "rows": 21,
+          "top1": 1.0,
+          "exact_bytes": 499122176,
+          "compressed_bytes": 300941312
+        },
+        "8192": {
+          "exact": 47.63256366509361,
+          "compressed": 49.21007766818672,
+          "kl_mean": 0.0026510327588766813,
+          "kl_row": 0.007629450410604477,
+          "rows": 21,
+          "top1": 0.9047619104385376,
+          "exact_bytes": 968884224,
+          "compressed_bytes": 566231040
+        }
+      },
+      "tested_revision": "73e3e38d981303bc594367cd910ea6eb48349da8",
+      "start": 4096,
+      "date": "2026-11-30"
+    },
+    {
+      "repo": "alexwengg/LFM3-1.7B-Base-MLX-5bit",
+      "revision": "main",
+      "tested_revision": "fd3af63990e393f8451c85d1d0e05ac412cef960",
+      "backend": "mlx-vlm",
+      "format": "lfm3-kv800",
+      "start": 0,
+      "machine": "Apple M3 \u00b7 16 GB",
+      "runtime": "0.7.11",
+      "precision": "keep",
+      "boundary_layers": 2,
+      "date": "2026-11-30",
+      "source": "measured",
+      "decode": {
+        "1024": {
+          "exact": 26.475892748627416,
+          "compressed": 22.97039772944848,
+          "kl_mean": 0.0832998976111412,
+          "kl_row": 0.1952318549156189,
+          "top1": 0.9047619104385376,
+          "rows": 21,
+          "exact_bytes": 18669568,
+          "compressed_bytes": 8814592
+        },
+        "4096": {
+          "exact": 35.25399081703293,
+          "compressed": 29.868020564097503,
+          "kl_mean": 0.1104821264743805,
+          "kl_row": 0.34642231464385986,
+          "top1": 0.8571428656578064,
+          "rows": 21,
+          "exact_bytes": 56418304,
+          "compressed_bytes": 11272192
+        },
+        "8192": {
+          "exact": 50.90731869810066,
+          "compressed": 36.86851232960684,
+          "kl_mean": 0.12756428122520447,
+          "kl_row": 0.3162713944911957,
+          "top1": 0.761904776096344,
+          "rows": 21,
+          "exact_bytes": 106749952,
+          "compressed_bytes": 14548992
+        }
+      }
+    }
+  ]
+}

@@ -191,6 +191,9 @@ class Client:
                             if item['topic']=='runtime':
                                 from .workspace import receive_runtime
                                 value=receive_runtime(value)
+                            elif item['topic']=='openrouter':
+                                from . import account
+                                account.apply_openrouter_public_state(value)
                             receive(item['topic'],value)
                             continue
                         q=self.requests.get(item.get('id'))

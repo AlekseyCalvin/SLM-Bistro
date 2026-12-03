@@ -163,6 +163,14 @@ def check_mlx_support(repo_id: str, token: str | None) -> dict:
         raise MLXUnsupported("config.json has no model_type")
     from . import mlx_models
     mlx_models.install(cfg)
+    # `mlx_fast` fork: a checkpoint whose model_type is the MTP export of a
+    # trunk family (`qwen3_5_mtp`) loads through a sys.modules alias of the
+    # trunk module; its `mtp.*` tensors are bound by `mlx_fast.mtp.attach`.
+    from . import mlx_fast
+    try:
+        mlx_fast.mtp.install_trunk_shim(cfg)
+    except Exception:
+        pass
     try:
         if not cfg.get("model_file"):
             _get_classes(cfg)
@@ -284,7 +292,8 @@ def _param_count(model, cfg: dict) -> int:
 
 
 MLX_QUANTS = ["mlx q8", "mlx q6", "mlx q5", "mlx q4", "mlx q3", "mlx q2", "mlx mxfp4", "mlx mxfp8", "mlx nvfp4",
-              "mlx mixed_4_6", "mlx mixed_3_6", "mlx mixed_3_4", "mlx mixed_2_6", "mlx dyn6", "mlx dyn4"]
+              "mlx mixed_4_6", "mlx mixed_3_6", "mlx mixed_3_4", "mlx mixed_2_6", "mlx dyn6", "mlx dyn4",
+              "mlx gptq4", "mlx awq4", "mlx dwq4", "mlx turbo4", "mlx turbo3", "mlx turbo2"]
 
 
 def _materialize(model):
@@ -316,11 +325,12 @@ def _eval_bounded(arrays, limit: int = 128 << 20):
         mx.eval(group)
 
 
-def _quantize(model, scheme: str, group: int = 64, tokenizer=None):
+def _quantize(model, scheme: str, group: int = 64, tokenizer=None, config=None):
     """On-load quantization of float weights (skips layers whose input dim does not divide the group). `mixed_a_b`:
     mlx-lm's per-layer recipes after llama.cpp's Q4_K_M (sensitive layers and projections at b bits, the rest at a).
-    `dyn6` / `dyn4`: widths chosen per block from measured KL (`dyn_quant.py`); needs the tokenizer. Returns the
-    dynamic plan's summary, else None."""
+    `dyn6` / `dyn4`: widths chosen per block from measured KL (`dyn_quant.py`); needs the tokenizer. `gptq*`,
+    `awq*`, `dwq*`: calibrated quantizers (`quant_calibrated.py`). `turbo*`: rotated codebook storage, rebuilt as
+    float (`turbo_weight.py`). Returns the plan's summary, else None."""
     from .engine.precision import mlx_format, mlx_part, plan_value
     from .registration import _group
 
@@ -357,6 +367,19 @@ def _quantize(model, scheme: str, group: int = 64, tokenizer=None):
         _materialize(model)
         return dyn_quant.quantize(model, name, tokenizer, report=report, progress=lambda i, n: progress_stage(
             'measure', completed=i, total=n, unit='blocks', detail=f'{scheme}: KL per block at the low width'))
+    if name.startswith("turbo"):
+        from . import turbo_weight
+
+        return turbo_weight.quantize(model, int(name[-1]), report=report)
+    if name.startswith(("gptq", "awq", "dwq")):
+        if tokenizer is None or config is None:
+            raise ValueError(f"`{scheme}` calibrates on text and needs the tokenizer")
+        from . import quant_calibrated
+
+        _materialize(model)
+        model, summary = quant_calibrated.run(model, name, tokenizer, config, report=report)
+        summary["_model"] = model
+        return summary
     if name.startswith("mixed_"):
         from mlx_lm.convert import mixed_quant_predicate_builder
         recipe = mixed_quant_predicate_builder(name, model, group)
@@ -491,9 +514,23 @@ class MLXEngine:
                                             "original_max_position_embeddings": cfg.get("max_position_embeddings", 4096)}
         from .progress import stage
         from . import mlx_compat
+        from . import turbo_weight as TW
         stage("build")
         mlx_compat.install(cfg)
-        model, config = load_model(snap, lazy=True, model_config=model_config, trust_remote_code=True)
+        turbo_stored = TW.is_artifact(snap)
+        if turbo_stored:
+            model, config = TW.load(snap, model_config=model_config)
+        else:
+            model, config = load_model(snap, lazy=True, model_config=model_config, trust_remote_code=True)
+        # opt-in fast forks (verify-shape quantized matmul, packed GQA) plus the
+        # checkpoint MTP head, bound before the weights are materialized
+        from . import mlx_fast
+        mtp_receipt = mlx_fast.install(model, config, snap).get("mtp")
+        if isinstance(mtp_receipt, dict) and mtp_receipt.get("attached"):
+            log_space("SPEC", f"MLX MTP head bound from `{repo_id}`: {mtp_receipt.get('tensors')} tensors"
+                              + (", quantized" if mtp_receipt.get("quantized") else ""))
+        elif isinstance(mtp_receipt, str):
+            log_space("SPEC", f"MLX MTP head not bound: {mtp_receipt}")
         if adapter_path:
             if adapter_path.startswith("mix:"):
                 rows = json.loads(adapter_path.removeprefix("mix:"))
@@ -501,18 +538,34 @@ class MLXEngine:
                 rows = [adapter_path]
             from . import adapters
             model, _ = adapters.attach(model, "mlx", rows, token=(hf_token or "").strip() or None)
-        stored_q = bool(config.get("quantization"))
+        stored_q = bool(config.get("quantization")) or turbo_stored
+        try:
+            stored_scheme = json.loads((Path(snap) / "bistro_complete.json").read_text()).get("scheme", "") if stored_q else ""
+        except (OSError, ValueError, TypeError):
+            stored_scheme = ""
+        if turbo_stored:
+            quant_mode = TW.scheme_of(snap)
+        elif stored_q and stored_scheme:
+            quant_mode = f"stored {stored_scheme}"
+        else:
+            quant_mode = f"stored {config['quantization'].get('mode', 'affine')} {config['quantization'].get('bits')}-bit g{config['quantization'].get('group_size')}" if stored_q else "none"
         dt = {"bfloat16": mx.bfloat16, "float16": mx.float16, "float32": mx.float32}.get(dtype_choice)
         if dt is not None:   # lazy: each block is cast as it is read, never the whole model at once
             model.set_dtype(dt)
-        quant_mode = f"stored {config['quantization'].get('mode', 'affine')} {config['quantization'].get('bits')}-bit g{config['quantization'].get('group_size')}" if stored_q else "none"
         tok = load_tokenizer(snap, tokenizer_config_extra={"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
         hf_tok = getattr(tok, "_tokenizer", tok)
         plan_q = None
         if q != "none" and not stored_q:
-            plan_q = _quantize(model, q, tokenizer=hf_tok)
-            quant_mode = q + (f" ({plan_q['bpw']} bpw, {len(plan_q['raised'])} units at {plan_q['high_bits']}-bit)" if plan_q else "")
-        elif q != "none":
+            plan_q = _quantize(model, q, tokenizer=hf_tok, config=config)
+            if plan_q and plan_q.get("_model") is not None:
+                model = plan_q.pop("_model")
+            if plan_q and "bpw" in plan_q:
+                quant_mode = q + f" ({plan_q['bpw']} bpw"
+                quant_mode += (f", {len(plan_q['raised'])} units at {plan_q['high_bits']}-bit)" if plan_q.get("raised") is not None
+                               else ")")
+            else:
+                quant_mode = q + (f" ({plan_q.get('matrices')} matrices, {plan_q.get('bits')}-bit codes)" if plan_q and plan_q.get("matrices") else "")
+        elif q != "none" and q != stored_scheme:
             quant_mode += f" ({q} ignored: already quantized)"
         if (q != "none" or artifact_precision) and not stored_q and not adapter_path:
             from .quantized_artifacts import mlx_save
@@ -521,12 +574,18 @@ class MLXEngine:
             from .quantized_artifacts import source_stamp
             out = paths.quantized_destination(destination(artifact_source or repo_id, artifact_precision or q,
                                                          artifact_revision or str(source_stamp(snap))))
-            saved = mlx_save(model, config, hf_tok, snap, artifact_source or repo_id, artifact_precision or q, out=out,
-                             revision=artifact_revision, offer_delete=not artifact_source)
+            if (artifact_precision or q).startswith("mlx turbo"):
+                saved = TW.save(model, config, hf_tok, snap, artifact_source or repo_id, artifact_precision or q,
+                                out, revision=artifact_revision, plan=plan_q, offer_delete=not artifact_source)
+            else:
+                saved = mlx_save(model, config, hf_tok, snap, artifact_source or repo_id, artifact_precision or q, out=out,
+                                 revision=artifact_revision, offer_delete=not artifact_source)
             if saved is not None:
                 snap=saved
                 if not artifact_source:
-                    QS.record(repo_id, q, Path(saved), QS.revision_of(source_snap), plan_q if isinstance(plan_q, dict) else None)
+                    plan_meta = ({k: v for k, v in plan_q.items() if k != "turbo"}
+                                 if isinstance(plan_q, dict) else None)
+                    QS.record(repo_id, q, Path(saved), QS.revision_of(source_snap), plan_meta)
                 if fresh and not artifact_source:
                     from . import statefiles as _sf
                     _sf.write(paths.SETTINGS_DIR / "quantization-deletion.json", {"status": "superseded"})
@@ -536,6 +595,9 @@ class MLXEngine:
                         kv=[MS.kv_scheme, MS.kv_bits, MS.kv_group, MS.kv_start, MS.max_kv, MS.kv_compression])
         n_layers = len(_layers(model))
         plan = offload.plan(model, config, MS.prefill_step, MS.kv_bits, MS.resident_blocks, MS.expert_slots, MS.prefetch)
+        if turbo_stored and plan.kind in ("layers", "experts"):
+            raise ValueError("A TurboQuant copy is decoded into RAM and cannot stream from disk; choose an affine "
+                             "format or free memory before loading it.")
         off = None
         if plan.kind == "layers":
             off = offload.Offload(model, "layers")
@@ -978,8 +1040,18 @@ def _lookup(hist: list[int], k: int, max_ngram: int = 3) -> list[int]:
     return []
 
 
+def verify_pick(logp, draft: int, sampler=None):
+    """One target row's accept-or-resample decision for a deterministic draft.
+
+    The draw is from the processed target distribution p. Emitting it only when it equals the draft,
+    and otherwise emitting the draw, is exactly sampling from p: the draft token is never counted twice,
+    and every other token keeps its own probability. Greedy is argmax (temperature 0's plain rule)."""
+    t = int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item())
+    return t, t == int(draft)
+
+
 def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, max_tokens: int,
-                  stop: Callable[[], bool], drafter: Callable | None = None):
+                  stop: Callable[[], bool], drafter: Callable | None = None, stats_out: dict | None = None):
     """Yield (token, came_from_the_draft) pairs. `drafter(hist, last, k)` proposes tokens (default: prompt lookup).
     Each check feeds [last, d1..dk] in one pass; greedy targets accept the longest agreeing prefix, sampled targets
     accept a draft token d with probability p(d) and otherwise resample from p with d removed (accept-or-resample for
@@ -1001,10 +1073,18 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
     hist = list(prompt)
     y = hist[-1]
     produced = 0
+    rounds = drafted = accepted_total = 0
+    if stats_out is not None:
+        stats_out.update(rounds=0, drafted=0, accepted=0, acceptance=0.0)
     while produced < max_tokens and not stop():
         draft = propose(hist, y, k)
         if packed_cap is not None and len(draft) >= packed_cap:
             draft = draft[: packed_cap - 1]
+        rounds += 1
+        drafted += len(draft)
+        if stats_out is not None:
+            stats_out.update(rounds=rounds, drafted=drafted,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
         n_fed = 1 + len(draft)
         # n_fed >= 2 uses _update_concat on RotatingKVCache so pre-verify arrays are never mutated in place.
         snaps = snapshot_cache_rollback(cache, copy_slot=False) if draft else None
@@ -1016,11 +1096,16 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             ctx = mx.array(hist + out)
             for pr in processors:
                 lj = pr(ctx, lj)
+            # Match `mlx_lm.generate.generate_step` exactly: plain decoding
+            # subtracts the row logsumexp in the model dtype and its greedy
+            # sampler argmaxes that. A "more precise" fp32 log-softmax would
+            # pick the raw-logit argmax at a near-tie and break token identity
+            # with plain decoding (the spec path's lossless contract).
             logp = lj - mx.logsumexp(lj, axis=-1, keepdims=True)
             if j < len(draft):
                 d = draft[j]
-                t = int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item())
-                if t == d:
+                t, same = verify_pick(logp, d, sampler)
+                if same:
                     out.append(d)
                     accepted += 1
                     continue
@@ -1029,6 +1114,10 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             out.append(int(sampler(logp).item()) if sampler is not None else int(mx.argmax(logp, axis=-1).item()))
         if feedback is not None:
             feedback(len(draft), accepted)
+        accepted_total += accepted
+        if stats_out is not None:
+            stats_out.update(accepted=accepted_total,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
         n_keep = len(out)          # y plus the accepted drafts are now cached; the bonus token is fed next round
         if snaps is not None and n_keep < n_fed:
             rollback_cache(cache, snaps, n_fed, n_keep)
@@ -1037,8 +1126,11 @@ def spec_generate(model, cache, prompt: list[int], k: int, sampler, processors, 
             produced += 1
             yield t, i < accepted
             if produced >= max_tokens or stop():
-                return
+                break
         y = out[-1]
+        if stats_out is not None:
+            stats_out.update(rounds=rounds, drafted=drafted, accepted=accepted_total,
+                             acceptance=(accepted_total / drafted) if drafted else 0.0)
 
 
 def pld_generate(model, cache, prompt: list[int], k: int, sampler, processors, max_tokens: int, stop: Callable[[], bool]):

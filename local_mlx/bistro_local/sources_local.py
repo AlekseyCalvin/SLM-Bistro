@@ -39,14 +39,20 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
     ]),
     ("◉ LOCAL · LONG ANSWERS · KV CACHE · DYNAMIC QUANTIZATION", [
         ("riceharvest/lfm3-kv800 and darioooooo0o/LFM3-1.7B-Base-KV800", "the 800h cache rule for LFM3-1.7B (2-bit K "
-         "pre-RoPE per channel, 1-bit Hadamard V, windowed layers 2 and 18), simulated on MLX in kv800_mlx.py",
+         "pre-RoPE per channel, 1-bit Hadamard V, windowed layers 2 and 18), packed on MLX in kv800_cache.py",
          GH + "riceharvest/lfm3-kv800"),
+        ("darioooooo0o/LFM3-1.7B-Base-KV800", "model card: the author's Arc Pro B70 and Colab T4 figures for the 800h cache",
+         HF + "darioooooo0o/LFM3-1.7B-Base-KV800"),
         ("Zandieh et al. 2025, TurboQuant", "rotated, codebook-quantized KV cache; mlx-vlm's turboquant scheme",
          AX + "2504.19874"),
         ("Liu et al. 2024, KIVI", "keys quantized per channel, values per token; keys need more bits", AX + "2402.02750"),
         ("mlx-lm dynamic_quant", "low/high widths with a measured per-layer sensitivity and a bits-per-weight target; "
          "dyn_quant.py measures output KL per block instead of a gradient alignment",
          GH + "ml-explore/mlx-lm/blob/main/mlx_lm/quant/dynamic_quant.py"),
+        ("VeloxQuant-MLX AgeTieredKV", "position-based precision bands, adapted to resident packed storage",
+         GH + "rajveer43/VeloxQuant-MLX/blob/master/docs-site/docs/algorithms/age-tiered.md"),
+        ("mlx-vlm TurboQuant", "rotated codebook cache and fused MLX decode at 2, 3 and 4 bits",
+         GH + "Blaizzy/mlx-vlm/blob/main/mlx_vlm/turboquant.py"),
         ("Liquid AI, LFM3 on MLX", "mlx-vlm runtime for LFM3, uniform 6-bit g64 builds, temperature 0.1 · top-k 50 · "
          "repetition penalty 1.1", "https://docs.liquid.ai/deployment/on-device/mlx"),
         ("ccore/ThreeJS-3D-Scenes", "Three.js scene requests (validation split) for the threejs_scenes evaluations",
@@ -67,6 +73,9 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          GH + "bghira/universal-metal-flash-attention"),
         ("Philip Turner: Metal Flash Attention", "the Metal kernels Universal Metal Flash Attention builds on",
          GH + "philipturner/metal-flash-attention"),
+        ("PyTorch MPS backend: MPSStream", "the dispatch queue, command-buffer handoff and commit protocol the "
+         "in-stream UMFA encoder follows (no commit off the stream's queue)",
+         GH + "pytorch/pytorch/blob/main/aten/src/ATen/mps/MPSStream.h"),
         ("bledden: triton-msl", "Triton kernels emitted as Metal shaders; RMSNorm, int4 GEMV and decode attention "
          "benchmarked against MPS and MLX; its int4 GEMV (MIT) is the base of kernels/mps_int4.py, the 4-bit weight "
          "format for torch on MPS", GH + "bledden/triton-msl"),
@@ -136,8 +145,22 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          "https://developer.apple.com/documentation/appkit/nsopenpanel"),
         ("jundot/oMLX", "hot / cold KV tiers, write-through with fsync, memory enforcer, idle unload, MoE expert offload",
          GH + "jundot/omlx"),
-        ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts on MLX", AX + "2211.17192"),
+        ("Leviathan, Kalman & Matias 2023", "accept-or-resample for prompt-lookup drafts and loop-0 Dory self-speculation on MLX", AX + "2211.17192"),
+        ("Zhang et al. 2023, Draft & Verify; Elhoushi et al. 2024, LayerSkip", "lossless early-exit / loop-0 self-speculation reusing shared prefix K/V caches (`dory_selfspec.py`)", AX + "2404.16710"),
         ("Saxena 2023, Prompt Lookup Decoding", "n-gram drafts from the context", GH + "apoorvumang/prompt-lookup-decoding"),
+        ("Oliaro et al. 2024, SuffixDecoding (Snowflake Arctic Inference)", "suffix-tree drafts from the prompt and "
+         "earlier replies; the `suffix` rung of Automatic speculation on Compute GPUs", AX + "2411.04975"),
+        ("vLLM, suffix decoding", "speculative_config method `suffix` and its 16-32 token draft ceiling",
+         "https://docs.vllm.ai/en/stable/features/speculative_decoding/suffix"),
+        ("z-lab, Qwen3-8B-DFlash-b16", "DFlash draft and vLLM recipe for Qwen3-8B (15-token blocks) and the authors' "
+         "reported speedups", HF + "z-lab/Qwen3-8B-DFlash-b16"),
+        ("DFlash MLX benchmarks", "published greedy comparisons with MLX-LM on an M5 Max, cited in the Automatic "
+         "speculation note", GH + "bstnxbt/dflash-mlx#benchmarks"),
+        ("MTPLX (Apache-2.0) · Powered by MTPLX", "verify-shape affine matmul, packed GQA attention, fused add+RMSNorm, "
+         "checkpoint MTP drafting and device draft chains ported to `mx.fast.metal_kernel` (`bistro_local/mlx_fast/`)",
+         GH + "youssofal/mtplx"),
+        ("DeepSeek-AI 2024, DeepSeek-V3 Technical Report", "the NextN MTP predictor's contract: from the trunk hidden at "
+         "position q and the token at q+1, predict q+2 (`mlx_fast/mtp.py`)", AX + "2412.19437"),
         ("Meister et al. 2023, Locally Typical Sampling", "typical-p as an MLX logits processor", AX + "2202.00666"),
         ("Sanchez et al. 2023, Stay on Topic with Classifier-Free Guidance", "CFG as an MLX logits processor", AX + "2306.17806"),
         ("Hugging Face Hub cache docs", "scan_cache_dir, delete_revisions, shared blob store",
@@ -246,6 +269,18 @@ LOCAL_SOURCES: list[tuple[str, list[tuple[str, str, str]]]] = [
          GH + "openai/openai-python"),
         ("OpenRouter docs, OpenAI-compatible API", "base URL, reasoning and sampling extras (top_k, min_p, "
          "repetition_penalty), /api/v1/key", "https://openrouter.ai/docs/api/reference/overview"),
+        ("OpenRouter API, models and endpoints", "whole-catalog filters, architecture, pricing, limits, provider "
+         "latency/uptime/throughput and ZDR discovery", "https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties"),
+        ("OpenRouter API, embeddings", "embedding model list, batched text input, dimensions and returned usage",
+         "https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request"),
+        ("OpenRouter API, generation receipts", "generation id lookup, provider, cost, latency, token and cache accounting",
+         "https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation"),
+        ("OpenRouter docs, provider selection and model fallbacks", "provider order/fallbacks, ZDR/data collection, "
+         "price/latency/throughput sorting and fallback model lists", "https://openrouter.ai/docs/guides/routing/provider-selection"),
+        ("OpenRouter docs, multimodal chat", "image/audio input parts and chat-style image output",
+         "https://openrouter.ai/docs/guides/overview/multimodal/image-understanding"),
+        ("OpenRouter docs, structured outputs and logprobs", "strict JSON Schema and per-token candidate logprobs; "
+         "missing candidate paths are not assigned zero probability", "https://openrouter.ai/docs/guides/features/structured-outputs"),
     ]),
     ("◉ LOCAL · SIGN-IN & DESKTOP APP", [
         ("Apple Technical Note TN2206: macOS Code Signing In Depth", "immutable sealed resources and scripts in "
@@ -467,6 +502,8 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
     ("◉ ATHANOR · MERGE & WSP", [
         ("Goddard et al. 2024 · MergeKit", "merge methods, their parameters and per-layer gradients; run on local folders",
          AX + "2403.13257"),
+        ("arcee-ai/mergekit", "the method registry, per-method parameter contracts and MergeOptions used by ATHANOR",
+         "https://github.com/arcee-ai/mergekit"),
         ("Mysore · webWeightSpace", "the rule language (selectors, mix, scale, zero, noise, skip, zero-heads, steer, inject), "
          "steer as a rank-one edit of mlp.down_proj, inject as value-bias least squares", GH + "vishalmysore/webWeightSpace"),
         ("Singh et al. · interpretable weight-space programming (iWSP)", "an agent writes weights, scores them and revises; "
@@ -585,6 +622,55 @@ LOCAL_SOURCES += [("◉ LOCAL · HOVER DOCUMENTATION", [
          GH + "pytorch/helion"),
         ("PyTorch 2 · torch.compile / Inductor & StaticCache", "compiled decode graphs (`mode='default'`, `StaticCache`) vs CUDAGraph tree mutation constraints",
          "https://pytorch.org/docs/stable/torch.compiler.html"),
+        ("DFlash MLX · bstnxbt", "MLX draft registry, block diffuser, target feature capture and GDN tape replay",
+         GH + "bstnxbt/dflash-mlx"),
+        ("MLX 0.32.4 Metal quantized matmul", "Vector and matrix dispatch for DFlash target projections",
+         GH + "ml-explore/mlx/blob/v0.32.4/mlx/backend/metal/quantized.cpp"),
+        ("MLX 0.32.4 Metal SDPA", "Vector and full attention dispatch for DFlash target verification",
+         GH + "ml-explore/mlx/blob/v0.32.4/mlx/backend/metal/scaled_dot_product_attention.cpp"),
+        ("Chen et al. · DFlash", "block diffusion for speculative decoding with parallel proposals",
+         "https://arxiv.org/abs/2602.06036"),
         ("DFlash / DFlash2 · Block Diffusion Speculative Drafting", "block-parallel target-hidden speculative drafting (`Qwen3-1.7B-DFlash2` and `Qwen3.5-0.8B-DSpark`) across CUDA arms",
          HF + "rasyosef/Qwen3-1.7B-DFlash2"),
+        ("NeuroBrix: triton-ext (nbx/apple)", "AppleGPU Triton backend (`nbx_triton_apple` wheel and `metal_torch.mm` MPS stream bridge)",
+         GH + "NeuroBrix/triton-ext"),
+        ("Unsloth AI", "optional fast CUDA LoRA and 4-bit fine-tuning backend integrated in ATELIER (`cuda_train_backend='unsloth'`)",
+         GH + "unslothai/unsloth"),
+        ("bitsandbytes", "CUDA 4-bit NF4 double quantization, 8-bit matrix multiplication, and paged 8-bit AdamW for QLoRA",
+         GH + "bitsandbytes-foundation/bitsandbytes"),
+        ("Flash Linear Attention (fla-org/flash-linear-attention)", "Triton Gated DeltaNet recurrence and fused gated RMSNorm kernels (`kernels-community/fla`)",
+         GH + "fla-org/flash-linear-attention"),
     ])]
+
+LOCAL_SOURCES.append(("◉ LOCAL · ATHANOR · PRUNING WITH HEALING", [
+    ("Gromov et al. 2024, The Unreasonable Ineffectiveness of the Deeper Layers",
+     "layer pruning by the angular distance d(x(ℓ), x(ℓ+n)) on the final token, the run of n layers minimizing it, the "
+     "simple remove-the-deepest heuristic, and QLoRA healing (rank 64, α = rank, dropout 0.05, FFN-only, C4, batch 16, "
+     "5000 steps, cosine, warm-up 100, peak LR 3e-4); MMLU flat until 40–50% removed (Llama-2), 35% (Mistral-7B), 25% "
+     "(Phi-2), 20% (Qwen)",
+     AX + "2403.17887"),
+    ("Men et al. 2024, ShortGPT", "Block Influence — 1 − mean cosine between a block's input and output — scores each "
+     "block's redundancy on calibration text; the lowest-influence blocks are removed",
+     AX + "2403.03853"),
+    ("Sun et al. 2023, Wanda", "pruning by |W|·‖X‖₂ per output row with no weight update; 128 calibration sequences of "
+     "2048 C4 tokens; 50% unstructured and 2:4 patterns; LLaMA-2-7B WikiText-2: 5.12 → 6.42 at 50% unstructured, 11.02 at 2:4",
+     AX + "2306.11695"),
+    ("locuslab/wanda", "the reference implementation whose masks, calibration protocol and 2:4 grouping the app follows",
+     GH + "locuslab/wanda"),
+    ("Lasby et al. 2025, REAP the Experts", "router-weighted expert activation pruning: each expert scored by its router "
+     "gate value times the input activation norm, dropped uniformly across layers; near-lossless at 20% on Qwen3-Coder, "
+     "at 50% on Qwen3-Coder-480B and Kimi-K2",
+     AX + "2510.13999"),
+    ("cerebras/Qwen3-Coder-REAP-25B-A3B", "the published REAP checkpoint (128 → 103 experts) whose reindexing, router "
+     "rewrite and config conventions the surgery follows",
+     HF + "cerebras/Qwen3-Coder-REAP-25B-A3B"),
+    ("Frantar & Alistarh 2023, SparseGPT", "one-shot second-order reconstruction pruning (open: listed as a stretch "
+     "target in the round brief)",
+     AX + "2301.00774"),
+    ("Ma et al. 2023, LLM-Pruner; Ashkboos et al. 2024, SliceGPT; An et al. 2024, FLAP",
+     "width / structured pruning with LoRA recovery, PCA rotation and fluctuation-based scoring (open: stretch targets)",
+     AX + "2305.11627"),
+    ("Muralidharan et al. 2024, Minitron", "width- and depth-pruning healed by distilling from the unpruned original "
+     "(open: offered where the original fits beside the student, or on Colab)",
+     AX + "2407.14679"),
+]))

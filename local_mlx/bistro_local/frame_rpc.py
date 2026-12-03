@@ -69,8 +69,9 @@ def _status() -> dict:
         from .engine.state import read as engine_state   # Sol, engine/state.py
         st = engine_state()
         if st.get("loaded") and st.get("repo"):
-            prec, name = str(st.get("precision") or ""), st.get("name") or ""
-            label = _DTYPE.get(prec) or ("" if prec in ("", "none", "keep", "auto") else prec)
+            quant, prec, name = str(st.get("quantization") or ""), str(st.get("precision") or ""), st.get("name") or ""
+            q_clean = quant.removeprefix("auto_") if quant not in ("", "none", "keep", "auto") else ""
+            label = q_clean or _DTYPE.get(prec) or ("" if prec in ("", "none", "keep", "auto") else prec)
             if label and label.lower() in name.lower():   # a quantized load carries its scheme in the name (short_name)
                 label = ""
             runtime = (st.get('remote') or {}).get('label') or st.get('backend') or ''

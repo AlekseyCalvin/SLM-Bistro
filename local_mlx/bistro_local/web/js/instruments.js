@@ -211,10 +211,16 @@ export function loadPanel(host) {
       q('.ld-title').textContent = p.title || ''; q('.ld-sub').textContent = p.source || '';
       q('.ld-time').textContent = p.elapsed != null ? `${p.elapsed.toFixed(p.elapsed < 10 ? 1 : 0)} s` : '';
       const st = p.stages || [], run = st.find(s => s.state === 'run'), failed = !!p.error || st.some(s => s.state === 'fail');
-      const known = st.length && st.every(s => s.state !== 'run' || s.frac != null);
-      const done = st.reduce((a, s) => a + (s.state === 'done' ? 1 : s.state === 'run' ? s.frac ?? 0 : 0), 0);
-      hx.set({ state: failed ? 'fail' : st.length && st.every(s => s.state === 'done') ? 'done' : run ? 'run' : 'idle', frac: failed || known ? done / Math.max(1, st.length) : null });
-      q('.ld-stages').innerHTML = st.map(s => `<li data-s="${esc(s.state)}"><span>${esc(s.label)}</span>${s.detail ? `<small>${esc(s.detail)}</small>` : ''}</li>`).join('');
+      const done = st.length > 0 && st.every(s => s.state === 'done');
+      hx.set({ state: failed ? 'fail' : done ? 'done' : run ? 'run' : 'idle', frac: done ? 1 : run?.frac ?? null });
+      q('.ld-stages').innerHTML = st.map(s => {
+        const duration = s.duration;
+        const elapsed = duration < .1 ? `${Math.round(duration * 1000)} ms` : `${duration?.toFixed(duration < 10 ? 1 : 0)} s`;
+        const time = Number.isFinite(duration) ? `<span class="ld-stage-time">${elapsed}</span>` : '';
+        const count = s.state === 'run' && s.frac != null
+          ? `<progress class="ld-stage-progress" max="1" value="${s.frac}" aria-label="${esc(s.label)}"></progress>` : '';
+        return `<li data-s="${esc(s.state)}"><span class="ld-stage-name"><span>${esc(s.label)}</span>${time}</span>${s.detail ? `<small>${esc(s.detail)}</small>` : ''}${count}</li>`;
+      }).join('');
       const err = q('.ld-err'); err.hidden = !p.error;
       err.innerHTML = p.error ? esc(p.error) + (p.fix ? `<b>${esc(p.fix)}</b>` : '') : '';
     },

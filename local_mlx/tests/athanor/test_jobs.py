@@ -18,8 +18,11 @@ class JobTests(unittest.TestCase):
         self.stack=[]
         for ctx in [patch.object(jobs,'ROOT',self.root/'work/athanor'),patch.object(paths,'folder',lambda kind:self.root/kind),
                     patch.object(paths,'SETTINGS_DIR',self.root/'settings'),
+                    # The jobs are the subject of this test, so they must not queue behind another session's model.
+                    # BISTRO_P1_GPU_LOCK_HELD tells the training lease the test already owns the accelerator.
                     patch.dict(os.environ,{'BISTRO_SETTINGS_DIR':str(self.root/'settings'),'BISTRO_LOCAL_ROOT':str(self.root),
-                                           'BISTRO_WORK_DIR':str(self.root/'work'),'BISTRO_ATHANOR_DEVICE':'cpu'})]:
+                                           'BISTRO_WORK_DIR':str(self.root/'work'),'BISTRO_ATHANOR_DEVICE':'cpu',
+                                           'BISTRO_P1_GPU_LOCK_HELD':'1'})]:
             ctx.start();self.stack.append(ctx)
         fixture(self.root/'base')
     def tearDown(self):
@@ -55,6 +58,12 @@ class JobTests(unittest.TestCase):
     def test_bad_spec_no_launch(self):
         for delta in [{'name':''},{'base':''},{'program':'* scale nan'},{'rounds':31},{'goal_prompts':'x'}, {'max_new_tokens':True}]:
             with self.subTest(delta=delta),self.assertRaises(ValueError):jobs.start({**self.spec(),**delta})
+    def test_merge_options_validated_before_launch(self):
+        ok = {'kind': 'merge', 'name': 'm', 'merge': {'method': 'linear', 'device': 'cpu', 'seed': 7, 'allow_crimes': False}}
+        jobs.validate(ok)
+        for delta in [{'device': 'tpu'}, {'seed': 'x'}, {'seed': 1.5}, {'allow_crimes': 'yes'}]:
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                jobs.validate({**ok, 'merge': {**ok['merge'], **delta}})
     def test_loaded_inference_model_refused(self):
         with patch('bistro_local.workspace.runtime_state', return_value={'status':'loaded'}):
             with self.assertRaisesRegex(ValueError,'Unload'): jobs.start(self.spec())

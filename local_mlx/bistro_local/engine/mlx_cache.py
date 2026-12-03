@@ -306,6 +306,9 @@ def build(model, caches, settings):
 
     register_cache_type()
     selected = kv_formats.get(settings["format"]) or kv_formats.FULL
+    if selected.codec == "kv800":
+        from ..kv800_cache import build as build_kv800
+        return build_kv800(model, caches)
     trim_sliding = paths.settings().get("kv_trim_sliding", True)
     n = settings.get("boundary_layers") or 0
     attention = ("KVCache", "RotatingKVCache", "ConcatenateKVCache", "CacheList")
@@ -324,6 +327,9 @@ def build(model, caches, settings):
             # cache: it keeps its own type, which the model's masks and updates depend on.
             return original
         fmt = kv_formats.FULL if i in protect else selected
+        if fmt.codec in ("turbo-fused", "age") and (
+                getattr(original, "max_size", 0) or settings["window"]):
+            fmt = kv_formats.FULL
         if fmt.codec == "full" and type(original).__name__ == "RotatingKVCache" and not trim_sliding:
             return original
         if not fmt.make_cache:

@@ -143,6 +143,9 @@ def info(server: str) -> dict:
                                 "fit": "--fit-target" in h, "cache_reuse": "--cache-reuse" in h,
                                 "cache_ram": "--cache-ram" in h, "slot_save": "--slot-save-path" in h,
                                 "mtp": "--spec-type" in h and "draft-mtp" in h,
+                                "ngram": "--spec-type" in h and "ngram-simple" in h and "--spec-ngram-simple-size-n" in h,
+                                "spec_n_max": "--spec-draft-n-max" in h,
+                                "draft_p_min": "--spec-draft-p-min" in h,
                                 "no_shift": "--no-context-shift" in h, "device": "--device <" in h,
                                 "lora_pairs": "FNAME:SCALE" in h}}
     return _INFO[key]
@@ -297,6 +300,7 @@ class LocalLlamaServer(L.LlamaServer):
     def __init__(self):
         super().__init__()
         self.build, self.where, self.gpu, self.mem_note = 0, "", False, ""
+        self.specular = ""
 
     def args(self, bins, path, rope_mode, rope_factor, draft_repo, spec_tokens, token):
         from . import headroom
@@ -354,7 +358,17 @@ class LocalLlamaServer(L.LlamaServer):
         else:
             self.slot_root = None
         if fl["mtp"] and KV_OPTIONS.get("mtp"):
-            a += ["--spec-type", "draft-mtp", "--draft-max", str(KV_OPTIONS["mtp"])]
+            a += ["--spec-type", "draft-mtp"]
+            a += ["--spec-draft-n-max", str(int(KV_OPTIONS["mtp"]))] if fl.get("spec_n_max") else ["--draft-max", str(int(KV_OPTIONS["mtp"]))]
+            self.specular = f"MTP k≤{int(KV_OPTIONS['mtp'])}"
+        elif fl.get("ngram") and KV_OPTIONS.get("ngram"):
+            # the build's own n-gram sizes (lookup 12, draft 48) measured 3.1x on a repetitive prompt;
+            # narrowing the draft length below the default disabled drafting entirely, so the page's
+            # draft-token dial is not applied here.
+            a += ["--spec-type", KV_OPTIONS["ngram"]]
+            self.specular = "n-gram"
+        else:
+            self.specular = ""
 
         if LORAS and fl.get("lora_pairs"):   # newer builds: one flag, FNAME:SCALE pairs joined by commas
             a += ["--lora-scaled", ",".join(f"{lora}:{float(scale)}" for lora, scale in LORAS)]
@@ -411,9 +425,10 @@ class LocalLlamaServer(L.LlamaServer):
         if not self.running:
             return "llama.cpp: no model loaded"
         d = f" · draft {self.draft}" if self.draft else ""
+        sp = f" · spec {self.specular}" if getattr(self, "specular", "") else ""
         where = ("Metal" if METAL else "CUDA" if KV_OPTIONS.get("device") == "cuda" else "GPU") if self.gpu else f"CPU {L.CPU_THREADS} threads"
         return (f"{self.repo} [llama.cpp b{self.build} · {where} · {self.where}] · {self.source} · {self.describe()}"
-                f" · server {self.footprint_gb():.2f}G{d}")
+                f" · server {self.footprint_gb():.2f}G{d}{sp}")
 
     def describe(self) -> str:
         """The served file's type and the cache types the server runs with (`LSET.describe()` names the conversion
@@ -468,6 +483,12 @@ def current() -> LlamaBundle | None:
 
 def load(repo: str, quant_choice: str, gguf_file: str, rope_mode: str, rope_factor: float, token: str | None) -> LlamaBundle:
     t0 = time.perf_counter()
+    # An explicit GGUF type from the deck is the type to convert to; setting it here also keeps gguf_type() from
+    # mapping it through the generic on-load names.
+    q = (quant_choice or "").upper()
+    from .quant_formats import GGUF_BPW
+    if not gguf_file and not os.path.isfile(repo) and q in GGUF_BPW:
+        L.LSET.gguf_quant = q
     LLAMA.load(repo, quant_choice, gguf_file, rope_mode, rope_factor, (token or "").strip() or None)
     b = CURRENT["b"]
     if b is None or b.key != LLAMA.key:
@@ -628,6 +649,21 @@ def stream(b: LlamaBundle, kw: dict):
     LAST.clear()
     LAST.update(repo=b.repo_id, line=line)
     log_space("GEN", f"{line} on `{b.repo_id}` [llama.cpp b{LLAMA.build}]")
+    if timings:
+        from .engine import spec_auto
+        spec = getattr(b, "_engine_speculation", {}) or {}
+        revision = str((getattr(b, "_engine_spec", {}) or {}).get("revision") or "")
+        tps = float(timings.get("predicted_per_second") or 0)
+        produced = int(timings.get("predicted_n") or 0)
+        drafted = int(timings.get("draft_n") or 0)
+        accepted = int(timings.get("draft_n_accepted") or 0)
+        if str(spec.get("mode") or "off") == "off":
+            spec_auto.observe_plain("llama.cpp", b.repo_id, revision, tok_s=tps, tokens=produced)
+        else:
+            change = spec_auto.observe("llama.cpp", b.repo_id, revision, spec, tok_s=tps, tokens=produced,
+                                       drafted=drafted, accepted=accepted)
+            if change.get("changed"):
+                line += f" · automatic → {change.get('mode')}"
     final_raw = raw_history + [{"role": "assistant", "content": shown()}]
     yield rebuild_display_history(final_raw, show), final_raw, b.summary(), tele(b.repo_id, line)
 

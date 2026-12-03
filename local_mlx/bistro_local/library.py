@@ -35,6 +35,10 @@ def inference_request(spec):
         _CONTEXT.spec = previous
 
 
+def using_inference_request():
+    return getattr(_CONTEXT, "spec", None) is not None
+
+
 def _remove_tree(p):
     # On exFAT unlinking a file can also remove its AppleDouble twin. scandir may have yielded both.
     def error(fn, path, exc):
@@ -360,7 +364,7 @@ class Lease:
             total = sum(self.manifest.values())
             for name, size in self.manifest.items():
                 P.stage("download", file=name, file_completed=0, file_total=size, completed=completed,
-                        total=total, unit="bytes", detail=name)
+                        total=total, unit="bytes", detail=name, speed_bps=None)
                 hf_hub_download(self.repo, name, repo_type="dataset" if self.kind == "dataset" else "model",
                                 revision=info.sha, token=self.token, local_dir=self.stage,
                                 tqdm_class=P.file_download_tqdm(name, size, completed, total))
@@ -679,7 +683,9 @@ def wrap_loader(fn, *, facade=False, repo_arg='repo'):
         request = getattr(_CONTEXT, "spec", None) if facade and not depth else None
         lease = Lease(raw,token=values.get('hf_token') or values.get('token'),gguf_file=values.get('gguf_file',''),
                       revision=request.revision or None if request else None)
-        if not depth:P.start('Load model',model=raw,phase='Resolve',runtime=values.get('load_mode',''))
+        managed = P.managed_load()
+        if not depth and not managed:
+            P.start('Load model', model=raw, phase='Resolve', runtime=values.get('load_mode', ''))
         _CONTEXT.depth = depth+1
         try:
             if request:
@@ -696,13 +702,13 @@ def wrap_loader(fn, *, facade=False, repo_arg='repo'):
             lease.success(bundle)
             from .workspace import publish_runtime
             publish_runtime(bundle,model=raw)
-            if not depth:
-                P.stage('ready',detail=raw)
-                P.update(status='done')
+            if not depth and not managed:
+                P.ready(raw)
             return bundle
         except BaseException as exc:
             lease.fail()
-            P.failure(exc)
+            if not managed:
+                P.failure(exc)
             raise
         finally:
             _CONTEXT.depth = depth
@@ -792,8 +798,8 @@ def _load_inference(fn, bound, lease, request):
     else:
         lease.success(bundle)
     publish_runtime(bundle, model=lease.repo)
-    P.stage("ready", detail=lease.repo)
-    P.update(status="done")
+    if not P.managed_load():
+        P.ready(lease.repo)
     return bundle
 
 
@@ -872,6 +878,9 @@ class TrainingInputs:
                          ('template_repo','tokenizer'),('data','dataset')):
             raw = str(self.spec.get(key) or '')
             if not raw or Path(raw).expanduser().exists() or ':' in raw:continue
+            # Streamed Hub data is read by the trainer over the network; nothing is staged, so no lease and no
+            # space check against the whole dataset's manifest (C4 would want terabytes).
+            if key == 'data' and self.spec.get('streaming'):continue
             # Template donors need their tokenizer, not their weights.
             patterns = ['*.json','*.jinja','*.model','*.txt','*.tiktoken','*.py'] if key=='template_repo' else None
             lease = Lease(raw,kind=kind,token=os.environ.get('HF_TOKEN'),allow_patterns=patterns)

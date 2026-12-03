@@ -35,28 +35,62 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
     from .. import serve
 
     stop = _TurnStop(cancel)
-    from .remote_runtime import RemoteBundle
+    from .remote_runtime import RemoteBundle, inline_local_media
 
     with serve.LOCK:
         bundle = _bundle()
         if isinstance(bundle, RemoteBundle):
             try:
                 for event, value in bundle.transport.request("generate",
-                        dict(messages=messages, tools=tools or [], settings=asdict(settings)), stop):
-                    if event == "stats" and (measurement := (value.get("runtime") or {}).get("compile_measurement")):
-                        from . import state
+                        dict(messages=inline_local_media(messages), tools=tools or [], settings=asdict(settings)), stop):
+                    if event == "stats":
+                        if measurement := (value.get("runtime") or {}).get("compile_measurement"):
+                            from . import state
 
-                        bundle.receipt["execution"]["compile_measurement"] = measurement
-                        state.write(bundle.receipt)
+                            bundle.receipt["execution"]["compile_measurement"] = measurement
+                            state.write(bundle.receipt)
+                        if (bundle.receipt.get("remote") or {}).get("backend") == "vllm-cuda":
+                            from . import spec_auto, state
+
+                            spec_info = value.get("speculative") or {}
+                            exec_spec = dict((bundle.receipt.get("execution") or {}).get("speculative") or {})
+                            rev = str((bundle.receipt.get("spec") or {}).get("revision") or "")
+                            gpu_dev = str((bundle.receipt.get("remote") or {}).get("device") or bundle.runtime or "")
+                            obs = spec_auto.observe_remote(
+                                bundle.repo_id, rev, gpu_dev, exec_spec,
+                                tok_s=float(value.get("tps") or 0.0),
+                                tokens=int(value.get("completion_tokens") or 0),
+                                prompt_tokens=int(value.get("prompt_tokens") or 0),
+                                drafted=int(spec_info.get("drafted") or 0),
+                                accepted=int(spec_info.get("accepted") or 0),
+                                drafts=int(spec_info.get("drafts") or 0),
+                                plain=str(exec_spec.get("mode") or "off").lower() == "off",
+                            )
+                            if obs and obs.get("entry"):
+                                updated_spec = dict(exec_spec)
+                                if obs.get("reason"):
+                                    updated_spec["reason"] = obs["reason"]
+                                if "guard" in obs:
+                                    updated_spec["guard"] = bool(obs["guard"])
+                                if obs.get("changed") and obs.get("rung"):
+                                    updated_spec["rung"] = obs["rung"]
+                                    updated_spec["mode"] = obs.get("mode") or updated_spec.get("mode")
+                                if updated_spec != exec_spec:
+                                    bundle.receipt.setdefault("execution", {})["speculative"] = updated_spec
+                                    bundle.receipt.setdefault("effective", {})["speculative"] = updated_spec
+                                    state.write(bundle.receipt)
                     if event == "done":
                         value = serve.GenOut(**value)
                     if event != "end":
                         yield event, value
             except (OSError, RuntimeError, ValueError):
-                from ..dual import DUAL
-                from . import state
-                DUAL.unload_all()
-                state.write(dict(loaded=False))
+                if bundle.transport.session_stopped():
+                    from ..dual import DUAL
+                    from . import state
+                    bundle.transport.detach(save_caches=False)
+                    if DUAL.remote_inference is bundle:
+                        DUAL.remote_inference = None
+                        state.write(dict(loaded=False))
                 raise
             return
         backend = serve._kind(bundle)
@@ -70,7 +104,7 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
                            template_kwargs=dict(settings.template_kwargs or {}), settings=settings)
         if settings.reasoning in ("on", "off"):
             req.template_kwargs["enable_thinking"] = settings.reasoning == "on"
-        for name in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty",
+        for name in ("temperature", "top_p", "top_k", "min_p", "top_a", "repetition_penalty", "presence_penalty",
                      "frequency_penalty", "seed", "stop", "constraint"):
             value = getattr(settings, name)
             if capability(GenSettings.__dataclass_fields__[name], backend)["mode"] != "unavailable":
@@ -81,7 +115,7 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
         skipped = {f.name: capability(f, backend)["why"] for f in fields(settings)
                    if getattr(settings, f.name) != getattr(baseline, f.name)
                    and capability(f, backend)["mode"] == "unavailable"}
-        if isinstance(settings.reasoning, int):
+        if isinstance(settings.reasoning, int) and backend != "remote":
             skipped["reasoning"] = "This generation route takes no reasoning token budget."
         if settings.sampler_lens and settings.num_beams > 1 and backend == "torch":
             skipped["sampler_lens"] = "Candidate capture requires one decoding path."
@@ -90,7 +124,7 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
         if settings.mirostat_mode and settings.num_beams > 1:
             skipped["mirostat_mode"] = "Mirostat runs on a single decoding path."
             req.settings = replace(settings, mirostat_mode=0)
-        if settings.logit_bias:
+        if settings.logit_bias and capability(GenSettings.__dataclass_fields__["logit_bias"], backend)["mode"] != "unavailable":
             from .samplers import bias_tokens
 
             if backend == "llama.cpp":
@@ -100,13 +134,17 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
                 from ..native import WORKER
                 def encode(text):
                     return WORKER.call("tokenize", {"text": text})
+            elif backend == "remote":
+                def encode(text):
+                    return []   # remote APIs take token ids; text would require the provider's tokenizer
             else:
                 def encode(text):
                     return bundle.tokenizer.encode(text, add_special_tokens=False)
             resolved, rejected = bias_tokens(settings.logit_bias, encode, vocab)
             req.settings = replace(req.settings, logit_bias=resolved)
             if rejected:
-                skipped["logit_bias"] = rejected
+                skipped["logit_bias"] = ("Remote API models accept numeric token ids only."
+                                         if backend == "remote" else rejected)
         if backend == "llama.cpp" and settings.constraint:
             from ..structured import Spec
             constraint = Spec.parse(settings.constraint)
@@ -130,6 +168,11 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
                     elif kind == "done":
                         if cancel is not None and cancel.is_set():
                             value.finish = "cancelled"
+                        provider_skipped = value.runtime_stats.get("unsupported") if value.runtime_stats else None
+                        if provider_skipped:
+                            skipped.update(provider_skipped)
+                            progress.activity("warning", "Some settings do not apply at the selected provider",
+                                              settings=provider_skipped, backend=backend)
                         stats = dict(prompt_tokens=value.prompt_tokens, completion_tokens=value.completion_tokens,
                                      tps=value.tps, ttft=value.ttft, total_s=value.total_s, finish=value.finish,
                                      unavailable=skipped)
@@ -163,6 +206,11 @@ def stream(messages: list[dict], settings: GenSettings, *, tools: list[dict] | N
                         progress.activity("generate", f"{summary} · {value.tps:.1f} tok/s" if count is not None else summary,
                                           backend=backend, done=True, **stats)
                         yield "done", value
+                    elif kind == "tool" and backend == "remote":
+                        # The conversational harness parses the same Hermes call text used by local
+                        # runtimes. The serving API still receives the structured `tool` event directly.
+                        from ..tools import hermes_call_text
+                        yield "text", hermes_call_text(value)
                     elif kind in ("text", "reasoning", "stats"):
                         yield kind, value
         except Exception as exc:

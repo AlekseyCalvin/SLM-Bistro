@@ -52,9 +52,9 @@ export function dial(o) {
   const markEl = h('span', { class: 'dl-mark', hidden: true });
   const neutralEl = h('span', { class: 'dl-zero', hidden: true });
   const extra = h('span', { class: 'dl-extra' });   // further marks: o.marks = [{ value, cls, tip }]
-  const track = h('div', { class: 'dl-track', role: 'slider', tabindex: o.disabled ? -1 : 0, 'aria-label': o.label },
+  const track = h('div', { class: 'dl-track', role: 'slider', tabindex: o.disabled ? -1 : 0, 'aria-label': o.label, 'data-note': o.note },
     h('span', { class: 'dl-rail' }), fill, neutralEl, extra, markEl, thumb);
-  const out = h('span', { class: 'dl-v', tabindex: -1 });
+  const out = h('span', { class: 'dl-v', tabindex: -1, 'data-note': o.note });
   const label = name(o.label, o.note, { tipmd: o.tipmd, ondblclick: () => { if (o.mark != null) commit(o.mark, true); } });
   const el = h('div', { class: 'dl' + (o.disabled ? ' dis' : '') + (o.compact ? ' compact' : '') }, label, track, out);
   if (o.why) el.dataset.why = o.why;
@@ -149,6 +149,8 @@ export function seg(o) {
       const a = { type: 'button', class: 'dl-sb' + (c.sub ? ' two' : '') + (c.mark ? ' marked' : ''), role: 'radio',
         'aria-checked': String(c.value === value), disabled: c.disabled || undefined };
       if (c.note) { a['data-note'] = c.note; if (c.option) a['data-note-option'] = c.option; }
+      if (c.live) a['data-note-live'] = c.live;
+      if (c.note) { a['data-tiph'] = c.full || c.label; a.class += ' has-info'; }
       if (c.tipmd || c.why) { a['data-tipmd'] = c.why ? c.why : c.tipmd; a['data-tiph'] = c.full || c.label; a.class += ' has-info'; }
       const b = h('button', a, h('span', { class: 'dl-sl' }, c.label), c.sub ? h('span', { class: 'dl-ss' }, c.sub) : null,
         c.bar != null ? h('span', { class: 'dl-bar' }, h('i', { style: { width: Math.max(2, Math.min(100, c.bar * 100)).toFixed(1) + '%' } })) : null);
@@ -162,7 +164,7 @@ export function seg(o) {
 
 // a labelled row: name on the left, the control(s) on the right
 export function row(label, note, ...content) {
-  return h('div', { class: 'dl-row' }, typeof label === 'string' ? name(label, note) : label, h('div', { class: 'dl-c' }, ...content));
+  return h('div', { class: 'dl-row', 'data-note': note }, typeof label === 'string' ? name(label, note) : label, h('div', { class: 'dl-c' }, ...content));
 }
 // the same with the control under its name, for a switch too wide to share a line
 export function stack(label, note, ...content) {
@@ -172,7 +174,7 @@ export function stack(label, note, ...content) {
 // an on/off switch with its name; why = the reason it cannot be changed here (shown in the note, never as a caption)
 export function toggle(o) {
   let value = !!o.value;
-  const b = h('button', { type: 'button', class: 'dl-tog', role: 'switch', 'aria-checked': String(value), disabled: o.disabled || undefined, 'aria-label': o.label });
+  const b = h('button', { type: 'button', class: 'dl-tog', role: 'switch', 'aria-checked': String(value), disabled: o.disabled || undefined, 'aria-label': o.label, 'data-note': o.note, 'data-note-live': o.why });
   const label = name(o.label, o.note, { tipmd: o.why || o.tipmd });
   const el = h('div', { class: 'dl-row dl-switch' + (o.disabled ? ' dis' : '') }, label, h('div', { class: 'dl-c' }, b));
   b.onclick = () => { if (o.disabled) return; value = !value; b.setAttribute('aria-checked', String(value)); o.onChange?.(value); };

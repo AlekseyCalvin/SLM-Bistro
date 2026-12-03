@@ -1,0 +1,1 @@
+{"data":[{"model_id":"vendor/chat:free","provider_name":"Vendor Cloud","safety_retention":true},{"model_id":"vendor/embed","provider_name":"Second Cloud","safety_retention":false}]}

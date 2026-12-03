@@ -77,6 +77,7 @@ class ControlLimitTests(TestCase):
                 compute_remote._colab_control(action, **kw)
             except RuntimeError as exc:
                 seen["error"] = str(exc)
+                seen["action"] = getattr(exc, "action", None)
         return seen
 
     def test_assignment_waits_longer_than_other_calls(self):
@@ -96,9 +97,14 @@ class ControlLimitTests(TestCase):
         other = self._call("assignments", json.dumps({"status": None, "reason": None, "kind": "ConnectionError"}), 1)
         self.assertIn("(ConnectionError)", other["error"])
         unavailable = self._call("start-guarded", json.dumps({"status": 503, "reason": None, "kind": "ColabRequestError"}), 1)
-        self.assertEqual(unavailable["error"], "Colab is unavailable for now (HTTP 503). Try again in a few minutes.")
+        self.assertEqual(unavailable["error"], "Colab is unavailable for now (HTTP 503).")
+        self.assertIn("pick another machine", unavailable["action"])
         denied = self._call("assignments", json.dumps({"status": 401, "reason": None, "kind": "ColabRequestError"}), 1)
-        self.assertEqual(denied["error"], "Colab returned HTTP 401. Refresh the account and try again.")
+        self.assertEqual(denied["error"], "Colab returned HTTP 401.")
+        self.assertEqual(denied["action"], "Refresh the Colab account in the pop-up, then retry.")
+        declined = self._call("start-guarded", json.dumps({"status": 412, "reason": "capacity", "kind": "TooManyAssignmentsError"}), 1)
+        self.assertIn("as many machines assigned as Colab allows", declined["error"])
+        self.assertIn("HTTP 412", declined["error"])
         unnamed = self._call("assignments", "not json", 1)
         self.assertEqual(unnamed["error"], "Colab request failed. Check the Google connection and try again.")
 
@@ -172,11 +178,17 @@ class BillingTests(TestCase):
               patch.object(compute_remote, "_ensure_monitor"),
               patch.object(compute_remote, "_colab_control", side_effect=[raw, []])):
             offers = {o["id"]: o for o in compute_remote.connect("colab")["offers"]}
-        self.assertTrue(offers["colab:L4"]["requires_paid_budget"])
-        self.assertTrue(offers["colab:T4"]["requires_paid_budget"])
+        # Spending caps are optional and off by default: paid offers can be quoted directly.
+        self.assertFalse(offers["colab:L4"]["requires_paid_budget"])
+        self.assertFalse(offers["colab:T4"]["requires_paid_budget"])
+        uncapped = compute_remote.quote({"target": "colab:L4"})
+        self.assertEqual((uncapped["unit_cap"], uncapped["reserved_usd"], uncapped["caps_enabled"]), (0, 0.0, False))
+        self.assertEqual(uncapped["minutes"], compute_remote.DEFAULT_UNCAPPED_MINUTES)
+        # Turning caps on restores explicit unit-cap enforcement.
+        compute_remote.dispatch("caps", {"set": {"caps_enabled": True, "colab_max_units": 0, "colab_usd_per_unit": 0}}, person=True)
         with self.assertRaisesRegex(ValueError, "compute-unit cap"):
             compute_remote.quote({"target": "colab:L4", "minutes": 10})
-        compute_remote.dispatch("caps", {"set": {"colab_max_units": 3, "colab_usd_per_unit": .1}}, person=True)
+        compute_remote.dispatch("caps", {"set": {"caps_enabled": True, "colab_max_units": 3, "colab_usd_per_unit": .1}}, person=True)
         quote = compute_remote.quote({"target": "colab:L4", "minutes": 10})
         self.assertAlmostEqual(quote["reserved_usd"], .3)
         self.assertEqual(compute_remote.snapshot(publish=False)["caps"]["colab_max_units"], 3)
@@ -208,17 +220,33 @@ class BillingTests(TestCase):
         account, offers = compute_remote._colab_catalog(raw)
         self.assertEqual(account['tier'], 'Pay as you go')
         by_id = {o['id']: o for o in offers}
-        self.assertTrue(all('colab:' + model + ':high-ram' in by_id for model in ('cpu', 'T4', 'G4', 'A100', 'H100')))
-        self.assertFalse(any(model in by_id for model in ('colab:L4:high-ram', 'colab:V5E1:high-ram', 'colab:UNKNOWN')))
+        self.assertTrue(all('colab:' + model + ':high-ram' in by_id for model in ('cpu', 'T4')))
+        self.assertFalse(any('colab:' + model in by_id for model in ('L4:high-ram', 'G4:high-ram', 'A100:high-ram', 'H100:high-ram', 'V5E1:high-ram', 'UNKNOWN')))
+        self.assertEqual((by_id['colab:G4']['memory_gb'], by_id['colab:A100']['memory_alt_gb']), (95.6, 80.0))
         self.assertEqual(compute_remote._colab_command(by_id['colab:T4:high-ram'], 'name')[-3:], ['--gpu', 'T4', '--high-mem'])
-        self.assertEqual(by_id['colab:L4']['name'], 'Colab L4 · Standard')
+        self.assertEqual((by_id['colab:L4']['name'], by_id['colab:T4']['name']), ('Colab L4', 'Colab T4 · Standard'))
         self.assertEqual(compute_remote._colab_command(by_id['colab:L4'], 'name')[-2:], ['--gpu', 'L4'])
 
+    def test_sync_ends_sessions_whose_machine_colab_released(self):
+        live = {'id': 'gone', 'name': 'Colab T4 · Standard', 'provider': 'colab', 'state': 'ready', 'hardware': {},
+                'started': 100, 'deadline': 9000, 'price_hr': 0, 'assignment_id': 'a' * 24, 'resource': 'bistro-gone'}
+        kept = dict(live, id='kept', assignment_id='b' * 24, resource='bistro-kept')
+        young = dict(live, id='young', assignment_id='c' * 24, resource='bistro-young', started=950)
+        compute_remote._save({'sessions': [live, kept, young]})
+        rows = [{'id': 'b' * 24, 'local_name': 'bistro-kept', 'accelerator': 'T4', 'shape': 'standard'}]
+        with patch('bistro_local.compute_remote.time.time', return_value=1000):
+            compute_remote._end_released(rows)
+        state = {s['id']: s['state'] for s in compute_remote._load()['sessions']}
+        self.assertEqual(state, {'gone': 'stopped', 'kept': 'ready', 'young': 'ready'})
+
     def test_idle_limit_validates_and_status_does_not_extend_it(self):
-        self.assertEqual(compute_remote.snapshot(publish=False)['caps']['colab_idle_minutes'], 13)
-        for bad in (0, 1.5, 91, True):
+        self.assertEqual(compute_remote.snapshot(publish=False)['caps']['colab_idle_minutes'], 30)
+        for bad in (-1, 1.5, 181, True):
             with self.assertRaises(ValueError):
                 compute_remote.caps({'colab_idle_minutes': bad})
+        compute_remote.caps({'colab_idle_minutes': 0})
+        self.assertEqual(compute_remote.snapshot(publish=False)['caps']['colab_idle_minutes'], 0)
+        compute_remote.caps({'colab_idle_minutes': 30})
         session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'busy', 'price_hr': 0,
                    'hardware': {}, 'started': 100, 'deadline': 300, 'idle_minutes': 1, 'job': 'inference-fixture'}
         compute_remote._save({'sessions': [session]})
@@ -236,6 +264,151 @@ class BillingTests(TestCase):
             compute_remote._release_expired('fixture')
             self.assertEqual(compute_remote._get('fixture')['error'], 'Idle limit reached')
             release.assert_called_once_with('fixture')
+
+    def test_uncapped_paid_session_meters_live_spend_without_stopping(self):
+        session = {"id": "fixture", "name": "Colab L4", "provider": "colab", "state": "ready",
+                   "hardware": {}, "started": 100, "deadline": 800, "price_hr": 0, "track_units": True,
+                   "unit_cap": 0, "unit_balance": 887.58, "unit_price": .1,
+                   "units_used": 0, "unit_rate": 1.8, "meter_at": 100}
+        compute_remote._save({"sessions": [session]})
+        with (patch("bistro_local.compute_remote.time.time", return_value=130),
+              patch.object(compute_remote, "_colab_info", return_value=(887.50, 1.8)),
+              patch.object(compute_remote, "stop") as stop):
+            compute_remote._meter("fixture")
+            row = compute_remote.snapshot(publish=False)["sessions"][0]
+        stop.assert_not_called()
+        self.assertAlmostEqual(row["units"], 0.08, places=4)
+        self.assertAlmostEqual(row["cost_usd"], 0.008, places=4)
+
+    def test_pending_request_does_not_inherit_another_machines_spend(self):
+        session = {"id": "new", "name": "Colab A100", "provider": "colab", "state": "starting",
+                   "assignment_request": "pending", "hardware": {}, "started": 100, "deadline": 9000,
+                   "price_hr": 0, "track_units": True, "unit_balance": 50.0, "meter_balance": None,
+                   "units_used": 0, "unit_rate": 0, "meter_at": 100}
+        compute_remote._save({"sessions": [session]})
+        with (patch.object(compute_remote.time, "time", return_value=200),
+              patch.object(compute_remote, "_colab_info", return_value=(49.0, 2.73)) as billing):
+            compute_remote._meter("new")
+            billing.assert_not_called()
+            pending = compute_remote.snapshot(publish=False)["sessions"][0]
+            self.assertEqual(pending["units"], 0)
+
+            compute_remote._update("new", assignment_id="a-new")
+            compute_remote._meter("new")
+            assigned = compute_remote.snapshot(publish=False)["sessions"][0]
+            self.assertEqual(assigned["units"], 0)
+            self.assertEqual(assigned["meter_balance"], 49.0)
+            self.assertEqual(assigned["unit_rate"], 2.73)
+
+    def test_two_live_machines_split_the_account_meter_by_rate(self):
+        # Colab reports one balance and one rate for the account; two machines share them by units per hour.
+        base = {"provider": "colab", "state": "ready", "hardware": {}, "started": 100, "deadline": 9000,
+                "price_hr": 0, "track_units": True, "unit_cap": 0, "unit_balance": 50.0, "unit_price": .1,
+                "units_used": 0, "unit_rate": 0, "meter_at": 100, "shape": "STANDARD"}
+        l4 = dict(base, id="l4", name="Colab L4", accelerator="L4", assignment_id="a-l4")
+        t4 = dict(base, id="t4", name="Colab T4", accelerator="T4", assignment_id="a-t4")
+        compute_remote._save({"sessions": [l4, t4]})
+        rates = {"L4": 1.8, "T4": 1.2}
+        with (patch("bistro_local.compute_remote.time.time", return_value=200),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda model, shape: (rates[model], "measured")),
+              patch.object(compute_remote, "_colab_info", return_value=(49.7, 3.0)),
+              patch.object(compute_remote, "stop") as stop):
+            compute_remote._meter("l4")
+            compute_remote._meter("t4")
+            rows = {s["id"]: s for s in compute_remote._load()["sessions"]}
+        stop.assert_not_called()
+        self.assertAlmostEqual(rows["l4"]["units_used"], 0.18)
+        self.assertAlmostEqual(rows["t4"]["units_used"], 0.12)
+        self.assertAlmostEqual(rows["l4"]["unit_rate"], 1.8)
+        self.assertAlmostEqual(rows["t4"]["unit_rate"], 1.2)
+        # The next reading charges only the drop since each machine's own last reading.
+        with (patch("bistro_local.compute_remote.time.time", return_value=300),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda model, shape: (rates[model], "measured")),
+              patch.object(compute_remote, "_colab_info", return_value=(49.6, 3.0))):
+            compute_remote._meter("l4")
+            rows = {s["id"]: s for s in compute_remote._load()["sessions"]}
+        self.assertAlmostEqual(rows["l4"]["units_used"], 0.24)
+
+    def test_account_meter_includes_assignments_started_outside_this_app(self):
+        t4 = {"id": "t4", "provider": "colab", "state": "ready", "track_units": True,
+              "assignment_id": "a-t4", "accelerator": "T4", "shape": "standard"}
+        assignments = [{"id": "a-t4", "accelerator": "T4", "shape": "STANDARD"},
+                       {"id": "a-l4", "accelerator": "L4", "shape": "STANDARD"}]
+        rates = {("T4", "standard"): 1.32, ("L4", "single"): 2.73}
+        with (patch.object(compute_remote, "_COLAB_ASSIGNMENTS", assignments),
+              patch.object(compute_remote, "_cu_hr", side_effect=lambda *key: (rates[key], "measured")),
+              patch.object(compute_remote, "RATES_FILE", compute_remote.FILE.with_name("rates.json"))):
+            self.assertAlmostEqual(compute_remote._unit_share("t4", [t4]) * 4.05, 1.32)
+            compute_remote._note_rate(2.73, [assignments[1]])
+            self.assertEqual(compute_remote._measured_rates()["L4:single"]["cu_hr"], 2.73)
+
+    def test_declined_assignment_ends_the_session_without_a_release(self):
+        # A 412 means Colab allocated nothing; the session stops with Colab's reason instead of "release pending".
+        session = {"id": "second", "name": "Colab T4", "provider": "colab", "state": "starting", "hardware": {},
+                   "started": 100, "deadline": 9000, "price_hr": 0, "error": "", "target": "colab:T4", "resource": "bistro-second"}
+        compute_remote._save({"sessions": [session]})
+        declined = compute_remote.ColabError("Colab declined another machine (HTTP 412).", "Stop a machine, then retry.", refused=True)
+        with (patch.object(compute_remote, "_managed_colab", side_effect=declined),
+              patch.object(compute_remote, "stop") as stop):
+            compute_remote._provision(dict(session))
+        stop.assert_not_called()
+        row = compute_remote._load()["sessions"][0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertIn("HTTP 412", row["error"])
+
+    def test_release_keeps_the_reason_the_machine_stopped(self):
+        session = {"id": "l4", "name": "Colab L4", "provider": "colab", "state": "starting", "hardware": {},
+                   "started": 100, "deadline": 9000, "price_hr": 0, "resource": "bistro-l4", "assignment_request": "r",
+                   "error": "Colab is unavailable for now (HTTP 503). Retry in a few minutes."}
+        compute_remote._save({"sessions": [session]})
+        with (patch.object(compute_remote, "_managed_colab", side_effect=[{"released": False}, {"released": True}]),
+              patch.object(compute_remote, "refresh_colab_after_release")):
+            with self.assertRaises(RuntimeError):
+                compute_remote.stop("l4")
+            pending = compute_remote._load()["sessions"][0]
+            self.assertEqual(pending["state"], "release_failed")
+            self.assertIn("not confirmed release", pending["error"])
+            compute_remote.stop("l4")
+        row = compute_remote._load()["sessions"][0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertIn("HTTP 503", row["error"])
+
+    def test_badge_follows_the_chat_machine_and_names_the_others(self):
+        base = {"provider": "colab", "state": "ready", "hardware": {}, "started": 100, "deadline": 9000, "price_hr": 0}
+        compute_remote._save({"sessions": [dict(base, id="t4", name="Colab T4"), dict(base, id="l4", name="Colab L4")]})
+        engine = {"topics": {"engine": {"remote": {"session_id": "t4"}}}}
+        with (patch("bistro_local.lean.state.publish") as publish, patch("bistro_local.lean.state.read", return_value=engine)):
+            compute_remote.snapshot()
+        badge = next(c.args[1] for c in publish.call_args_list if c.args[0] == "remote_machine")
+        self.assertEqual(badge["id"], "t4")
+        self.assertEqual([o["name"] for o in badge["others"]], ["Colab L4"])
+
+    def test_chat_and_training_share_session_and_unload_keeps_vm_alive(self):
+        from bistro_local.engine import remote_runtime
+        session = {"id": "shared", "name": "Colab T4", "provider": "colab", "state": "ready",
+                   "resource": "bistro-shared", "hardware": {}, "started": 100, "deadline": time.time() + 600,
+                   "price_hr": 0, "idle_minutes": 30, "last_compute_activity": time.time()}
+        compute_remote._save({"sessions": [session]})
+        inf = compute_remote.acquire_for_inference("shared")
+        self.assertEqual(inf["state"], "ready")
+        self.assertEqual(inf["job"], "inference-shared")
+        # ATELIER can still acquire the same session while inference is attached.
+        tr = compute_remote.acquire_for_job({"target": "colab:session/shared"}, "train-job-1")
+        self.assertEqual(tr["state"], "busy")
+        self.assertEqual(tr["job"], "train-job-1")
+        compute_remote.release_job("shared", "train-job-1")
+        self.assertEqual(compute_remote._get("shared")["state"], "ready")
+        # Detaching inference unloads worker without stopping the machine.
+        inf2 = compute_remote.acquire_for_inference("shared")
+        t = remote_runtime.Transport(inf2)
+        t.link = Mock()
+        with (patch.object(t, "request", return_value=iter([("end", {"unloaded": True})])) as req,
+              patch.object(compute_remote, "stop") as stop):
+            t.detach(save_caches=False)
+        req.assert_called_once_with("unload", {})
+        stop.assert_not_called()
+        self.assertEqual(compute_remote._get("shared")["state"], "ready")
+        self.assertIsNone(compute_remote._get("shared")["job"])
 
     def test_hard_cap_countdown_is_not_an_idle_countdown(self):
         session = {'id': 'fixture', 'name': 'Colab L4', 'provider': 'colab', 'state': 'ready', 'price_hr': 0,

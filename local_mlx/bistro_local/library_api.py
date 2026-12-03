@@ -97,9 +97,6 @@ def _quant_catalog(facts: dict | None, runtime: str, dtype: str, caps: dict, has
         ('quanto_float8', 'weight_cpu', 8.5, 'Optimum-Quanto FP8 weights',
          has_quanto and torch_ready, 'Available via optimum-quanto' if has_quanto else 'optimum-quanto not installed',
          False, False, 'FP8 weight compression via optimum-quanto', 'huggingface/optimum-quanto'),
-        ('nf4 (bitsandbytes)', 'weight_cpu', 4.5, 'BitsAndBytes 4-bit NormalFloat (NF4)',
-         bool('cuda' in devs and has_bnb), 'Requires CUDA GPU + bitsandbytes' if 'cuda' not in devs else 'Supported on CUDA',
-         False, False, 'CUDA-only QLoRA/NF4 kernel; unsupported on Apple GPU / CPU', f'Dettmers et al. 2023 ({AX}2305.14314)'),
         ('mlx q4', 'mlx', 4.5, 'MLX Affine 4-bit (g64) — on-load or stored Metal',
          mlx_ready, 'Apple GPU Metal kernel (fastest general 4-bit on Apple silicon)' if mlx_ready else 'Requires Apple Silicon + MLX Metal runtime',
          mlx_ready, False,
@@ -151,6 +148,7 @@ def _quant_catalog(facts: dict | None, runtime: str, dtype: str, caps: dict, has
          'Qwen3-0.6B bf16 MLX: 66.5 tok/s; torch·MPS bf16 0.5B: 67.7 tok/s; 7B CPU bf16: 5.8 tok/s [BENCHMARKS.md L47, L182, L254]',
          'local_mlx/BENCHMARKS.md'),
     ]
+    specs[-1:-1] = _torch_extra_specs(devs, torch_ready)
     out = []
     for qid, grp, bpw, label, sup, reason, fast_here, fast_cpu, bench, cite in specs:
         pred = R.predict_loading(facts, runtime=runtime, quant=qid, dtype=dtype, preflight=preflight) if facts else None
@@ -162,6 +160,33 @@ def _quant_catalog(facts: dict | None, runtime: str, dtype: str, caps: dict, has
             'prediction': pred,
         })
     return out
+
+
+# Measured on an M3 through the app's loader (SmolLM2-135M, float16 182 tok/s on MPS), 2026-11-30.
+_EXTRA_BENCH = {
+    'bitsandbytes_nf4': 'SmolLM2-135M on MPS: 98 tok/s (float16 182); loads on the CPU and moves whole',
+    'hqq_int4': 'SmolLM2-135M on MPS: 37 tok/s, greedy matched float16 for 20/48 tokens (near-tie)',
+    'hqq_int8': 'SmolLM2-135M on MPS: 49 tok/s, greedy matched float16 for 48/48 tokens',
+    'bitsandbytes_int8': 'LLM.int8(): CPU and CUDA; on MPS it measured 11 tok/s and keeps state on the CPU',
+    'torchao_int8': 'Per-layer error about 0.5% on CPU; on MPS a whole float16 model ended at once',
+}
+
+
+def _torch_extra_specs(devs, torch_ready: bool) -> list[tuple]:
+    """The installed torch quantizers (bitsandbytes, HQQ, torchao, Quanto) from quant_formats, the one place that
+    checks packages and where each runs, as rows of this table."""
+    from . import quant_formats as QF
+    caps = QF.capabilities()
+    families = ['cpu'] + [d for d in ('mps', 'cuda') if d in devs]
+    seen: dict[str, dict] = {}
+    for fam in families:
+        for value, label, bpw, why, source in QF._torch_extra(caps, f'torch-{fam}'):
+            if value.startswith('quanto'):
+                continue   # the Quanto rows above already cover these
+            row = seen.setdefault(value, {'label': label, 'bpw': bpw, 'why': why, 'source': source, 'where': []})
+            row['where'].append(fam.upper() if fam != 'cpu' else 'CPU')
+    return [(value, 'weight_cpu', r['bpw'], r['label'], torch_ready, f"{r['why']} Runs on {' and '.join(r['where'])}.",
+             False, False, _EXTRA_BENCH.get(value, ''), r['source']) for value, r in seen.items()]
 
 
 def importlib_find(name: str) -> bool:
@@ -254,6 +279,14 @@ def api_hub_local(q, body):
     return {'items': items, 'source': 'local', 'size_unit': 'billion parameters'}
 
 
+def api_hub_tree(q, body):
+    from .hub_catalog import tree
+    repo = _pick(q, body, 'id') or _pick(q, body, 'repo')
+    if not repo:
+        raise ValueError('Provide the repository id whose model tree to read.')
+    return tree(str(repo))
+
+
 def api_hub_inspect(q, body):
     from .hub_catalog import inspect as hub_inspect
     repo = _pick(q, body, 'id') or _pick(q, body, 'repo') or _pick(q, body, 'model')
@@ -333,5 +366,5 @@ def api_search(q, body):
 ROUTES = {'/api/library':api_library,'/api/library/delete':api_delete,'/api/library/migrate':api_migrate,
           '/api/library/settings':api_settings,'/api/model/register':api_register,'/api/model/facts':api_facts,
           '/api/model/loading':api_loading,'/api/hub/search':api_search,'/api/hub/local':api_hub_local,
-          '/api/hub/inspect':api_hub_inspect}
+          '/api/hub/inspect':api_hub_inspect,'/api/hub/tree':api_hub_tree}
 PAGE_ONLY = {k:v for k,v in ROUTES.items() if k in ('/api/library/delete','/api/library/migrate','/api/library/settings','/api/model/register')}

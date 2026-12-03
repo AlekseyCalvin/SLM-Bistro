@@ -71,6 +71,9 @@ from bistro.ui.trainer_tab import build_trainer_tab  # noqa: E402
 from bistro_local import cpu_quant  # noqa: E402
 from bistro_local.dual import DEFAULT_MODE, DUAL, GPU_MODE, LOAD_MODES, torch_stream_response  # noqa: E402
 from bistro_local.sources_local import LOCAL_SOURCES  # noqa: E402
+from bistro_local import interp_compat  # noqa: E402
+
+interp_compat.install()
 
 if HAS_MLX:
     from bistro_local import mlx_chat
@@ -231,11 +234,18 @@ def _guard_steering():
 
     def _model():
         from .native import current
+        from .engine.remote_runtime import RemoteBundle
+        if isinstance(SP.ENGINE.current, RemoteBundle):
+            raise gr.Error(
+                f"Activation steering attaches PyTorch forward hooks directly to layer modules and is not supported "
+                f"on remote Colab/vLLM sessions ({SP.ENGINE.current.repo_id}). Load a local PyTorch checkpoint to "
+                f"compute and attach steering vectors."
+            )
         other = MLX.current or current() or llama_local.current()
         if SP.ENGINE.current is None and other is not None:
             where = "MLX" if MLX.current is not None or current() is not None else "llama.cpp"
-            raise gr.Error(f"Steering hooks need the torch runtime, and {other.repo_id} runs on {where}. Set Execution "
-                           "Backend to `torch · MPS` and Load the model's original (non-MLX, non-GGUF) repo, then attach.")
+            raise gr.Error(f"Steering hooks need a local PyTorch runtime, and {other.repo_id} runs on {where}. Set Execution "
+                           "Backend to a local PyTorch target and Load the model's float checkpoint, then attach.")
         return orig()
 
     SP._model = _model
@@ -327,8 +337,26 @@ def _host_training(demo, tw, aw):
             bf.fn=fn;bf.name=fn.__name__;bf.types_generator=inspect.isgeneratorfunction(fn)
 
 
+def _warm_metal_flash_attention():
+    """Start UMFA's isolated Metal check off the load path, once per process.
+
+    The check is a child process (an MPS stream trap kills only that child) and
+    its verdict is cached under the Torch/OS/build fingerprint. Model loads read
+    the verdict instead of running the check, so a person's first token never
+    waits on it. See bistro_local/kernels/mfa.py (D8).
+    """
+    def run():
+        try:
+            from .kernels import mfa
+            mfa.probe_async()
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True, name="bistro-umfa-probe-start").start()
+
+
 def create_demo() -> gr.Blocks:
     _patch_runtime()
+    _warm_metal_flash_attention()
     from . import statefiles
     statefiles.write(paths.SETTINGS_DIR/'model-catalog.json',{'models':list(BC.MODEL_NAMES.items())})
     blocks_kw = _filter_kw(gr.Blocks.__init__, title="SLM Bistro · local", fill_width=True, theme=T.theme(),

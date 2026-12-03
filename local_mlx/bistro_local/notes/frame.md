@@ -36,12 +36,12 @@ Alias: frame.load-model
 
 ### frame.model
 
-Model settings configure how the next load maps stored checkpoint tensors onto hardware kernels, precision grids, context-extension rules, and execution backends.
+Open Setup to choose the backend, weight format, cache, attention and speed settings for the next model load.
 
-A checkpoint on disk is a static dictionary of weight arrays. How fast it decodes and how much memory it consumes depend on the runtime contract you choose here: execution backend, weight bit-width, per-part mixed precision, attention kernel, and rotary position scaling. Edits in this dialog stage changes for the next load rather than mutating an already resident model in place. Change one axis at a time and re-load to measure the difference.
+The picker and the Menu open the same deck. In the Weights station, choose Float to set the dtype, or choose a quantization format from the groups available for this checkpoint and backend. Either Load button applies the saved choices. Once the load finishes, the chat header reports the runtime, dtype and quantization in use.
 
-Typical: Keep `MLX (auto → torch)` with `none` or `mlx q4` for everyday Apple Silicon inference.
-Source: Wolf et al., *Transformers Generation Strategies* (2020), [Transformers generation strategies](https://huggingface.co/docs/transformers/generation_strategies).
+Typical: Start with the stored weight format. If you change a setting to compare results, reload before running the same prompt again.
+Source: Bistro launch deck and engine load receipt.
 
 ### frame.files
 
@@ -689,11 +689,11 @@ Filter dataset repositories or local tabular files stored as comma-separated val
 
 ### frame.min-parameters-b
 
-This filter sets the parameter-count window (in billions of parameters, $10^9$) for Hub search results.
+This filter keeps Hub results whose parameter count (in billions, $10^9$) falls inside the window you set.
 
-Parameter count governs both weight RAM and tokens per second. On a 16–32 GB Mac, models between $0.1\text{B}$ and $4\text{B}$ parameters fit comfortably alongside KV caches, SAE dictionaries, or LoRA training states; models above $8\text{B}$ require 4-bit quantization and leave less room for long contexts.
+The count sets how much memory the weights take at a given precision: about $N \cdot b / 8$ bytes for $N$ parameters stored at $b$ bits. An 8B model is about 16 GB in bf16, 8 GB at 8-bit and 4 to 5 GB at 4-bit. For a mixture-of-experts model the count is the total over all experts, while speed follows the parameters active per token, which the model's details list. The window only narrows the search; a model it hides can still be opened, and its fit note says how it would load on this machine.
 
-Typical: `0.1` to `4.0` B for fast interactive research and local training on Apple Silicon.
+Typical: leave the window open, or bracket the sizes your machine holds at the precision you plan to run.
 Source: Hugging Face Contributors, *Hub Safetensors Metadata & Parameter Counts* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).
 
 ### frame.max-parameters-b
@@ -702,7 +702,12 @@ Alias: frame.min-parameters-b
 
 ### frame.max-download-gb
 
-Alias: frame.min-parameters-b
+This filter hides Hub repositories whose files add up to more than the size you set, in GiB of download.
+
+It measures disk transfer: every file in the repository, from the sizes the Hub reports. A repository that stores several quantizations, or both safetensors and GGUF, can be several times larger than the one variant you would load, and memory while running depends on the format you load, not on this total. While the filter is set, repositories whose file sizes the Hub does not report are left out. At 0 there is no limit.
+
+Typical: 0 (no limit); set it when disk space or connection speed matters more than the choice of model.
+Source: Hugging Face Contributors, *Hub file metadata* (2024), [Hugging Face Hub API](https://huggingface.co/docs/huggingface_hub/main/en/package_reference/hf_api).
 
 ### frame.library-framework
 
@@ -1514,3 +1519,226 @@ Alias: manager.library-entry
 ### frame.remove-bookmark
 
 Alias: manager.library-entry
+
+### frame.hub-offline-load-only-what-is-already-on-this-computer
+This switch keeps model loads on this computer: no Hub request is made for a file that is not already cached or kept in the local library.
+
+When it is on, a repository that has only been seen in the catalog cannot be downloaded on demand; the load fails with a message naming the missing files rather than silently reaching the network. Cached revisions, prepared import folders and models saved in the file library still open, so the switch is useful when working away from the network or when you want every load to be reproducible from local bytes. It does not disconnect the catalog or hide bookmarked models, and it does not affect a running model. Turning it on after a load leaves the loaded model in memory. Source: kit `bistro_local/ui/chrome.py` (`W.offline`) and `paths.settings()["offline"]`.
+
+Typical: off for normal use; on when offline or when a load must use only files already on the machine.
+Source: Hugging Face Hub `HF_HUB_OFFLINE` behaviour; kit `bistro_local/ui/chrome.py`.
+
+### frame.record-courses-on-this-computer-only
+This switch allows Course projects to be recorded locally while forbidding any upload of their traces or artifacts.
+
+A Course groups chats, runs, probes and artifacts into one project. With this switch on, the project still saves its `course.json`, trace files and selected snapshots under the local root, but every backup path is disabled: no dataset is committed to the Hub and no checkpoint is published, even if a per-Course backup switch was previously set. It is the safe default for private work. Turning it off does not retroactively upload anything; each backup still needs its own explicit opt-in and visibility check. The switch changes new writes only, so an already saved local Course remains readable either way. Source: kit `bistro_local/ui/chrome.py` (`W.rec`) and `courses.recording_on()`.
+
+Typical: on for any work you do not intend to publish; off only when you have chosen a backup explicitly.
+Source: kit `bistro_local/projects.py`, `course_cloud.py` and `ui/chrome.py`.
+
+### frame.model-picker
+
+The model browser is where you find a model and decide whether it is the right one before any weights move. It opens as a panel under the Menu box with four places to look: **This Mac**, **Hugging Face**, **OpenRouter** and **Remote GPUs**. Choosing an entry only reads metadata, such as the repository listing, safetensors headers and the model card. Nothing is downloaded or loaded until you press **Load**.
+
+The panel answers the questions people actually ask when choosing:
+- what the model is (its card, task and architecture);
+- whether it runs here (format, size and a fit estimate against this Mac's memory);
+- which version to take (the Hub's model tree of quantized versions, fine-tunes, adapters and merges).
+
+Typical: open the Menu, type a family name, switch to **Hugging Face** if nothing local matches, pick the original model, then take one of its **Ready to run here** versions.
+Source: kit `bistro_local/web/js/picker.js`, `hub_catalog.py` (`search`, `tree`, `inspect`) and `library_api.py`.
+
+### frame.picker-search
+
+The search box follows the place you are looking. On **This Mac** it filters what is already here by name, repository id, path, family or format, and pasting a folder path offers that folder as a model to register in place, without copying it. On **Hugging Face** it queries the Hub itself after a short pause, matching repository names and authors the way huggingface.co's own search does. A query that finds nothing local offers to search the Hub for the same words, and **Enter** takes you there.
+
+Prefixes select a hosted model directly: `openrouter:`, `openai:`, `anthropic:` and `ollama:`.
+
+Typical: `qwen3`, `gemma 4`, `mlx-community`, or an exact id such as `Qwen/Qwen3-8B`. Press `/` to return to the box; **Escape** clears it, then closes the panel.
+Source: kit `bistro_local/web/js/picker.js`; Hub search through `huggingface_hub.HfApi.list_models`.
+
+### frame.picker-scopes
+
+The four places differ in what a choice costs.
+- **This Mac:** models already on disk, so loading costs only memory and seconds.
+- **Hugging Face:** the public Hub, where a choice means a download first. The browser shows its size before anything starts.
+- **OpenRouter:** hosted models that run on someone else's hardware and answer in the same chat, tools and modules. Most are paid per token; many are free within daily limits.
+- **Remote GPUs:** a Colab T4 or L4, or another machine you connect, for models too large or slow for this Mac. A Colab L4 costs roughly $0.17 an hour.
+
+The number beside each place counts what it currently shows.
+
+Typical: look on **This Mac** first; go to **Hugging Face** for something new; keep **OpenRouter** and **Remote GPUs** for models this Mac cannot hold.
+Source: kit `bistro_local/web/js/picker.js`.
+
+### frame.picker-mac
+
+What is on this Mac, in four groups:
+- **Loaded and recent:** what you used last, newest first.
+- **Library:** models you registered or downloaded through the app, wherever they live (the internal disk or an external drive).
+- **Saved copies:** quantized versions the app wrote from a model you already have, listed beside their source in its details.
+- **Hub cache:** repositories other tools downloaded into the shared Hugging Face cache. They load in place, with nothing copied.
+
+Work folders are left out: staging, temporary test folders, scratch space.
+
+Typical: **Everything** while browsing; **Saved copies** when you want the quantized version you made last week.
+Source: kit `bistro_local/library.py`, `/api/library` and `engine.library`.
+
+### frame.picker-task
+
+Hub models are organised by the task they were published for, the same pipeline tags huggingface.co uses.
+- **Text:** chat and completion models (`text-generation`).
+- **Vision + text:** models that read images alongside text (`image-text-to-text`). They answer questions about a picture, a screenshot or a document scan in the same chat.
+- **Embeddings:** models that turn text into vectors for search, clustering and retrieval (`feature-extraction`). The app uses them in its representation tools and for Course search.
+- **Speech:** speech-to-text models (`automatic-speech-recognition`).
+- **Any task** lifts the restriction.
+
+A model published without a pipeline tag only appears under **Any task**.
+
+Typical: **Text** for a chat model, **Vision + text** when your work involves images.
+Source: Hugging Face Hub pipeline tags.
+
+### frame.picker-format
+
+How the weights are stored decides which runtime loads them and how much memory they take.
+- **MLX** repositories are already converted for Apple silicon, usually at 4, 6 or 8 bits. They load fastest here and need no conversion. Communities such as `mlx-community` and `lmstudio-community` publish them for most popular models within days of release.
+- **GGUF** files run on llama.cpp. One repository usually holds several quantization levels (`Q4_K_M`, `Q5_K_M`, `Q8_0` …), and the app lets you pick the file.
+- **Safetensors** is the original release format, usually 16-bit. The app can quantize it at load, or once into a saved copy. That costs time on first use, and the full 16-bit download is about four times the size of a 4-bit version.
+
+A 4-bit model takes about a quarter of the memory of its 16-bit original, and on Apple silicon it usually decodes faster, because decoding is limited by how many bytes are read per token. The quality loss at 4 bits is small for most models above about 3B parameters, and grows for smaller ones.
+
+Typical: **MLX** on this Mac; **GGUF** when you want llama.cpp's quantization levels; **Safetensors** when you intend to fine-tune or quantize it your own way.
+Source: MLX and llama.cpp documentation; kit `hub_catalog._formats`.
+
+### frame.picker-size
+
+Size here means parameter count, which sets memory and speed. In memory, a model needs roughly its parameter count times the bytes per weight, plus room for the context cache:
+
+$$M \approx N \cdot \frac{b}{8} + M_{\text{KV}}$$
+
+Here $N$ counts parameters, $b$ is the bits per weight, and $M_{\text{KV}}$ is the memory for the attention cache. The cache grows with context length. A typical 4-bit format uses about 4.5 bits per weight once you include its scales.
+
+On a 16 GB Mac:
+- models up to about 9B fit comfortably at 4 bits (an 8B model takes about 4.5 GB);
+- 9–35B fit only at low bits or with offload;
+- larger dense models belong on a remote GPU.
+
+Mixture-of-experts models run faster than their size suggests, because only a few experts work per token, but their total weights still have to be stored somewhere: memory, or a fast SSD the app streams from.
+
+Typical: **2 – 9B** for everyday use on a 16 GB Mac; **Up to 2B** for drafting, quick experiments and training.
+Source: kit `registration.fit`.
+
+### frame.picker-sort
+
+The order follows the Hub's own rankings.
+- **Trending:** what people are downloading and liking right now. It is the best way to find new releases and the community's current favourites.
+- **Most downloaded:** the well-established models.
+- **Most liked:** what people recommend.
+- **Recently updated** and **Newest:** surface fresh repositories, including many personal experiments with no model card. Check the card before you download one.
+
+Typical: **Trending** to discover, **Most downloaded** when you want something proven.
+Source: Hugging Face Hub sort keys (`trendingScore`, `downloads`, `likes`, `lastModified`, `createdAt`).
+
+### frame.picker-fits
+
+Shows only models whose estimated size fits this Mac's free memory with room for a working context cache. The estimate comes from the repository's file sizes or, before those are read, from parameter count and format, marked with ≈. A model that does not fit can still run: the app streams the layers it cannot hold from disk, or you can choose a quantized version, but either costs speed.
+
+Typical: turn it on when browsing on a laptop; turn it off when you plan to quantize or use a remote GPU.
+Source: kit `registration.fit`.
+
+### frame.picker-tree
+
+The Hub records how models relate. A repository's card names its **base model** and how it was made from it:
+- **quantized:** the same model compressed to fewer bits;
+- **fine-tune:** further trained for a task or style;
+- **adapter:** a small LoRA that changes the base when attached;
+- **merge:** weights combined from several models.
+
+The model tree shows the base model this one comes from, and how many of each kind were made from it. Click a kind to list them, most downloaded first.
+
+This is the quickest way from "the model I've heard of" to "the version that runs on my machine". Open the original release, then its **Quantized** versions for an MLX or GGUF build. Use **Fine-tunes** to find specialised variants, and **Adapters** for LoRAs you can attach and mix in the setup deck. A count with + means more exist than the browser asked for.
+
+Typical: from `Qwen/Qwen3-8B`, **Quantized** → `mlx-community/Qwen3-8B-4bit`.
+Source: Hugging Face model tree (`base_model:<relation>:<id>` tags); kit `hub_catalog.tree`.
+
+### frame.picker-variants
+
+Ready-made builds of this model that run on this Mac without conversion: MLX builds first, then GGUF for llama.cpp. Each line gives the bit width and an estimated download. The estimate is the parameter count times bits per weight, plus about half a bit for the per-group scales that MLX and GGUF store; the exact size appears once you select the build and its files are read. Builds named after the model itself come first. Quantized fine-tunes that merely name it as their base come after, since they are different models.
+
+For a model that is itself a quantized build, the list shows its siblings: the other bit widths and formats of the same base.
+
+Typical: pick the 4-bit MLX build for everyday use, 6 or 8 bits when quality matters more than memory, 3 bits only when nothing else fits.
+Source: Hugging Face model tree; kit `hub_catalog.tree`.
+
+### frame.picker-fit
+
+Shown when a model's weights may not fit in this machine's memory as they are stored. It never stops anything: **Load** runs the model you picked, at the size you picked. The note estimates what the weights need against what the machine has free, then lists the ways the app can make the same model lighter.
+
+- **Quantize as it loads.** Set up offers MLX 4, 6 and 8-bit, bitsandbytes NF4, HQQ and other schemes. Four-bit weights take roughly a quarter of the memory of 16-bit ones. Decoding is usually limited by how fast weights stream from memory, so fewer bytes per weight often means faster tokens as well, when the scheme has a fused kernel for the device.
+- **Stream from the SSD.** *Resident blocks* keeps some transformer blocks in memory and reads the rest from disk as each token passes through them. This trades speed for reach; a fast internal SSD makes it workable.
+- **Expert slots.** In mixture-of-experts models only a few experts fire per token. Keeping the busiest experts resident and loading the rest on demand runs models many times larger than memory.
+- **Ready-made builds.** When the Hub's model tree lists MLX or GGUF builds of the same model, the note points to them under *Ready to run here*. They are there for comparison, never substituted.
+
+Many experiments start from a full-precision load on purpose: quantizing with a method of your own, measuring the original, or converting it afterwards. The note is there to inform that choice, not to second-guess it.
+
+Typical: a 7–9B model in 16-bit needs about 14–18 GB for its weights; the same model in MLX 4-bit needs about 4–5 GB.
+Source: kit `bistro_local/web/js/picker.js` (`fitNote`).
+
+### frame.picker-detail
+
+What a model is before you commit to it:
+- parameters, weight format and bits;
+- download or disk size, and context length;
+- task, the runtime that will load it, architecture, licence;
+- when it was last updated, and how widely it is used;
+- the opening of its model card, in plain prose.
+
+A repository without a card is flagged: with no description, intended use or evaluations, you cannot know what you are getting. Hub models also show their model tree. Local models show their saved quantized copies.
+
+Typical: read the card's opening and check the licence before you download.
+Source: Hub repository metadata, safetensors headers and README; kit `hub_catalog.inspect`.
+
+### frame.picker-detail-actions
+
+- **Load** selects the model and loads it with the setup deck's current choices: weights format, cache, kernels and speculation. From the Hub it downloads first, after the download check.
+- **Set up** selects it and opens the deck, so you can choose how it runs before loading.
+- **Delete copy** moves a local copy to the Trash.
+- **Hub page** opens the repository on huggingface.co.
+
+Double-click a row to load it; **⌘ Enter** loads the selected model.
+Source: kit `bistro_local/web/js/picker.js`.
+
+### frame.picker-delete
+
+Deleting moves the copy to the volume's Trash rather than erasing it, so a mistake can be undone from Finder. It asks once more before acting. A loaded model cannot be deleted until it is unloaded, and the server refuses paths it does not own or that a running job is using.
+
+Typical: delete quantized copies you no longer use; cache entries other tools share are better removed from MANAGER → STORAGE.
+Source: kit `/api/library/delete`.
+
+### frame.picker-keyboard
+
+- **/** focuses the search box.
+- **↑ ↓** move through the list and show each model's details as you go.
+- **Home** and **End** jump to either end.
+- **⌘ Enter** loads the selected model.
+- **Escape** clears the search, then closes the panel.
+
+Source: kit `bistro_local/web/js/picker.js`.
+
+### frame.picker-openrouter
+
+OpenRouter gives one account access to several hundred hosted models from many providers, free and paid. This scope lists the whole catalog here. Search matches every word you type against the name, maker, description, providers and kind, so "qwen embed" finds Qwen's embedding models. The chips narrow it by price (free or paid), by kind (chat, decisions, embeddings, image or audio output) and by order. Selecting a model opens its full page on the right:
+- price per million tokens, context length and the longest reply;
+- supported parameters (tools, structured output, reasoning, logprobs);
+- each provider's latency, throughput, uptime and data-retention policy.
+
+A model chosen with Chat answers in the same BISTRO chat, with the same tools, skills and agents. Decisions and Embeddings hand it to those modules the way a local model would be. Free models have daily request limits; "Account, routing and generations" shows how many you have left, your provider routing preferences, and the record of recent requests.
+
+Typical: a free model for trying a much larger model than this Mac holds, a paid frontier model to compare against a local one, or a hosted embedding model when the local one is too slow for a big corpus.
+Source: OpenRouter API (`/api/v1/models`, `/endpoints`, `/key`); kit `openrouter_catalog.js`, `openrouter_free.filter_catalog`.
+
+### frame.picker-remote
+
+Remote GPUs run what this Mac can't: a 9B model at full speed on a Colab T4 or L4, or a much larger one on bigger hardware. The model answers in the same chat and trains in the same ATELIER views; only the start-up happens in Compute. On Colab Pro, compute costs about $0.11–0.12 an hour for a high-RAM T4, up to about $0.17 for an L4 and about $0.90 for the 96 GB G4, and the free tier offers T4 time too.
+
+Typical: open Compute, start a Colab session, then load the model as usual.
+Source: kit `bistro_local/compute_remote.py` and `engine/remote_runtime.py`; Colab prices as recorded by the owner (AGENTS.md §2.7).

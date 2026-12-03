@@ -22,6 +22,7 @@ const POW2 = Array.from({ length: 24 }, (_, i) => 2 ** (i + 8));   // 256 … 2^
 // hover notes already written for these concepts (notes/*.md)
 const NOTE = { backend: 'bistro.execution-backend', precision: 'bistro.on-load-quantization', context: 'bistro.max-input-context-tokens',
   attention: 'bistro.attention-kernel', compile: 'bistro.torch-compile', kernel_policy: 'bistro.kernels',
+  'adapters.0.path': 'bistro.deck-adapter', 'adapters.1.path': 'bistro.deck-adapter', 'adapters.2.path': 'bistro.deck-adapter',
   'offload.gpu_layers': 'bistro.gpu-layers',
   trust_remote_code: 'bistro.trust-remote-code', gguf_file: 'bistro.gguf-file-optional',
   'kv.bits': 'bistro.kv-bits', 'kv.start': 'bistro.kv-quant-start', 'kv.window': 'bistro.rotating-kv-tokens',
@@ -31,8 +32,12 @@ const NOTE = { backend: 'bistro.execution-backend', precision: 'bistro.on-load-q
   'speculative.tokens': 'bistro.draft-tokens', 'offload.resident_blocks': 'bistro.resident-blocks',
   'offload.expert_slots': 'bistro.expert-slots', revision: 'bistro.model-revision',
   'precision_plan.attention': 'bistro.precision-part-attention', 'precision_plan.mlp': 'bistro.precision-part-mlp',
-  'precision_plan.embeddings': 'bistro.precision-part-embeddings', 'precision_plan.other': 'bistro.precision-part-other' };
-const note = k => NOTE[k] || 'model.' + k;
+  'precision_plan.embeddings': 'bistro.precision-part-embeddings', 'precision_plan.other': 'bistro.precision-part-other',
+  'precision_plan.experts': 'bistro.deck-weight-experts', 'precision_plan.lm_head': 'bistro.deck-weight-output',
+  'precision_plan.per_layer': 'bistro.deck-weight-embeddings', 'precision_plan.vision': 'bistro.deck-weight-modal',
+  'precision_plan.audio': 'bistro.deck-weight-modal' };
+const note = k => NOTE[k] || (k.startsWith('precision_plan.') ? 'bistro.precision-part-other' : 'bistro.deck-model');
+const info = key => ({ 'data-note': 'bistro.deck-' + key, class: 'has-info' });
 
 // precision families, in the order a person meets them (the owner asked for separate fields per kind of format)
 const FAMILY = [['Stored', 'As stored'], ['Float', 'Float'], ['MLX affine', 'Affine'], ['Dynamic', 'Dynamic'], ['MLX mixed', 'Mixed'],
@@ -81,7 +86,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       const { backend, ...rest } = D.spec;
       try {
         const p = await rpc('engine.plan', { repo: r, spec: { ...nest(rest), backend } });
-        if (n !== planSeq || r !== D.repo) return;
+        if (n !== planSeq || r !== D.repo || key !== JSON.stringify(D.spec)) return;
         D.plan = p; D.planKey = key; drawFoot(); D.ctx?.refresh(); D.parts?.(); D.speedReadout?.();
       } catch { /* the estimate stays */ }
     }, 220);
@@ -89,17 +94,21 @@ export function mountModelPanel({ toast = () => {} } = {}) {
 
   const stations = h('div', { class: 'dk-st' });
   const foot = h('div', { class: 'dk-foot' });
-  const fold = h('button', { type: 'button', class: 'nx-icon-btn dk-fold', 'aria-label': 'Fold the launch deck', 'data-tip': 'Fold (Esc)' }, '▴');
+  const fold = h('button', { type: 'button', class: 'nx-icon-btn dk-fold', 'aria-label': 'Fold the launch deck', 'data-note': 'bistro.deck-fold' }, '▴');
   fold.onclick = () => toggle(false);
   panel.append(stations, foot, fold);
 
+  const barAction = button => {
+    const component = S.comps[button.dataset.cid]?.p;
+    return component?.elem_id || (/^Model…?$/i.test(component?.value || '') ? 'nx-setup-action' : '');
+  };
   const sync = () => {
-    document.querySelectorAll('#bar-model button').forEach(b => {
-      if (!/^(model|setup)\b/i.test(b.textContent.trim())) return;
-      b.setAttribute('aria-expanded', String(open)); b.classList.toggle('mp-open', open);
-      const walker = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
-      for (let n = walker.nextNode(); n; n = walker.nextNode()) if (/model/i.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace(/model…?/i, 'Setup');
-    });
+    const button = [...bars.querySelectorAll('#bar-model button')].find(b => barAction(b) === 'nx-setup-action');
+    if (!button) return;
+    button.setAttribute('aria-expanded', String(open));
+    button.setAttribute('aria-controls', panel.id);
+    button.classList.toggle('mp-open', open);
+    if (button.textContent.trim() === 'Model…') button.textContent = 'Setup';
   };
 
   const val = k => D.spec[k] ?? D.rows[k]?.default;
@@ -108,6 +117,9 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   // A session temporarily overrides the saved local backend. Older preferences
   // stored the session in the backend slot and have no previous choice to recover.
   const preferredBackend = () => pf.get('remote_backend') || pf.get('backend', 'auto');
+  function saveChoices() {
+    pf.flush().catch(e => toast({ kind: 'err', title: 'Could not save Setup', text: e.message }));
+  }
   function chooseBackend(backend) {
     if (isRemote(backend)) pf.set('remote_backend', backend);
     else {
@@ -118,6 +130,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   const selectMachine = async s => {
     if (!pf) await modelPrefs;
     chooseBackend('remote:' + s.id);
+    saveChoices();
     toggle(true);
   };
   function restoreReleasedBackend(compute, redraw = true) {
@@ -127,6 +140,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const previous = pf.get('backend', 'auto');
     const restored = isRemote(previous) ? 'auto' : previous;
     chooseBackend(restored);
+    saveChoices();
     if (D.spec.backend === selected) {
       D.spec.backend = restored;
       D.plan = null;
@@ -143,11 +157,50 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }
   // a nested LoadSpec ({kv: {bits}, precision_plan: {mlp}}) as the deck's flat keys ('kv.bits', 'precision_plan.mlp')
   const flatSpec = o => { const flat = {}; const walk = (x, pre = '') => { for (const [k, v] of Object.entries(x || {})) { if (v && typeof v === 'object' && !Array.isArray(v)) walk(v, pre + k + '.'); else flat[pre + k] = v; } }; walk(o); return flat; };
+  function restoreDraft(saved) {
+    const { repo: _repo, backend: _backend, precision, ...rest } = saved || {};
+    if (precision && typeof precision === 'object') {
+      return flatSpec({ ...rest, precision: 'custom', precision_plan: precision });
+    }
+    return flatSpec(precision == null ? rest : { ...rest, precision });
+  }
+  const loadOptions = (r, backend) => rpc('engine.options', { repo: r, backend });
+  const optionRows = rows => Object.fromEntries(rows.map(row => [row.key, row]));
+  const routeChoices = ['precision', 'attention', 'kv.format', 'kv.bits', 'kv.device_format',
+    'speculative.mode', 'compile', 'kernel_policy'];
+  function readyDraft(saved, rows, backend) {
+    const spec = { ...saved, backend };
+    // An older implicit Off is Automatic. An explicit selection carries its pin.
+    if (rows['speculative.mode']?.default === 'auto' && spec['speculative.mode'] === 'off' && !spec['speculative.pinned']) {
+      delete spec['speculative.mode'];
+    }
+    for (const key of routeChoices) {
+      const row = rows[key];
+      if (!row) continue;
+      if (spec[key] == null || !row.available || (row.choices.length && !row.choices.some(choice => choice.value === spec[key]))) {
+        spec[key] = row.default;
+      }
+    }
+    if (spec.kernel_policy === 'auto' && isRemote(backend)) spec.compile = false;
+    return spec;
+  }
+  function rememberDraft(r, draft) {
+    const { backend, ...rest } = draft;
+    pf.set('spec:' + r, rest);
+  }
   function setv(k, v, redraw) {
-    D.spec[k] = v; D.remembered = false;
-    const { backend, ...rest } = D.spec;
-    pf.set('spec:' + D.repo, rest);
-    if (k === 'backend') { chooseBackend(v); draw(); return; }
+    if (D.repo !== repo()) return;
+    D.remembered = false;
+    if (k === 'backend') {
+      chooseBackend(v);
+      saveChoices();
+      draw();
+      return;
+    }
+    D.spec[k] = v;
+    if (k === 'speculative.mode') D.spec['speculative.pinned'] = v !== 'auto';
+    rememberDraft(D.repo, D.spec);
+    saveChoices();
     if (redraw) paint(); else drawFoot();
     askPlan();
   }
@@ -158,37 +211,54 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     if (!pf) await modelPrefs;
     restoreReleasedBackend(topic('compute').value, false);
     if (!r) {
-      stations.replaceChildren(h('div', { class: 'dk-empty' }, 'Choose a model in the Menu, or add one from the Hub.',
-        ' ', machineButton(selectMachine, { provider: 'colab', canUse: canUseMachine }),
-        ' ', machineButton(selectMachine, { provider: 'runpod', canUse: canUseMachine })));
+      stations.inert = false;
+      panel.classList.remove('loading');
+      stations.replaceChildren(h('div', { class: 'dk-empty', 'data-note': 'bistro.deck-model' }, 'Choose a model in the Menu, or add one from the Hub.',
+        ' ', h('span', info('compute'), machineButton(selectMachine, { provider: 'colab', canUse: canUseMachine })),
+        ' ', h('span', info('compute'), machineButton(selectMachine, { provider: 'runpod', canUse: canUseMachine }))));
       foot.replaceChildren();
       return;
     }
     panel.classList.add('loading');
+    stations.inert = true;
+    if (D.repo !== r) foot.replaceChildren();
     const backend = preferredBackend();
     let rows, facts, tele, rem = null, storage = null;
     const saved = pf.get('spec:' + r, null);
     try {
-      [rows, facts, tele, rem, storage] = await Promise.all([rpc('engine.options', { repo: r, backend }), rpc('engine.facts', { repo: r }),
+      [rows, facts, tele, rem, storage] = await Promise.all([loadOptions(r, backend), rpc('engine.facts', { repo: r }),
         rpc('frame.telemetry').catch(() => null),
         saved && Object.keys(saved).length ? null : rpc('engine.remembered', { repo: r }).catch(() => null),
         rpc('engine.storage_destinations').catch(() => null)]);
     } catch (e) {
+      if (n !== drawing || repo() !== r) return;
+      stations.inert = false;
       panel.classList.remove('loading');
-      stations.replaceChildren(h('div', { class: 'dk-empty err' }, String(e.message || e), e.action ? ' · ' + e.action : ''));
+      stations.replaceChildren(h('div', { class: 'dk-empty err', 'data-note': 'bistro.deck-model' }, String(e.message || e), e.action ? ' · ' + e.action : ''));
+      foot.replaceChildren();
       return;
     }
+    if (n !== drawing || repo() !== r) return;
+    const specStatus = await rpc('engine.spec_status', { repo: r, backend }).catch(() => null);
+    if (n !== drawing || repo() !== r) return;
     panel.classList.remove('loading');
-    if (n !== drawing || repo() !== r) return;   // the Menu moved on while we read
     D.repo = r; D.facts = facts; D.tele = tele; D.list = rows; D.storage = storage;
-    D.rows = Object.fromEntries(rows.map(x => [x.key, x]));
+    D.specStatus = specStatus;
+    D.rows = optionRows(rows);
+    D.rowsBackend = backend;
     D.remembered = false;
     if (rem && typeof rem === 'object') {
-      const { repo: _r, backend: _b, ...rest } = rem.spec || rem;
-      const flat = flatSpec(rest);
+      const flat = restoreDraft(rem.spec || rem);
       if (Object.keys(flat).length) { pf.set('spec:' + r, flat); D.remembered = true; }
     }
-    D.spec = { ...(pf.get('spec:' + r, {}) || {}), backend };
+    const stored = pf.get('spec:' + r, {}) || {};
+    D.spec = readyDraft(stored, D.rows, backend);
+    const { backend: _backend, ...normalized } = D.spec;
+    if (JSON.stringify(stored) !== JSON.stringify(normalized)) {
+      rememberDraft(r, D.spec);
+    }
+    saveChoices();
+    stations.inert = false;
     D.plan = null;
     paint();
     askPlan();
@@ -197,30 +267,31 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   // ── the stations ────────────────────────────────────────────────────────────────────────────────────────────
   function paint() {
     D.parts = null;
-    stations.replaceChildren(modelStation(), weightsStation(), contextStation(), speedStation(), adaptersStation());
-    for (const el of stations.children) if (!el.hasAttribute('data-more-watched')) { el.setAttribute('data-more-watched', ''); moreBelow(el); }
+    stations.replaceChildren(h('div', { class: 'dk-model' }, modelStation(), adaptersStation()),
+      h('div', { class: 'dk-decisions' }, weightsStation(), speculationStation()), contextStation(), speedStation());
     drawFoot();
   }
 
   function modelStation() {
-    const f = D.facts, q = f.quantized;
+    const f = D.facts;
     const stored = (f.parts || []).reduce((a, p) => a + (p.bytes || 0), 0);
     const can = [f.reasoning && 'thinks', f.tool_format && 'calls tools', f.vision && 'reads images', f.audio && 'hears audio',
       (f.parts || []).some(p => p.key === 'experts') && 'mixture of experts'].filter(Boolean);
     const lines = [
-      [f.family, f.params && count(f.params) + ' parameters', f.layers && f.layers + ' layers'],
-      [q ? (q.scheme + (q.bits ? ' ' + q.bits + '-bit' : '')) : f.dtype_stored, stored && bytes(stored) + ' on disk'],
-      [f.max_context && fmt(f.max_context) + ' context', f.vocab && fmt(f.vocab) + ' vocabulary'],
+      [f.params && count(f.params) + ' params', f.layers && f.layers + ' layers'],
+      [storedName(f), stored && bytes(stored)],
+      [f.max_context && fmt(f.max_context) + ' context'],
     ].map(l => l.filter(Boolean).join(' · ')).filter(Boolean);
     const card = Object.entries(f.defaults || {}).filter(([k, v]) => v && v.value != null && v.value !== '' && v.source
       && !/^bistro$/i.test(v.source) && ['temperature', 'top_p', 'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'max_new_tokens'].includes(k));
-    const st = h('div', { class: 'dk-s dk-model' },
-      h('div', { class: 'dk-name', 'data-tip': D.repo }, f.short_name || D.repo.split('/').pop()),
-      ...lines.map(l => h('div', { class: 'dk-fact' }, l)),
-      can.length ? h('div', { class: 'dk-can' }, can.join(' · ')) : null);
-    if (card.length) st.append(h('div', { class: 'dk-card has-info', 'data-tiph': 'From its own files',
-      'data-tipmd': 'Values this checkpoint recommends, which the BISTRO dials start from:\n\n' + card.map(([k, v]) => `- **${k.replace(/_/g, ' ')}** ${v.value} · ${v.source}`).join('\n') },
-      h('span', { class: 'dk-k' }, 'From its card'), ' ', card.map(([k, v]) => `${k.replace(/_p$/, '-p').replace(/_k$/, '-k').replace(/_/g, ' ')} ${v.value}`).join(' · ')));
+    const identity = [D.repo, f.family && 'Architecture ' + f.family, f.vocab && fmt(f.vocab) + ' vocabulary'].filter(Boolean).join(' · ');
+    const st = h('div', { class: 'dk-s dk-model-facts' },
+      h('div', { class: 'dk-name has-info', 'data-note': 'bistro.deck-model', 'data-tiph': 'Checkpoint', 'data-note-live': identity }, f.short_name || D.repo.split('/').pop()),
+      ...lines.map(l => h('div', { class: 'dk-fact has-info', 'data-note': 'bistro.deck-model', 'data-note-live': identity }, l)),
+      can.length ? h('div', { ...info('capabilities'), class: 'dk-can has-info' }, can.join(' · ')) : null);
+    if (card.length) st.append(h('details', { class: 'dk-card' },
+      h('summary', info('card'), 'Card defaults'),
+      h('div', {}, card.map(([k, v]) => `${k.replace(/_p$/, '-p').replace(/_k$/, '-k').replace(/_/g, ' ')} ${v.value}`).join(' · '))));
     const trust = D.rows.trust_remote_code;
     if (trust && (f.files || []).some(x => /\.py$/.test(x.name || x)))
       st.append(onoff({ label: 'Trust its code', note: note('trust_remote_code'), value: val('trust_remote_code'), disabled: !trust.available, why: trust.why_not,
@@ -236,20 +307,33 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   function storageSwitches() {
     const S2 = D.storage;
     if (!S2) return [];
-    const WHO = { models: ['Downloads', 'Where models downloaded from the Hub are saved. The library lists and runs models from every folder, so a change applies to new downloads only.'],
-      quantized: ['Quantized copies', 'Where a converted copy is written when the weights are quantized on load. It is saved once and reused from there.'] };
-    return Object.entries(WHO).filter(([k]) => S2[k]).map(([k, [label, tip]]) => {
-      const d = S2[k], has = id => (d.choices || []).find(c => c.id === id)?.root;
-      return stack(label, null, seg({ cls: 'dk-mini dk-wrap', label, value: d.selected,
-        options: [['internal', 'Internal'], ['external', 'External']].map(([v, l]) => ({ value: v, label: l, disabled: !has(v),
-          tipmd: has(v) ? tip + '\n\n`' + has(v) + '`' : 'No external drive is connected.' })),
-        onPick: v => rpc('engine.set_storage_destination', { kind: k, destination: v }).then(r => { D.storage = r; }, e => toast({ kind: 'err', text: String(e.message || e) })) }).el);
+    const kinds = { models: ['Downloads', 'bistro.deck-downloads'], quantized: ['Conversions', 'bistro.deck-quantized'] };
+    return Object.entries(kinds).filter(([k]) => S2[k]).map(([k, [label, key]]) => {
+      const d = S2[k], path = id => (d.choices || []).find(c => c.id === id)?.root;
+      const options = [['internal', 'Internal'], ['external', 'External']];
+      const choice = h('select', { class: 'in dk-sel has-info', 'aria-label': label, 'data-note': key },
+        ...options.map(([id, title]) => h('option', { value: id, disabled: !path(id) }, title)));
+      const sync = () => {
+        const selected = D.storage[k].selected;
+        choice.value = selected;
+        choice.dataset.noteOption = selected;
+        choice.dataset.noteLive = path(selected) || '';
+      };
+      sync();
+      choice.onchange = async () => {
+        const destination = choice.value;
+        choice.disabled = true;
+        try { D.storage = await rpc('engine.set_storage_destination', { kind: k, destination }); }
+        catch (e) { toast({ kind: 'err', text: String(e.message || e) }); }
+        finally { sync(); choice.disabled = false; }
+      };
+      return row(label, key, choice);
     });
   }
 
   function weightsStation() {
     const r = D.rows.precision;
-    const st = h('div', { class: 'dk-s dk-weights' }, head('Weights', note('precision'), glyph('carat', 'dk-orn')));
+    const st = h('div', { class: 'dk-s dk-weights' }, head('Weights', 'bistro.deck-weights'));
     if (!r) return st;
     const all = r.choices || [];
     const cur = String(val('precision') ?? 'keep');
@@ -261,7 +345,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const frac = b => (b && storedB ? b / storedB : null);
     const pane = h('div', { class: 'dk-wpane' });
     st.append(h('div', { class: 'dk-wgrid' }, seg({ cls: 'dk-fam', label: 'Kind of format', value: fam,
-      options: fams.map(([g, l]) => ({ value: g, label: g === 'Stored' && storedName(D.facts) ? storedName(D.facts) + ' · stored' : l })),
+      options: fams.map(([g, l]) => ({ value: g, label: g === 'Stored' ? 'Stored' : l, note: 'bistro.deck-weights', option: g })),
       onPick: g => { if (g === fam) return; const pick = all.find(c => c.value === FIRST[g] && famOf(c) === g) || all.find(c => famOf(c) === g); if (pick) setv('precision', pick.value, true); } }).el, pane));
     if (fam === 'MLX affine') {
       const m = AFF.exec(cur) || [, 4, 64];
@@ -269,10 +353,10 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       const mk = (b, g) => `mlx q${b}` + (g !== 64 ? `-g${g}` : '');
       const stops = [8, 6, 5, 4, 3, 2].filter(b => all.some(c => c.value === mk(b, 64)));
       pane.append(seg({ cls: 'dk-stops', label: 'Bits per weight', value: bits,
-        options: stops.map(b => { const c = all.find(x => x.value === mk(b, group)) || all.find(x => x.value === mk(b, 64)); return { value: b, label: b + '-bit', sub: bytes(c?.size_bytes), bar: frac(c?.size_bytes) }; }),
+        options: stops.map(b => { const c = all.find(x => x.value === mk(b, group)) || all.find(x => x.value === mk(b, 64)); return { value: b, label: b + '-bit', sub: bytes(c?.size_bytes), bar: frac(c?.size_bytes), note: 'bistro.deck-weight-bits', option: String(b), live: [c?.quality, c?.speed].filter(Boolean).join(' · ') }; }),
         onPick: b => setv('precision', mk(b, group), true) }).el,
-        row('Group', 'bistro.kv-group-size', seg({ cls: 'dk-mini', label: 'Group size', value: group,
-          options: [32, 64, 128].filter(g => all.some(c => c.value === mk(bits, g))).map(g => ({ value: g, label: String(g), tipmd: 'Weights share one scale and bias per group of this many values: smaller groups are more precise and slightly larger.' })),
+        row('Group', 'bistro.deck-weight-group', seg({ cls: 'dk-mini', label: 'Group size', value: group,
+          options: [32, 64, 128].filter(g => all.some(c => c.value === mk(bits, g))).map(g => ({ value: g, label: String(g), note: 'bistro.deck-weight-group', option: String(g) })),
           onPick: g => setv('precision', mk(bits, g), true) }).el));
     } else if (fam === 'Custom') {
       const parts = D.list.filter(x => String(x.key).startsWith('precision_plan.') && x.available !== false);
@@ -301,7 +385,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         const key = p.key.slice('precision_plan.'.length), v = String(val(p.key) ?? 'keep');
         const stored = size[key] ?? inFormat('keep', key), b = inFormat(v, key) ?? stored;
         const fill = stored && b ? Math.max(.02, Math.min(1, b / stored)) : 0;
-        const btn = h('button', { type: 'button', class: 'dk-part', 'aria-haspopup': 'menu', 'aria-label': `${p.label}: ${short(v)}, ${bytes(b)}` },
+        const btn = h('button', { type: 'button', class: 'dk-part has-info', 'data-note': note(p.key), 'aria-haspopup': 'menu', 'aria-label': `${p.label}: ${short(v)}, ${bytes(b)}` },
           name(PART_NAME[key] || p.label, note(p.key)), h('span', { class: 'dk-pv' }, short(v)),
           h('span', { class: 'dl-bar' }, h('i', { style: { width: (fill * 100).toFixed(1) + '%' } })), h('span', { class: 'dk-ps' }, bytes(b)));
         btn.onclick = () => pick(p, key, btn);
@@ -310,16 +394,17 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       drawParts();
       D.parts = drawParts;
       pane.append(ladder);
-    } else if (fam === 'Stored') {
-      pane.append(h('div', { class: 'dk-asis' }, storedStory(D.facts, val('backend'))));
-    } else {
+    } else if (fam !== 'Stored') {
       const inFam = all.filter(c => famOf(c) === fam);
       pane.append(seg({ cls: 'dk-stops', label: 'Format', value: cur,
-        options: inFam.map(c => ({ value: c.value, label: stopLabel(c), sub: bytes(c.size_bytes), bar: frac(c.size_bytes), full: c.label, tipmd: [c.note, c.quality, c.speed, c.source && 'Source: ' + c.source].filter(Boolean).join('\n\n') })),
+        options: inFam.map(c => ({ value: c.value, label: stopLabel(c), sub: bytes(c.size_bytes), bar: frac(c.size_bytes), full: c.label, note: 'bistro.deck-weights', option: fam, live: [c.note, c.quality, c.speed, c.source && 'Source · ' + c.source].filter(Boolean).join('\n\n') })),
         onPick: v => setv('precision', v, true) }).el);
     }
-    const facts = [curC?.value === 'keep' && storedName(D.facts) ? storedName(D.facts) + ', as the files hold it' : curC?.label, bytes(curC?.size_bytes), curC?.quality, curC?.speed].filter(Boolean).join(' · ');
-    st.append(h('div', { class: 'dk-read has-info', 'data-tiph': curC?.label || 'Precision', 'data-tipmd': [curC?.note, curC?.source && 'Source: ' + curC.source].filter(Boolean).join('\n\n') || 'The weights as the checkpoint stores them.' }, facts));
+    if (fam === 'Stored') {
+      const facts = [storedName(D.facts), bytes(curC?.size_bytes)].filter(Boolean).join(' · ');
+      if (facts) st.append(h('div', { class: 'dk-read has-info', 'data-note': 'bistro.deck-weights',
+        'data-note-option': fam, 'data-tiph': 'Stored weights', 'data-note-live': storedStory(D.facts, val('backend')) }, facts));
+    }
     return st;
   }
 
@@ -337,7 +422,13 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     }
     // the plan answers after the deck is drawn: redraw this station when its cache story changes
     const drawn = JSON.stringify(K || null);
-    D.ctx = { refresh: () => { if (JSON.stringify(D.plan?.kv || null) !== drawn && st.isConnected) st.replaceWith(contextStation()); } };
+    D.ctx = { refresh: () => {
+      if (JSON.stringify(D.plan?.kv || null) === drawn || !st.isConnected) return;
+      const next = contextStation();
+      const details = next.querySelector('.dk-cache-details');
+      if (details) details.open = !!st.querySelector('.dk-cache-details')?.open;
+      st.replaceWith(next);
+    } };
     const kf = D.rows['kv.format'];
     if (kf?.available && (kf.choices || []).length) {
       const cur = String(val('kv.format') ?? kf.default ?? 'auto');
@@ -346,47 +437,52 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       else st.append(row('Format', note('kv.format'), formatList(kf, cur)));
       const c = cur === 'auto' ? ((K?.formats || []).find(f => !f.exact) || (K?.formats || [])[0])
         : (kf.choices || []).find(x => x.value === cur)?.cache_format;
-      if (c) st.append(h('div', { class: 'dk-fact dk-kvf has-info', 'data-tiph': c.label, 'data-tipmd': evidenceMd(c) },
+      if (c) st.append(h('div', { class: 'dk-fact dk-kvf has-info', 'data-tiph': c.label,
+        'data-note': cacheFormatNote(c.id), 'data-note-live': evidenceMd(c) },
         [cur === 'auto' ? c.label : '', c.exact ? 'exact' : /^K\s?\S/.test(c.label.replace(/^\w+ · /, '')) && cur === 'auto' ? '' : `K ${c.k_bits}-bit · V ${c.v_bits}-bit`, c.group > 1 && !c.exact ? 'group ' + c.group : '', evidenceLine(c)].filter(Boolean).join(' · ')));
-      if (c && !c.exact) {
+      if (c && !c.exact && c.id !== 'lfm3-kv800') {
         const kb = D.rows['kv.boundary_layers'], ks = D.rows['kv.start'], kg = D.rows['kv.group'];
         if (kb?.available) st.append(dial({ label: 'Protect edges', note: note('kv.boundary_layers'), min: 0, max: Math.max(kb.max || 4, 1), step: 1,
-          value: +(val('kv.boundary_layers') ?? kb.default ?? 2), mark: kb.default, format: x => x ? x + ' + ' + x + ' layers' : 'none', onCommit: v => setv('kv.boundary_layers', v) }).el);
+          value: +(val('kv.boundary_layers') ?? kb.default ?? 2), mark: kb.default, format: x => x ? x + ' + ' + x : 'none', onCommit: v => setv('kv.boundary_layers', v) }).el);
         // under Automatic the plan picks the conversion point (only when the exact cache would stop fitting)
-        if (ks?.available && !(cur === 'auto' && D.spec['kv.start'] == null)) st.append(dial({ label: 'Compress from', note: note('kv.start'), min: 0, max: Math.max(ks.max || maxc, 1), step: 1, scale: 'log', snap: [0, ...POW2.filter(x => x < maxc)],
-          value: +val('kv.start') || 0, neutral: 0, offLabel: 'first token', onCommit: v => setv('kv.start', v) }).el);
+        if (ks?.available && c.id !== 'mlx-age-tiered' && !c.id.startsWith('mlx-turboquant-') &&
+            !(cur === 'auto' && D.spec['kv.start'] == null)) st.append(dial({ label: 'Compress at', note: note('kv.start'), min: 0, max: Math.max(ks.max || maxc, 1), step: 1, scale: 'log', snap: [0, ...POW2.filter(x => x < maxc)],
+          value: +val('kv.start') || 0, neutral: 0, offLabel: 'Start', onCommit: v => setv('kv.start', v) }).el);
         if (kg?.available && c.group !== null) st.append(row('Group', note('kv.group'), seg({ cls: 'dk-mini', value: +val('kv.group') || 64,
-          options: (kg.choices || []).map(x => ({ value: +x.value, label: x.label })), onPick: v => setv('kv.group', v) }).el));
+          options: (kg.choices || []).map(x => ({ value: +x.value, label: x.label, note: note('kv.group') })), onPick: v => setv('kv.group', v) }).el));
       }
     } else {
       // an engine without the format registry: the older bit-width control
       const kb = D.rows['kv.bits'];
       if (kb?.available) st.append(row('KV bits', note('kv.bits'), seg({ cls: 'dk-mini', label: 'KV precision', value: +val('kv.bits') || 0,
-        options: (kb.choices || []).map(c => ({ value: +c.value, label: +c.value ? String(c.value) : '16', tipmd: c.note || 'Full precision cache.' })).sort((a, b) => (b.value || 16) - (a.value || 16)),
+        options: (kb.choices || []).map(c => ({ value: +c.value, label: +c.value ? String(c.value) : '16', note: note('kv.bits'), live: c.note || 'Full precision cache.' })).sort((a, b) => (b.value || 16) - (a.value || 16)),
         onPick: v => setv('kv.bits', v, true) }).el));
     }
     const kd = D.rows['kv.device_format'];
     if (kd?.available && (kd.choices || []).length > 1 && !kf?.available) st.append(row('KV format', note('kv.device_format'), seg({ cls: 'dk-mini', value: val('kv.device_format'),
-      options: kd.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('kv.device_format', v) }).el));
+      options: kd.choices.map(c => ({ value: c.value, label: c.label, note: note('kv.device_format') })), onPick: v => setv('kv.device_format', v) }).el));
     // Prompt prefix reuse is on by default; its switch lives with the other cache settings.
     const kw = D.rows['kv.window'];
-    if (kw?.available) st.append(dial({ label: 'Rotating window', note: note('kv.window'), min: 0, max: Math.max(kw.max || maxc, 1), step: 1, scale: 'log',
+    if (kw?.available && val('kv.format') !== 'lfm3-kv800') st.append(dial({ label: 'Rotating window', note: note('kv.window'), min: 0, max: Math.max(kw.max || maxc, 1), step: 1, scale: 'log',
       snap: [0, ...POW2.filter(x => x < maxc)], value: +val('kv.window') || 0, neutral: 0, offLabel: 'off', onCommit: v => setv('kv.window', v, true) }).el);
-    if (K) st.append(...cacheStory(K));   // the readout after the controls it answers to
-    if (D.ctx) { st.setAttribute('data-more-watched', ''); moreBelow(st); }   // a redraw after the plan answers
+    if (K) st.append(...cacheStory(K));
     return st;
-  }
-  // a station taller than its box fades at the edge it continues past
-  function moreBelow(el) {
-    const mark = () => { el.toggleAttribute('data-more', el.scrollTop + el.clientHeight < el.scrollHeight - 2); el.toggleAttribute('data-more-t', el.scrollTop > 2); };
-    el.addEventListener('scroll', mark, { passive: true });
-    new ResizeObserver(mark).observe(el);
   }
   // what the cache does as a talk grows: its growth per 1K tokens, the policy's steps and the projection (engine.plan)
   function cacheStory(K) {
     const pol = K.policy || {}, out = [];
+    const cacheChoice = K.compression;
+    if (cacheChoice?.reason) {
+      const series = cacheChoice.decode ? [cacheChoice] : cacheChoice.comparisons || [];
+      const measured = series.flatMap(arm => Object.entries(arm.decode || {}).map(([n, r]) =>
+        Number.isFinite(r?.compressed) && Number.isFinite(r?.exact)
+          ? fmt(Number(n)) + ' tokens · ' + fmtName(arm.format) + ' · ' +
+            r.compressed.toFixed(1) + ' tok/s vs ' + r.exact.toFixed(1) + ' exact' : '')).filter(Boolean).join('\n\n');
+      out.push(h('div', { ...info('cache-verdict'), class: 'dk-fact has-info', 'data-note-live': measured },
+        cacheChoice.reason));
+    }
     const gk = K.growth_k_bytes_per_1k, gv = K.growth_v_bytes_per_1k;
-    if (gk != null || gv != null) out.push(h('div', { class: 'dk-kv has-info', 'data-tiph': 'Cache growth', 'data-tipmd': 'Bytes the cache adds for every 1,024 tokens of the talk, after its format, for this architecture' + (K.architecture ? ' (' + K.architecture + ')' : '') + '. ' + (K.basis || '') },
+    if (gk != null || gv != null) out.push(h('div', { class: 'dk-kv has-info', 'data-tiph': 'Cache growth', 'data-note': 'bistro.deck-cache-growth', 'data-note-live': K.basis || '' },
       '+' + bytes((gk || 0) + (gv || 0)) + ' per 1K tokens (K ' + bytes(gk || 0) + ' · V ' + bytes(gv || 0) + ')'));
     const at = n => fmt(n) + ' tokens';
     const STEP = {
@@ -394,6 +490,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         : sp.tokens > 1 ? 'exact until ' + at(sp.tokens - 1) + ', then the whole cache converts to ' + fmtName(sp.format)
         : fmtName(sp.format) + ' from the first token'; },
       format: sp => fmtName(sp.format) + ' cache',
+      age: sp => fmtName(sp.format) + ' ages older blocks from ' + at(sp.tokens),
+      kv800_window: sp => 'Two layers keep the first 4 and newest ' + at(sp.tokens - 4),
       disk: sp => 'older blocks move to disk from ' + at(sp.tokens),
       disk_capacity: sp => 'past ' + at(sp.tokens) + ' the disk tier needs more free space',
       host: () => 'cache pages kept in system memory beside the GPU',
@@ -403,18 +501,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     };
     const steps = (pol.steps || []).map(sp => (STEP[sp.kind] || (x => x.kind + ' at ' + at(x.tokens)))(sp));
     if (pol.prefix_reuse) steps.push('prompt prefixes reused' + (pol.prefix_disk_budget_bytes ? ', up to ' + bytes(pol.prefix_disk_budget_bytes) + ' kept on disk' : ''));
-    if (steps.length) out.push(h('div', { class: 'dk-pol' }, steps.map(t => h('div', null, t))));
     const P = K.projection || [];
-    if (P.length) {
-      const g = h('div', { class: 'dk-proj', role: 'table', 'aria-label': 'Cache as the talk grows' },
-        h('span', { class: 'dk-ph' }, 'tokens'), h('span', { class: 'dk-ph' }, 'memory'), h('span', { class: 'dk-ph' }, 'disk'), h('span', { class: 'dk-ph' }, 'decode'));
-      for (const r of P) {
-        const dec = r.decode || {};
-        g.append(h('span', null, fmt(r.tokens)), h('span', null, r.resident_bytes != null ? bytes(r.resident_bytes) : '—'), h('span', null, r.disk_bytes ? bytes(r.disk_bytes) : '—'),
-          h('span', { class: 'has-info', 'data-tiph': 'Decode speed', 'data-tipmd': dec.basis || '' }, dec.tok_s != null ? (dec.kind === 'estimate' ? '≈' : '') + dec.tok_s.toFixed(1) + ' tok/s' : '—'));
-      }
-      out.push(g);
-    }
+    const details = h('details', { class: 'dk-cache-details' }, h('summary', info('cache-policy'), 'Cache tiers & projection'));
+    if (steps.length) details.append(h('ul', { class: 'dk-pol' }, steps.map(t => h('li', null, t))));
+    if (P.length) details.append(h('div', { class: 'dk-proj', 'aria-label': 'Cache as the talk grows' }, P.map(r => {
+      const dec = r.decode || {};
+      return h('div', { ...info('cache-projection'), 'data-note-live': dec.basis || '' },
+        h('span', {}, fmt(r.tokens) + ' tokens'),
+        r.resident_bytes != null ? h('span', {}, bytes(r.resident_bytes) + ' RAM') : null,
+        r.disk_bytes ? h('span', {}, bytes(r.disk_bytes) + ' disk') : null,
+        dec.tok_s != null ? h('span', {}, (dec.kind === 'estimate' ? '≈' : '') + dec.tok_s.toFixed(1) + ' tok/s') : null);
+    })));
+    if (steps.length || P.length) out.push(details);
     return out;
   }
   const fmtOf = id => (D.rows['kv.format']?.choices || []).find(x => x.value === id)?.cache_format || (D.plan?.kv?.formats || []).find(f => f.id === id);
@@ -426,9 +524,11 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     return kl != null ? 'KL ' + (+kl).toPrecision(2) + ' measured' : e.decode_tok_s != null ? e.decode_tok_s + ' tok/s measured' : '';
   }
   function evidenceMd(c) {
-    const rows = (c.evidence || []).map(e => '- ' + Object.entries(e).filter(([, v]) => v != null && v !== '').map(([k, v]) => `**${k.replace(/_/g, ' ')}** ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · '));
+    const rows = (c.evidence || []).map(e => Object.entries(e)
+      .filter(([, v]) => ['string', 'number'].includes(typeof v) && v !== '')
+      .map(([k, v]) => `**${k.replace(/_/g, ' ')}** ${v}`).join(' · ')).filter(Boolean);
     return [c.label + (c.exact ? ' keeps every value exactly.' : ` stores keys at ${c.k_bits} bits and values at ${c.v_bits} bits${c.group ? ', one scale per ' + c.group + ' values' : ''}.`),
-      rows.length ? 'Measurements (each names its model, backend and context):\n\n' + rows.join('\n') : 'No measurement for this format yet.'].join('\n\n');
+      rows.length ? 'Measurements (each names its model, backend and context):\n\n' + rows.map(row => '- ' + row).join('\n') : 'No measurement for this format yet.'].join('\n\n');
   }
   // llama.cpp takes a key type and a value type: two short pickers instead of every pair in one list
   function typePair(pairs, cur) {
@@ -436,9 +536,9 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const rank = t => (order.indexOf(t) + 1 || order.length + 1);
     const types = i => [...new Set(pairs.map(c => c.cache_format.server_types[i]))].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
     const now = pairs.find(c => c.value === cur)?.cache_format.server_types;
-    const ks = h('select', { class: 'in dk-sel', 'aria-label': 'Key cache type' }, h('option', { value: 'auto' }, 'Automatic'),
+    const ks = h('select', { class: 'in dk-sel has-info', 'data-note': 'bistro.kv-format', 'aria-label': 'Key cache type' }, h('option', { value: 'auto' }, 'Automatic'),
       ...types(0).map(t => h('option', { value: t }, t)));
-    const vs = h('select', { class: 'in dk-sel', 'aria-label': 'Value cache type' }, ...types(1).map(t => h('option', { value: t }, t)));
+    const vs = h('select', { class: 'in dk-sel has-info', 'data-note': 'bistro.kv-format', 'aria-label': 'Value cache type' }, ...types(1).map(t => h('option', { value: t }, t)));
     ks.value = now ? now[0] : 'auto';
     vs.value = now ? now[1] : ks.value !== 'auto' ? ks.value : 'f16';
     const pick = () => {
@@ -452,12 +552,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const keys = row('Keys', note('kv.format'), ks), values = row('Values', note('kv.format'), vs);
     return now ? [keys, values] : [keys];
   }
+  function cacheFormatNote(id) {
+    if (id === 'lfm3-kv800') return 'bistro.kv-format-kv800';
+    if (id === 'mlx-age-tiered') return 'bistro.kv-format-age';
+    if (String(id).startsWith('mlx-turboquant-')) return 'bistro.kv-format-turbo';
+    return 'bistro.kv-cache-format';
+  }
   // the format list: grouped, since there are many (exact, affine pairs, rotated, fused kernels, server types)
   function formatList(r, cur) {
-    const s = h('select', { class: 'in dk-sel', 'aria-label': r.label || 'Cache format' });
+    const s = h('select', { class: 'in dk-sel has-info', 'data-note': 'bistro.kv-cache-format', 'aria-label': r.label || 'Cache format' });
     const groups = new Map();
     const kind = c => { const f = c.cache_format || {}, t = c.value + ' ' + c.label;
-      return c.value === 'auto' ? 'Automatic' : f.exact ? 'Exact' : /^fused/i.test(c.value) ? 'Fused kernels'
+      return c.value === 'auto' ? 'Automatic' : f.exact ? 'Exact' : c.value === 'lfm3-kv800' ? 'LFM3' : c.value === 'mlx-age-tiered' ? 'Age-tiered' : /^fused/i.test(c.value) ? 'Fused kernels'
         : (f.server_types || []).length ? 'Keys ' + f.server_types[0] : /turbo|polar|qjl|velox|rot|hadamard|codebook/i.test(t) ? 'Rotated and codebook' : 'Integer groups'; };
     for (const c of r.choices || []) { const k = kind(c); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
     for (const [k, list] of groups) {
@@ -474,12 +580,16 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const choices = D.rows.backend?.choices || [], backend = val('backend') || 'auto';
     const selected = choices.find(c => c.value === backend && isRemote(c.value));
     const active = topic('compute').value?.sessions.find(s => 'remote:' + s.id === backend);
+    const machines = ['colab', 'runpod'].map(provider => h('span', info('compute'), machineButton(selectMachine, {
+      provider, label: active?.provider === provider && selected ? selected.label + '…' : undefined,
+      selected: active?.provider === provider, canUse: canUseMachine,
+    })));
     return [stack('Backend', note('backend'), seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Backend', value: backend,
       options: choices.filter(c => !isRemote(c.value)).map(c => ({ value: c.value,
-        label: c.value === 'torch-mps' ? 'Torch' : c.label.replace(/^Torch · /, '') })), onPick: v => setv('backend', v) }).el),
-      h('div', { class: 'nx-remote-actions' }, ['colab', 'runpod'].map(provider => machineButton(selectMachine, {
-        provider, label: active?.provider === provider && selected ? selected.label + '…' : undefined,
-        selected: active?.provider === provider, canUse: canUseMachine })))];
+        label: c.value === 'torch-mps' ? 'Torch' : c.label.replace(/^Torch · /, ''), note: note('backend'), option: c.value })),
+      onPick: v => setv('backend', v) }).el),
+      h('details', { class: 'dk-compute', open: !!active }, h('summary', info('compute'), 'Compute sessions'),
+        h('div', { class: 'nx-remote-actions' }, machines))];
   }
   const PERF_LABELS = { bytes: 'Weight and cache bandwidth', compute: 'Compute', passes: 'Intermediate traffic',
     launches: 'Dispatch', syncs: 'Synchronization', io: 'Storage I/O', host: 'Host',
@@ -514,7 +624,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         .map(([key, secs]) => `${labels[key]} ${perfShare(secs / side.tokens, side.wall_s_per_token)}`).join(' · ');
     };
     const row = (name, cells) => cells.some(cell => cell !== '—')
-      ? h('tr', {}, h('th', { scope: 'row' }, name), ...cells.map(s => h('td', {}, s))) : null;
+      ? h('tr', {}, h('th', { scope: 'row' }, name), ...cells.map(s => h('td', s === '—' ? { 'aria-label': 'Unavailable' } : {}, s === '—' ? '' : s))) : null;
     const rows = [
       ...Object.keys(PERF_LABELS).slice(0, 7).map(key => row(PERF_LABELS[key], values(key))),
       row('Unattributed', ['—', ...measured(side => perfShare(side.unattributed_s_per_token, side.wall_s_per_token))]),
@@ -524,7 +634,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       row('Gap to roofline', ['—', ...measured(side => perfShare(side.wall_gap_s_per_token, side.wall_s_per_token))]),
     ].filter(Boolean);
     if (!rows.length) return null;
-    return h('div', { class: 'dk-perf-window' }, h('table', { class: 'dk-perf-table', 'aria-label': label },
+    return h('div', { class: 'dk-perf-window has-info', 'data-note': 'bistro.deck-performance' }, h('table', { class: 'dk-perf-table', 'aria-label': label },
       h('thead', {}, h('tr', {}, ...[label, 'Roofline', ...(before ? [after ? 'Before' : 'Measured'] : []),
         ...(after ? ['After'] : [])]
         .map(s => h('th', { scope: 'col' }, s)))),
@@ -560,10 +670,10 @@ export function mountModelPanel({ toast = () => {} } = {}) {
         const range = Number.isFinite(ci.low) ? `${ci.low.toFixed(2)}–${ci.high.toFixed(2)}×` : 'unresolved';
         return [h('div', { class: 'dk-perf-meta' }, `${name} · ${range} · ${ci.samples} pairs`)];
       });
-      return h('details', {}, h('summary', {}, arm.label), h('div', { class: 'dk-perf-meta' },
+      return h('details', {}, h('summary', info('performance'), arm.label), h('div', { class: 'dk-perf-meta' },
         [PERF_OUTCOMES[arm.outcome], arm.reason, gain].filter(Boolean).join(' · ')), ...intervals, ...rows);
     });
-    if (attention?.windows) arms.push(h('details', {}, h('summary', {}, `Attention · ${attention.label}`),
+    if (attention?.windows) arms.push(h('details', {}, h('summary', info('fused-attention'), `Attention · ${attention.label}`),
       ...Object.entries(attention.windows).map(([label, pair]) => perfTable(label, pair.before, pair.after))));
     const bounds = Object.entries(plan?.bounds || {}).map(([phase, bound]) =>
       perfTable(`${PERF_LABELS[phase] || phase} · ${bound.tokens} ${bound.tokens === 1 ? 'token' : 'tokens'}`,
@@ -573,20 +683,69 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     if (!baseline.length && !arms.length && !bounds.length && !Object.keys(candidates).length) return null;
     const headroom = machine?.memory?.available_bytes;
     const metal = Object.values(machine?.topology?.executors || {}).find(executor => typeof executor.unified === 'boolean');
-    const deviceName = metal?.name || machine?.device?.replace(/^(mps|mlx|cpu|cuda):/, '');
-    const device = [deviceName, metal ? (metal.unified ? 'Unified memory' : 'Dedicated GPU memory') : '',
+    const device = [metal ? (metal.unified ? 'Shared memory' : 'Dedicated memory') : '',
       Number.isFinite(headroom) ? `${(headroom / GB).toFixed(1)} GiB headroom` : '']
       .filter(Boolean).join(' · ');
-    return h('details', { class: 'dk-perf' }, h('summary', { 'data-tiph': 'Performance breakdown',
-      'data-tipmd': 'Each roofline is the token rate implied by one resource limit. Measured terms are shares of the step. '
-        + 'The gap is the share of elapsed time above the whole-step estimate. Overlapping observations can exceed '
-        + 'the exclusive shares. A dash marks a quantity with no priced or measured value.' }, 'Performance breakdown'),
-      h('div', { class: 'dk-perf-meta' }, device),
+    return h('details', { class: 'dk-perf' }, h('summary', info('performance'), 'Performance breakdown'),
+      device ? h('div', { class: 'dk-perf-meta has-info', 'data-note': 'bistro.deck-fit' }, device) : null,
       ...Object.values(candidates).map(item =>
-        h('div', { class: 'dk-perf-meta', 'data-tiph': item.label, 'data-tipmd': item.probe_detail || item.reason },
-          [item.label, item.reason].filter(Boolean).join(' · '))),
-      baseline.length ? h('details', {}, h('summary', {}, 'Built-in'), ...baseline) : null, ...arms,
-      bounds.length ? h('details', {}, h('summary', {}, 'Checkpoint estimates'), ...bounds) : null);
+        h('div', { class: 'dk-perf-meta has-info', 'data-tiph': item.label,
+          'data-note': /flash attention/i.test(item.label) ? 'bistro.deck-fused-attention' : 'bistro.deck-performance',
+          'data-note-live': item.probe_detail || item.reason }, item.label)),
+      baseline.length ? h('details', {}, h('summary', info('performance'), 'Built-in'), ...baseline) : null, ...arms,
+      bounds.length ? h('details', {}, h('summary', info('performance'), 'Checkpoint estimates'), ...bounds) : null);
+  }
+
+  const SPEC_LABEL = { dflash: 'DFlash', mtp: 'checkpoint MTP', drafter: 'draft model', self: 'self-speculation', suffix: 'suffix decoding', lookup: 'prompt lookup', off: 'off' };
+  const SPEC_PIN = { 'mtp': 'mtp', 'draft model': 'drafter', 'block drafter': 'drafter', 'eagle': 'drafter',
+    'self · early exit': 'self', 'self · layer skip': 'self', 'prompt lookup': 'lookup' };
+  function dflashStatus(chosen) {
+    if (chosen?.rung !== 'dflash') return '';
+    if (chosen.pending) return 'DFlash · fetching draft';
+    return chosen.dflash_state === 'loaded' ? 'DFlash · draft loaded' : 'DFlash';
+  }
+  function specReadout(mode, live) {
+    const v = D.specStatus || {};
+    const chosen = live?.execution?.speculative || v.chosen || {};
+    const auto = mode === 'auto';
+    const rung = auto ? (((v.rung && v.samples) ? v.rung : chosen.rung) || v.rung || '') : (SPEC_PIN[mode] || 'off');
+    // `adaptive` marks the explicit custom_class proposer; Automatic on vLLM runs vLLM's own n-gram lookup.
+    const isAdaptive = !!chosen.adaptive;
+    const onVllm = v.runtime === 'vllm-cuda' || chosen.method === 'ngram';
+    const rungLabel = (rung === 'lookup' && isAdaptive) ? 'adaptive lookup' : (SPEC_LABEL[rung] || chosen.mode || v.mode || 'Resolving');
+    const parts = [];
+    if (auto) {
+      if (!live && !chosen.rung && !v.rung) parts.push('Chooses on load');
+      else if (rung === 'dflash' && dflashStatus(chosen)) parts.push(dflashStatus(chosen));
+      else parts.push(rungLabel);
+      if (rung !== 'dflash' && chosen.pending) parts.push('draft model fetching · prompt lookup meanwhile');
+      else if (chosen.repo && rung !== 'drafter' && rung !== 'dflash') parts.push('draft model loading at the next reply');
+    } else {
+      parts.push('Pinned', SPEC_LABEL[rung] || mode);
+      if (!live) return null;
+    }
+    const same = !v.rung || v.rung === rung;
+    if (same && v.samples) {
+      if (v.acceptance != null) parts.push(`${Math.round(100 * v.acceptance)}% accepted`);
+      else if (v.drafted === 0) parts.push(isAdaptive ? '0 spurious drafts' : 'acceptance pending');
+      if (v.tok_s) parts.push(`${v.tok_s.toFixed(1)} tok/s` + (v.plain_tok_s ? ` · plain ${v.plain_tok_s.toFixed(1)}` : ''));
+      if (v.guard || chosen.guard) parts.push(onVllm ? '4-gram matches only' : isAdaptive ? 'gated on plain prompts' : 'gated until acceptance returns');
+      const lost = (v.lost || []).map(x => SPEC_LABEL[x] || x);
+      if (lost.length) parts.push('stepped down from ' + lost.join(', '));
+    } else if (auto && (v.guard || chosen.guard)) {
+      parts.push(onVllm ? '4-gram matches only, from an earlier run' : isAdaptive ? 'guarded from prior run' : 'gated until acceptance returns');
+    } else if (!auto && v.mode) {
+      parts.push(`last measured as ${SPEC_LABEL[v.rung] || v.rung}`);
+    }
+    const liveNote = chosen.reason || v.reason || '';
+    return h('div', { class: 'dk-note dk-spec-live has-info', 'data-note': 'bistro.speculation-live',
+      ...(liveNote ? { 'data-note-live': liveNote } : {}) }, parts.join(' · '));
+  }
+
+  function liveExecution() {
+    const state = topic('engine').value;
+    const backend = val('backend');
+    return state?.repo === D.repo && (state.backend === backend || backend === 'auto') ? state : null;
   }
 
   function speedStation() {
@@ -594,12 +753,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     D.backendControls = D.rows.backend ? h('div', { class: 'dk-backend-options' }, backendControls()) : null;
     if (D.backendControls) st.append(D.backendControls);
     const a = D.rows.attention;
-    if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', note('attention'), seg({ cls: 'dk-mini dk-names dk-wrap', value: val('attention') || 'auto',
-      options: a.choices.map(c => ({ value: c.value, label: c.label })), onPick: v => setv('attention', v) }).el));
+    if (a?.available && (a.choices || []).length > 1) st.append(stack('Attention', 'bistro.deck-attention', seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Attention', value: val('attention') || 'auto',
+      options: a.choices.map(c => ({ value: c.value, label: c.label, note: 'bistro.deck-attention', option: c.value })), onPick: v => setv('attention', v) }).el));
+    // CUDA machines (a Compute session or a local NVIDIA GPU): decode graphs and the serving batch, read by vLLM
+    const g = D.rows.cuda_graphs, mb = D.rows.max_batch;
+    if (g?.available && (g.choices || []).length > 1) st.append(stack('CUDA graphs', 'bistro.deck-cuda-graphs', seg({ cls: 'dk-mini dk-names dk-wrap', label: 'CUDA graphs',
+      value: val('cuda_graphs') || g.default || 'auto',
+      options: g.choices.map(c => ({ value: c.value, label: c.label, note: 'bistro.deck-cuda-graphs', option: c.value })), onPick: v => setv('cuda_graphs', v) }).el));
+    if (mb?.available) st.append(dial({ label: 'Batch size', note: 'bistro.deck-max-batch', min: mb.min || 1, max: mb.max || 32, step: mb.step || 1,
+      value: +(val('max_batch') ?? mb.default ?? 8), mark: mb.default, format: x => x === 1 ? '1 request' : x + ' requests', onCommit: v => setv('max_batch', v) }).el);
     const c = D.rows.compile;
     const k = D.rows.kernel_policy, measuring = k?.available && val('kernel_policy') === 'auto';
-    const state = topic('engine').value;
-    const live = state?.repo === D.repo && (state?.backend === val('backend') || val('backend') === 'auto') ? state : null;
+    const live = liveExecution();
     const result = kernelReceipt(live);
     if (c) {
       const compile = onoff({ label: 'Compile', note: note('compile'), value: measuring ? false : val('compile'),
@@ -644,6 +809,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       }
       st.append(compile);
     }
+    if (k && !k.available && !result) st.append(h('div', { class: 'dk-fact has-info',
+      'data-note': note('kernel_policy'), 'data-note-option': 'builtin', 'data-note-live': k.why_not || '' }, 'Built-in kernels'));
     if (k?.available) {
       const selector = seg({ cls: 'dk-mini dk-names dk-wrap', label: k.label, value: val('kernel_policy') || 'builtin',
         options: k.choices.map(c => ({ ...c, note: note('kernel_policy'), option: c.value })),
@@ -658,7 +825,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
           return [arm.label, arm.reason, ...setup, ...first].filter(Boolean).join(' · ');
         }) || [];
         st.append(h('span', { class: 'dk-note has-info', 'data-tiph': 'Kernel measurement',
-          'data-tipmd': [result.reason, result.activation_error, ...timings].filter(Boolean).join('\n\n') },
+          'data-note': note('kernel_policy'), 'data-note-live': [result.reason, result.activation_error, ...timings].filter(Boolean).join('\n\n') },
           [result.label, elapsed].filter(Boolean).join(' · ')));
       }
     }
@@ -670,19 +837,6 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     };
     D.speedReadout();
     st.append(performance);
-    const s = D.rows['speculative.mode'];
-    if (s?.available) {
-      const mode = val('speculative.mode') || 'off';
-      st.append(stack('Speculative decoding', note('speculative.mode'), seg({ cls: 'dk-mini dk-names dk-wrap', value: mode,
-        options: (s.choices || []).map(x => ({ value: x.value, label: x.label.replace(/^Self · /, 'Self ') })), onPick: v => setv('speculative.mode', v, true) }).el));
-      if (mode !== 'off') {
-        const dr = D.rows['speculative.repo'];
-        if (dr?.available && /draft/.test(mode)) st.append(row('Draft model', note('speculative.repo'), text(dr, 'repo id or folder', v => setv('speculative.repo', v))));
-        const dt = D.rows['speculative.tokens'];
-        if (dt && mode !== 'prompt lookup') st.append(dial({ label: 'Draft tokens', note: note('speculative.tokens'), min: dt.min || 1, max: dt.max || 16, step: 1,
-          value: +val('speculative.tokens') || 4, mark: dt.default, onCommit: v => setv('speculative.tokens', v) }).el);
-      }
-    }
     for (const k of ['offload.gpu_layers', 'offload.resident_blocks', 'offload.expert_slots']) {
       const o = D.rows[k];
       if (!o?.available) continue;
@@ -693,22 +847,44 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     return st;
   }
 
+  function speculationStation() {
+    const s = D.rows['speculative.mode'];
+    if (!s?.available) return null;
+    const st = h('div', { class: 'dk-s dk-spec' }, head('Speculative decoding', note('speculative.mode')));
+    const mode = val('speculative.mode') || s.default || 'auto';
+    st.append(seg({ cls: 'dk-mini dk-names dk-wrap', label: 'Speculative decoding', value: mode,
+      options: (s.choices || []).map(x => ({ value: x.value, label: x.label.replace(/^Self · /, 'Self '),
+        note: note('speculative.mode'), option: x.value })), onPick: v => setv('speculative.mode', v, true) }).el);
+    if (mode !== 'off') {
+      const dr = D.rows['speculative.repo'];
+      if (dr?.available && /draft/.test(mode)) st.append(stack('Draft checkpoint', note('speculative.repo'), text(dr, 'repo id or folder', v => setv('speculative.repo', v))));
+      const dt = D.rows['speculative.tokens'];
+      if (dt) st.append(dial({ label: 'Draft tokens', note: note('speculative.tokens'), min: dt.min || 1, max: dt.max || 16, step: 1,
+        value: +val('speculative.tokens') || 4, mark: dt.default, onCommit: v => setv('speculative.tokens', v) }).el);
+    }
+    const readout = specReadout(mode, liveExecution());
+    if (readout) st.append(readout);
+    return st;
+  }
+
   function adaptersStation() {
-    const st = h('div', { class: 'dk-s dk-adapt' }, head('Adapters', 'bistro.peft-adapter'));
+    const st = h('div', { class: 'dk-s dk-adapt' }, head('Adapters', 'bistro.deck-adapter'));
     const p0 = D.rows['adapters.0.path'];
     if (!p0) return st;
-    if (!p0.available) { st.append(h('div', { class: 'dk-none has-info', 'data-tiph': 'Adapters', 'data-tipmd': p0.why_not }, 'Not on this backend')); return st; }
+    if (!p0.available) { st.append(h('div', { class: 'dk-none has-info', 'data-note': 'bistro.deck-adapter', 'data-note-live': p0.why_not }, 'Unavailable')); return st; }
     const has = i => !!String(val(`adapters.${i}.path`) || '').trim();
     const slot = i => {
       const pr = D.rows[`adapters.${i}.path`], wr = D.rows[`adapters.${i}.weight`];
-      return [text(pr, i ? 'a second, to mix in' : 'repo or folder', v => setv(`adapters.${i}.path`, v, !!v !== has(i))),
+      const ph = i === 0 ? 'Repo or folder' : i === 1 ? 'Second adapter' : 'Third adapter';
+      return [text(pr, ph, v => setv(`adapters.${i}.path`, v, !!v !== has(i))),
         has(i) ? adapterKind(String(val(`adapters.${i}.path`)).trim()) : null,
-        has(i) && wr ? dial({ label: 'Weight', note: 'bistro.adapter-1-weight', min: -1, max: 2, step: .05, value: +(val(`adapters.${i}.weight`) ?? wr.default), mark: wr.default, onCommit: v => setv(`adapters.${i}.weight`, v) }).el : null];
+        has(i) && wr ? dial({ label: 'Weight', note: 'bistro.deck-adapter-weight', min: -1, max: 2, step: .05, value: +(val(`adapters.${i}.weight`) ?? wr.default), mark: wr.default, onCommit: v => setv(`adapters.${i}.weight`, v) }).el : null];
     };
     st.append(...slot(0).filter(Boolean));
     if (has(0) && D.rows['adapters.1.path']) st.append(...slot(1).filter(Boolean));
+    if (has(0) && has(1) && D.rows['adapters.2.path']) st.append(...slot(2).filter(Boolean));
     const mg = D.rows['adapters.merge'];
-    if (mg && has(0)) st.append(onoff({ label: 'Merge into the base', note: 'bistro.merge-into-base-weights', value: val('adapters.merge'), disabled: !mg.available, why: mg.why_not, onChange: v => setv('adapters.merge', v) }).el);
+    if (mg && has(0)) st.append(onoff({ label: 'Merge into base', note: 'bistro.deck-adapter-merge', value: val('adapters.merge'), disabled: !mg.available, why: mg.why_not, onChange: v => setv('adapters.merge', v) }).el);
     return st;
   }
 
@@ -726,7 +902,8 @@ export function mountModelPanel({ toast = () => {} } = {}) {
       line.textContent = bits.join(' · ');
       line.className = 'dk-fact dk-akind has-info';
       line.dataset.tiph = info.label;
-      line.dataset.tipmd = [info.targets?.length ? 'Targets: ' + info.targets.slice(0, 12).map(t => '`' + t + '`').join(', ') + (info.targets.length > 12 ? ' …' : '') : '',
+      line.dataset.note = 'bistro.deck-adapter';
+      line.dataset.noteLive = [info.targets?.length ? 'Targets: ' + info.targets.slice(0, 12).map(t => '`' + t + '`').join(', ') + (info.targets.length > 12 ? ' …' : '') : '',
         info.mergeable === false ? 'Its effect is not a change to weights, so it cannot be merged into the base.' : '', info.path ? '`' + info.path + '`' : ''].filter(Boolean).join('\n\n') || info.label;
     };
     if (KINDS.has(path)) fill(KINDS.get(path));
@@ -734,9 +911,9 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     return line;
   }
 
-  // a native list for long choice sets (per-part precision, GGUF files): a dropdown is right when there are many
+  // a dropdown for long choice sets (per-part precision, GGUF files): a dropdown is right when there are many
   function select(r, onPick, label = c => c.label) {
-    const s = h('select', { class: 'in dk-sel', 'aria-label': r.label });
+    const s = h('select', { class: 'in dk-sel has-info', 'data-note': note(r.key), 'aria-label': r.label });
     for (const c of r.choices || []) s.append(h('option', { value: c.value, title: c.label }, label(c)));
     s.value = val(r.key) ?? r.default ?? '';
     s.onchange = () => onPick(s.value);
@@ -744,7 +921,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   }
   // an identifier (a repository id or a folder): the one kind of value a person does type
   function text(r, placeholder, onSet) {
-    const i = h('input', { class: 'in dk-in', value: val(r.key) || '', placeholder, spellcheck: 'false', 'aria-label': r.label });
+    const i = h('input', { class: 'in dk-in has-info', 'data-note': note(r.key), value: val(r.key) || '', placeholder, spellcheck: 'false', 'aria-label': r.label });
     i.onchange = () => onSet(i.value.trim());
     return i;
   }
@@ -792,7 +969,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     per_layer: 'Per-layer embeddings', vision: 'Vision', audio: 'Audio', other: 'Other' };
   const planNow = () => (D.plan && D.planKey === JSON.stringify(D.spec) && D.plan.memory?.total_bytes ? D.plan : null);
   function drawFoot() {
-    if (!D.facts) return;
+    if (!D.facts || D.repo !== repo()) return;
     let { total, free, reserve, room, w, rt } = budget();
     const P = planNow();
     if (P) {
@@ -803,18 +980,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     // the cache at start (the engine's runway); it grows from there by the policy, never sized at the whole context
     const kv = P ? (P.kv?.peak_bytes ?? P.kv?.bytes ?? 0) : kvBytes(Math.min(+val('context') || D.facts.max_context || 4096, 4096));
     const need = w + kv + rt;
-    const part = (cls, b, label) => b > 0 && total ? h('span', { class: 'dk-m ' + cls, style: { width: Math.min(100, 100 * b / total).toFixed(2) + '%' }, 'data-tiph': label, 'data-tip': label + ' · ' + bytes(b) }) : null;
+    const part = (cls, b, label) => b > 0 && total ? h('span', { class: 'dk-m ' + cls, style: { width: Math.min(100, 100 * b / total).toFixed(2) + '%' }, 'data-tiph': label, 'data-note': 'bistro.deck-fit', 'data-note-live': label + ' · ' + bytes(b) }) : null;
     const used = total ? Math.max(0, total - free) : 0;
-    const bar = h('div', { class: 'dk-mem', role: 'img', 'aria-label': 'Memory after loading' },
+    const bar = h('div', { class: 'dk-mem', role: 'img', 'aria-label': 'Memory after loading', 'data-note': 'bistro.deck-fit' },
       part('other', used, 'In use by everything else on this machine'), part('w', w, 'Weights'), part('kv', kv, 'KV cache at start (it grows as the talk does)'), part('rt', rt, 'Runtime'),
-      total ? h('span', { class: 'dk-res', style: { width: (100 * reserve / total).toFixed(2) + '%' }, 'data-tip': 'The reserve the memory watchdog keeps free · ' + bytes(reserve) }) : null);
+      total ? h('span', { class: 'dk-res', style: { width: (100 * reserve / total).toFixed(2) + '%' }, 'data-note': 'bistro.deck-fit', 'data-note-live': 'Memory held in reserve · ' + bytes(reserve) }) : null);
     let fits = !total || need <= room, tight = fits && total && need > .85 * room;
-    let verdict = !total ? 'Memory unknown' : !fits ? `Over by ${bytes(need - room)} · the rest streams from disk, slower`
+    let verdict = !total ? 'Memory unknown' : !fits ? `Over by ${bytes(need - room)}`
       : tight ? `Tight · ${bytes(room - need)} to spare` : `Fits · ${bytes(room - need)} to spare`;
     const st = P?.fit?.status;
     if (P && P.fit?.summary && st !== 'unknown') {   // the engine's verdict for exactly this setup, with its route and cache policy
       fits = st !== 'exceeds'; tight = st === 'streams' || st === 'backend_fit' || !!P.fit.tight;
-      verdict = P.fit.summary;
+      verdict = st === 'backend_fit' ? 'Automatic placement' : P.fit.summary;
     }
     const diff = P ? Object.entries({ precision: 'precision', backend: 'backend', context: 'context' })
       .filter(([k]) => P.requested?.[k] != null && P.requested[k] !== 'auto' && P.effective?.[k] != null && String(P.requested[k]) !== String(P.effective[k]))
@@ -824,15 +1001,15 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     const notes = [...(D.remembered ? ['As you last loaded it'] : []), ...diff, ...(P?.warnings || [])];
     const prec = (D.rows.precision?.choices || []).find(x => x.value === String(val('precision') ?? 'keep'));
     const keep = !prec || prec.value === 'keep';
-    const loadBtn = h('button', { type: 'button', class: 'b sm primary dk-load', onclick: () => load() }, loading ? [glyph('turn', 'orn-turn'), 'Loading…'] : 'Load');
+    const loadBtn = h('button', { type: 'button', class: 'b sm primary dk-load', onclick: () => load(), 'data-note': 'bistro.deck-load' }, loading ? [glyph('turn', 'orn-turn'), 'Loading…'] : 'Load');
     if (loading) loadBtn.disabled = true;
-    const pub = h('button', { type: 'button', class: 'b sm', onclick: () => publish(pub), 'data-tip': 'Upload this folder to the Hugging Face Hub' }, 'Publish…');
+    const pub = h('button', { type: 'button', class: 'b sm', onclick: () => publish(pub), 'data-note': 'bistro.deck-publish' }, 'Publish…');
     foot.replaceChildren(
       h('div', { class: 'dk-line' }, glyph('budget', 'dk-orn dk-purse'),
-        h('span', { class: 'dk-v ' + (!fits ? 'warn' : tight ? 'tight' : 'ok'), 'data-tiph': 'Memory', 'data-tipmd': (P ? 'The engine\'s plan for exactly this setup (cache by architecture and window, runtime, route). ' : 'The page\'s estimate until the engine answers. ') + 'From the checkpoint\'s tensor sizes and this machine\'s memory now: weights, the KV cache at start, and runtime overhead, against what is free minus the reserve the memory watchdog keeps. The cache then grows by its policy (compressed, then older blocks to disk), shown under Context · cache. **Tight** means more than 85% of that room.' }, verdict),
-        h('span', { class: 'dk-sum' }, [bytes(w) + ' weights', kv ? bytes(kv) + ' cache at start' : '', keep ? 'loads as stored' + (storedName(D.facts) ? ' (' + storedName(D.facts) + ')' : '') : prec?.on_load ? 'converted at each load' : (P?.saved_copies?.length ? 'a saved copy loads directly' : 'quantized once, then reused'),
+        h('span', { class: 'dk-v ' + (!fits ? 'warn' : tight ? 'tight' : 'ok'), 'data-tiph': 'Memory', 'data-note': 'bistro.deck-fit', 'data-note-live': P?.fit?.summary || 'Provisional estimate while the engine plans this setup.' }, verdict),
+        h('span', { class: 'dk-sum has-info', 'data-note': 'bistro.deck-fit' }, [w > 0 ? bytes(w) + ' weights' : '', kv ? bytes(kv) + ' cache at start' : '', keep ? 'loads as stored' + (storedName(D.facts) ? ' (' + storedName(D.facts) + ')' : '') : prec?.on_load ? 'converted at each load' : (P?.saved_copies?.length ? 'a saved copy loads directly' : 'quantized once, then reused'),
           P?.disk?.expected_read_s >= 1 ? 'reads in ' + Math.round(P.disk.expected_read_s) + ' s' : '', P?.speed?.tok_s ? P.speed.tok_s.toFixed(1) + ' tok/s measured' : ''].filter(Boolean).join(' · ')),
-        notes.length ? h('span', { class: 'dk-note has-info', 'data-tiph': 'What will differ', 'data-tipmd': notes.map(n => '- ' + n).join('\n') }, notes[0] + (notes.length > 1 ? ` · +${notes.length - 1}` : '')) : null,
+        notes.length ? h('span', { class: 'dk-note has-info', 'data-tiph': 'What will differ', 'data-note': 'bistro.deck-adjustments', 'data-note-live': notes.map(n => '- ' + n).join('\n') }, notes[0] + (notes.length > 1 ? ` · +${notes.length - 1}` : '')) : null,
         h('span', { class: 'dk-acts' }, pub, loadBtn)),
       bar);
   }
@@ -850,23 +1027,30 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   async function specFor(r) {
     if (!pf) await modelPrefs;
     restoreReleasedBackend(topic('compute').value);
-    const spec = D.repo === r && D.facts ? nest(D.spec) : nest(pf.get('spec:' + r, {}) || {});
     const backend = preferredBackend();
-    if (spec.kernel_policy === 'auto' && isRemote(backend)) spec.compile = false;
-    return { repo: r, ...spec, backend };
+    const rows = D.repo === r && D.rowsBackend === backend ? D.rows : optionRows(await loadOptions(r, backend));
+    let saved = pf.get('spec:' + r, null);
+    if (!saved) {
+      const remembered = await rpc('engine.remembered', { repo: r });
+      saved = restoreDraft(remembered?.spec || remembered);
+    }
+    const next = readyDraft(saved, rows, backend);
+    rememberDraft(r, next);
+    await pf.flush();
+    return { repo: r, ...nest(next) };
   }
+
   function kernelReceipt(state) {
     const result = state?.execution?.cuda_chooser || state?.execution?.kernel_choice;
     return result?.label ? result : null;
   }
-  async function load(r = open && D.repo ? D.repo : repo()) {
+  async function load(r = repo()) {
     if (!r) { toast({ kind: 'err', text: 'Choose a model in the Menu first.' }); return; }
     if (loading) return;
-    const spec = await specFor(r);
-    loading = rpc('engine.load', { spec });
+    loading = specFor(r).then(spec => rpc('engine.load', { spec }).then(state => ({ spec, state })));
     drawFoot();
     try {
-      const st = await loading;
+      const { spec, state: st } = await loading;
       const measured = spec.kernel_policy === 'auto' && kernelReceipt(st);
       toast({ kind: 'ok', text: [`Loaded ${st?.name || r.split('/').pop()}`, st?.backend, measured?.label].filter(Boolean).join(' · ') });
       window.dispatchEvent(new Event('bistro:model'));
@@ -876,11 +1060,11 @@ export function mountModelPanel({ toast = () => {} } = {}) {
     } finally { loading = null; drawFoot(); }
   }
   function publish(anchor) {
-    const input = h('input', { class: 'in', value: D.repo.split('/').pop(), 'aria-label': 'Repository name' });
-    const priv = h('input', { type: 'checkbox', checked: true });
-    const go = h('button', { type: 'button', class: 'b sm primary' }, 'Upload');
-    const status = h('span', { class: 'mp-pub-st' });
-    const box = h('div', { class: 'mp-pub' }, name('Repository', 'model.publish'), input, h('label', { class: 'ck' }, priv, ' Private'), go, status);
+    const input = h('input', { class: 'in', value: D.repo.split('/').pop(), 'data-note': 'bistro.deck-publish', 'aria-label': 'Repository name' });
+    const priv = h('input', { type: 'checkbox', checked: true, 'data-note': 'bistro.deck-publish-private' });
+    const go = h('button', { type: 'button', class: 'b sm primary', 'data-note': 'bistro.deck-publish' }, 'Upload');
+    const status = h('span', { class: 'mp-pub-st', 'data-note': 'bistro.deck-publish', role: 'status' });
+    const box = h('div', { class: 'mp-pub' }, name('Repository', 'bistro.deck-publish'), input, h('label', { class: 'ck' }, priv, ' Private'), go, status);
     anchor.closest('.dk-line').after(box);
     go.onclick = async () => {
       go.disabled = true;
@@ -909,8 +1093,7 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   bars.addEventListener('click', e => {
     const b = e.target.closest('#bar-model button');
     if (!b) return;
-    const t = b.textContent.trim();
-    const act = /^(model|setup)\b/i.test(t) ? () => toggle() : /^load( model)?$/i.test(t) ? () => load(repo()) : /^unload$/i.test(t) ? unload : null;
+    const act = { 'nx-setup-action': toggle, 'nx-load-action': load, 'nx-unload-action': unload }[barAction(b)];
     if (!act) return;
     e.preventDefault(); e.stopImmediatePropagation();
     act();
@@ -934,11 +1117,18 @@ export function mountModelPanel({ toast = () => {} } = {}) {
   async function offer(spec) {
     if (!spec?.repo) return toggle(true);
     if (!pf) await modelPrefs;
-    const { repo: r, backend, ...rest } = spec;
-    pf.set('spec:' + r, flatSpec(rest));
+    const { repo: r, backend } = spec;
+    pf.set('spec:' + r, restoreDraft(spec));
     if (backend) chooseBackend(backend);
+    saveChoices();
     set(chooser(), r);
     toggle(true);
   }
-  return { toggle, offer, close: () => toggle(false), load, unload, isOpen: () => open, values: () => ({ ...D.spec }), repo: () => D.repo };
+  // The Colab pop-up (colab_start.js) selects the machine it started, then calls load() as the deck's own button does.
+  async function useMachine(sid) {
+    if (!pf) await modelPrefs;
+    chooseBackend('remote:' + sid);
+    await pf.flush();
+  }
+  return { toggle, offer, close: () => toggle(false), load, unload, useMachine, isOpen: () => open, values: () => ({ ...D.spec }), repo: () => D.repo };
 }

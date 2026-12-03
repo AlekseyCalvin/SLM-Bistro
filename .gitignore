@@ -54,6 +54,10 @@ dist/
 *.whl
 *.gz
 *.tar
+/local_mlx/kernels/**/*.so
+/local_mlx/kernels/**/*.dylib
+/local_mlx/kernels/**/*.metallib
+/local_mlx/kernels/**/.cache/
 *.png
 *.jpg
 *.jpeg

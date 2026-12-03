@@ -7,6 +7,9 @@ words; the same spec runs from the page, the command line, an agent and the job 
 """
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from ..train import backends as B
 from . import tasks as T
 
@@ -15,6 +18,19 @@ DEFAULTS = {"kind": "eval", "name": "", "model": "", "adapter": "", "target": "a
             "temperature": None, "seed": 1234, "probes": [], "samples": 3, "chat": "auto",
             "quant": "none", "kv": None, "sampling": {}}
 KV_SCHEMES = ("uniform", "turboquant", "kv800")
+
+
+def model_label(model: str) -> str:
+    """A readable name for a Hub id or a local checkpoint folder, never a snapshot hash."""
+    text = str(model).strip().rstrip("/\\")
+    parts = Path(text).parts
+    for part in reversed(parts):
+        if part.startswith("models--") and "--" in part:
+            return part.split("--", 1)[1].replace("--", "/").split("/")[-1]
+    name = Path(text).name
+    if re.fullmatch(r"[0-9a-f]{40}", name):
+        return "model"
+    return name or text
 
 
 def check(spec: dict, targets: list[dict] | None = None) -> tuple[dict, list[str], list[str]]:
@@ -128,6 +144,6 @@ def check(spec: dict, targets: list[dict] | None = None) -> tuple[dict, list[str
             err.append(f"That adapter was saved by {'MLX' if kind == 'mlx' else 'PyTorch'}; choose "
                        f"{'the Apple GPU (MLX)' if kind == 'mlx' else 'a PyTorch device'} to evaluate it.")
     if not s["name"]:
-        s["name"] = (str(s["model"]).split("/")[-1] + (" + adapter" if s["adapter"] else "") + " · "
+        s["name"] = (model_label(str(s["model"])) + (" + adapter" if s["adapter"] else "") + " · "
                      + ", ".join(e["task"] for e in rows[:3]))[:80]
     return s, err, warn

@@ -44,8 +44,42 @@ def catalog(q, b):
             f.write_text(json.dumps({"version": ver, 'schema':2, "methods": methods}))
         else:
             methods = []
-        _CAT = {"mergekit": ver, "methods": methods, "ops": wsl.OPS, "presets": PRESETS}
+        _CAT = {"mergekit": ver, "methods": methods, "ops": wsl.OPS, "presets": PRESETS,
+                "prune": _prune_catalog()}
     return _CAT
+
+
+def _prune_catalog() -> dict:
+    """The prune registry plus the healing recipe, read once (host-safe: plain data)."""
+    try:
+        from ..prune import registry
+        return registry.catalog()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def prune_estimate(q, b):
+    """Sizes after each pruning method at the amounts given, and whether each result fits this machine."""
+    from ..prune import estimate
+    repo = _arg(q, b, "base").strip()
+    if not repo:
+        raise ValueError("Choose a base model")
+    p = _local(repo)
+    survey = estimate.survey(p) if p else estimate.survey_remote(repo)
+    args = {"depth_n": int(_arg(q, b, "depth_n", 6) or 6),
+            "wanda_sparsity": float(_arg(q, b, "wanda_sparsity", 0.5) or 0.5),
+            "depth_criterion": _arg(q, b, "depth_criterion", "block_influence")}
+    keep = _arg(q, b, "expert_keep", "")
+    if keep != "":
+        args["expert_keep"] = int(keep)
+    return estimate.estimate_from(survey, **args)
+
+
+def heal_data(q, b):
+    """The healing recipe's data fields: allenai/c4 (config en, streamed — the corpus Gromov et al. healed on, not
+    gated, ODC-BY), with the built-in general-text corpus as the offline fallback."""
+    from ..prune.corpus import healing_data
+    return healing_data()
 
 
 def _map_remote(repo: str) -> dict:
@@ -165,6 +199,90 @@ def stop(q, b):
     return jobs.stop(_arg(q, b, "id"))
 
 
+def targets(q, b):
+    """Active remote compute sessions and signed-in Hub user for ATHANOR adapter merges."""
+    from . import remote as R
+    user = ""
+    try:
+        from .. import account
+        user = str((account.STATE or {}).get("user") or "")
+        if not user and account.token_in_memory():
+            from huggingface_hub import HfApi
+            info = HfApi(token=account.token_in_memory()).whoami()
+            user = str((info or {}).get("name") or "")
+    except Exception:
+        user = ""
+    return {"remote": R.targets(), "hf_user": user}
+
+
+def upload(q, b):
+    """Upload a finished ATHANOR local checkpoint to Hugging Face Hub (private by default)."""
+    from . import adapter_merge
+    job_id = str(_arg(q, b, "id") or "").strip()
+    hub_repo = str(_arg(q, b, "hub_repo") or "").strip()
+    private = bool((b or {}).get("hub_private", True))
+    d = jobs._dir(job_id)
+    rows, _ = jobs._rows(d)
+    art = next((r for r in reversed(rows) if r.get("kind") == "artifact"), None)
+    if not art or not art.get("path"):
+        raise ValueError("This run has no local checkpoint folder to upload.")
+    folder = Path(str(art["path"]))
+    if not folder.is_dir():
+        raise ValueError(f"Local checkpoint folder not found: {folder}")
+    emit = jobs.Emit(d)
+    try:
+        res = adapter_merge.upload_folder_to_hub(folder, hub_repo, private=private, emit=emit)
+        return {"ok": True, **res}
+    finally:
+        emit.close()
+
+
+def delete(q, b):
+    """Delete a finished ATHANOR run's local folder and/or its uploaded Hugging Face Hub repository."""
+    import shutil
+    from . import adapter_merge
+    from .. import workspace
+    job_id = str(_arg(q, b, "id") or "").strip()
+    del_local = bool((b or {}).get("delete_local", False))
+    del_hub = bool((b or {}).get("delete_hub", False))
+    if not del_local and not del_hub:
+        raise ValueError("Choose at least one copy to delete (local folder or Hub repository).")
+    d = jobs._dir(job_id)
+    rows, _ = jobs._rows(d)
+    art = next((r for r in reversed(rows) if r.get("kind") == "artifact"), {})
+    up = next((r for r in reversed(rows) if r.get("kind") == "uploaded"), {})
+    deleted: dict = {"job": job_id, "local": "", "hub_repo": ""}
+    if del_local:
+        lp = str(art.get("path") or "").strip()
+        if lp:
+            p = Path(lp)
+            if p.is_dir():
+                shutil.rmtree(p)
+                deleted["local"] = lp
+        reg = str(art.get("registered") or "").strip()
+        if reg:
+            try:
+                workspace.remove(reg)
+            except Exception:
+                pass
+    if del_hub:
+        repo = str(_arg(q, b, "hub_repo") or up.get("repo") or art.get("hub_repo") or "").strip()
+        if not repo:
+            raise ValueError("No uploaded Hub repository is recorded for this run.")
+        adapter_merge.delete_hub_repo(repo)
+        deleted["hub_repo"] = repo
+        try:
+            workspace.remove(repo)
+        except Exception:
+            pass
+    emit = jobs.Emit(d)
+    try:
+        emit("deleted", local=deleted["local"], hub_repo=deleted["hub_repo"])
+    finally:
+        emit.close()
+    return {"ok": True, **deleted}
+
+
 PRESETS = [
     {"name": "Concept steering", "program": "# add a concept to every token's MLP output in a few middle blocks\nlayers.10-13 steer topic 0.5\n",
      "concepts": {"topic": {"layer": 12, "positive": ["The waves crashed against the rocky shore.", "Deep in the ocean, whales sing to each other.",
@@ -184,4 +302,6 @@ PRESETS = [
      "concepts": {}, "about": "w += a·(donor − w) for every block and the embedding: a linear merge written as a program."},
 ]
 
-ROUTES = {f"/api/athanor/{fn.__name__}": fn for fn in (catalog, map, check, plan, start, job, history, stop)}
+ROUTES = {f"/api/athanor/{fn.__name__}": fn for fn in (catalog, map, check, plan, start, job, history, stop, targets, upload, delete)}
+ROUTES["/api/athanor/prune_estimate"] = prune_estimate
+ROUTES["/api/athanor/heal_data"] = heal_data

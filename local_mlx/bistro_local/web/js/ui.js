@@ -170,9 +170,16 @@ export function drawBars(mod) {
         if (UI.picker && (eid === 'nx-search-action' || eid === 'nx-folder-action')) continue;
         const val = String(get(id) ?? prop(id, 'value') ?? '').trim();
         const marble = into === m1 && eid !== 'nx-load-action' && eid !== 'nx-unload-action' && (
-          eid === 'nx-search-action' || eid === 'nx-folder-action' || /^(?:add model|find model|model|files)\b/i.test(val)
+          eid === 'nx-search-action' || eid === 'nx-folder-action' || eid === 'nx-setup-action' || /^(?:add model|find model|model|files)\b/i.test(val)
         );
         const b = control(id, sc, { sm: true, cls: marble ? 'nx-marble' : '' });
+        if (eid === 'nx-load-action') {
+          // Selecting in the picker can arrive as a workspace topic before the legacy change handler.
+          const enableLoad = () => { b.disabled = !String(get(modelId) || '').trim(); };
+          sc.watch(modelId, enableLoad);
+          sc.watch(id, enableLoad);
+          enableLoad();
+        }
         grp.append(b);
       } else if (t === 'dropdown' || t === 'textbox') {
         const c = control(id, sc);

@@ -338,8 +338,9 @@ except Exception as _exc:
 try:   # ATHANOR: merging (MergeKit) and weight-space programming; heavy work runs in child processes
     from ..merge import api as _athanor_api
     ROUTES.update(_athanor_api.ROUTES)
-    PAGE_ONLY.update({k: v for k, v in _athanor_api.ROUTES.items() if k.endswith(("/start", "/stop"))})
-    LONG_ROUTES.update({"/api/athanor/catalog", "/api/athanor/map"})
+    PAGE_ONLY.update({k: v for k, v in _athanor_api.ROUTES.items() if k.endswith(("/start", "/stop", "/upload", "/delete"))})
+    LONG_ROUTES.update({"/api/athanor/catalog", "/api/athanor/map", "/api/athanor/prune_estimate",
+                        "/api/athanor/heal_data", "/api/athanor/upload", "/api/athanor/delete"})
 except Exception as _exc:
     print(f"[BISTRO lean] ATHANOR routes unavailable: {_exc}", flush=True)
 try:   # evaluation: tasks, scorers, eval jobs, results
@@ -353,6 +354,12 @@ try:   # real-file library and metadata-only registration/search
     PAGE_ONLY.update(_library_api.PAGE_ONLY)
 except Exception as _exc:
     print(f"[BISTRO lean] library unavailable: {_exc}", flush=True)
+try:   # one-call remote GPU start for a chosen model (the Colab pop-up)
+    from .. import compute_launch as _compute_launch
+    ROUTES.update(_compute_launch.ROUTES)
+    PAGE_ONLY.update(_compute_launch.PAGE_ONLY)
+except Exception as _exc:
+    print(f"[BISTRO lean] remote launch unavailable: {_exc}", flush=True)
 try:   # model cards (README and config of a Hub id or a folder)
     from . import card as _card
     ROUTES.update(_card.ROUTES)
@@ -839,11 +846,20 @@ def main():
     except Exception as exc:
         log(f"course backup scheduler unavailable: {exc}")
     atexit.register(shutdown)
-    from .. import compute_remote, openrouter_free, ui_host
+    from .. import agent_link, compute_remote, openrouter_free, ui_host
     from ..ui import module_settings
+    # Metal Flash Attention's isolated check belongs to app start, not to a
+    # person's first model load: start it in a child of the idle host, which
+    # never imports torch itself (D8).
+    try:
+        from ..kernels import mfa
+        mfa.probe_background_process()
+    except Exception as exc:
+        log(f"Metal Flash Attention probe unavailable: {exc}")
     module_settings.install_routes(sys.modules[__name__])
     compute_remote.install_routes(sys.modules[__name__])
     openrouter_free.install_routes(sys.modules[__name__])
+    agent_link.install_routes(sys.modules[__name__])
     # MANAGER's restart re-executes this process as it was started (interpreter flags, -m target), not the old host
     ui_host.RESTART = lambda: [sys.executable, *(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])[1:]]
     _watch_parent()

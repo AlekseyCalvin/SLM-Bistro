@@ -1,0 +1,6 @@
+[general]
+name = "bistro_metal_flash_sdpa"
+backends = ["metal"]
+
+[torch]
+universal = false

@@ -872,6 +872,8 @@ class BistroEngine:
                     try_kw["torch_dtype"] = torch_dtype
                 try:
                     from .arch_bridge import BUILTIN_CONFIG_CONTEXT
+                    if "quantization_config" in try_kw:
+                        _load_event("quantize", detail=f"{quant_choice} while loading weights")
                     with (BUILTIN_CONFIG_CONTEXT() if not trust_remote_code else nullcontext()):
                         model = cls.from_pretrained(repo_id, **try_kw)
                     bnb_loaded = "quantization_config" in try_kw

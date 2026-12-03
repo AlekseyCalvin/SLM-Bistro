@@ -31,7 +31,7 @@ CATALOG: list[dict] = [
      "license": "MIT", "source": "https://pypi.org/project/onnxruntime/", "installer": None},
     {"id": "hf-kernels", "title": "Hugging Face Kernels", "kind": "runtime",
      "about": "Load compatible kernels from the Hugging Face Hub.",
-     "requires": ["kernels==0.17.2"], "probe": ["kernels"], "provides": ["kernel:hugging-face"],
+     "requires": ["kernels>=0.19.0,<0.21.0"], "probe": ["kernels"], "provides": ["kernel:hugging-face"],
      "license": "Apache-2.0", "source": "https://github.com/huggingface/kernels", "installer": None},
     {"id": "helion", "title": "Helion", "kind": "runtime",
      "about": "Compile Helion kernels for supported GPUs, including experimental Apple Metal.",

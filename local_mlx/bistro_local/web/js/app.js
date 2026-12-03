@@ -1,5 +1,6 @@
 // Boot: schema → store → frame → the open module. Only the open module is in the page; switching disposes the last.
 import { S, index, indexContainers, startTimers, run, trigger, set, get, type, h, api, store, esc } from './core.js';
+import './map.js';   // 3-D maps and the data-nx-send bridge for the interpretability instruments
 import { UI, NATIVE, initTips, toast, mountFrame, selectTab, drawBars, mountModule, resultStage, openDialog, closeDialog, busy, closePop, applyView, VIEW, fitRail, attachSplitters, confirmAction } from './ui.js';
 import { chatStage, CHAT } from './chat.js';
 import { inShell, oldShell } from './native.js';
@@ -15,6 +16,7 @@ import { installModules } from './modules.js';
 import { atelierFrame } from './atelier_frame.js';
 import { mountCalm } from './calm.js';
 import { mountModelPanel } from './model_panel.js';
+import { mountColabStart } from './colab_start.js';
 import { installBistro } from './bistro.js';
 import { installPicker } from './picker.js';
 import { restoreValues, remember } from './remember.js';
@@ -166,6 +168,7 @@ async function boot() {
   UI.stopLoading = mountLoading();
   openModule(store('mod') || 'bistro');
   UI.modelPanel = mountModelPanel({ toast });
+  mountColabStart();
   startTimers();
   mountCalm();
   for (const d of S.schema.deps) if (d.tg.some(([, ev]) => ev === 'load')) run(d);

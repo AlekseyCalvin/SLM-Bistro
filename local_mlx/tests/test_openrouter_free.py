@@ -203,6 +203,9 @@ class TestOpenRouterFreeCatalog(unittest.TestCase):
             meta = orf.lookup_model("openrouter:google/gemma-4-31b-it:free")
             self.assertIsNotNone(meta)
             self.assertEqual(meta["context_length"], 262144)
+            self.assertIn("tools", meta["supported_parameters"])
+            self.assertIn("reasoning", meta)
+            self.assertIn("default_parameters", meta)
 
     def test_valid_vs_invalid_key_status_and_chrome_icons(self):
         from bistro_local.lean import registry as gr_reg
@@ -250,8 +253,9 @@ class TestOpenRouterFreeCatalog(unittest.TestCase):
             self.assertTrue(account.openrouter_valid(force=True))
             st = orf.status_payload()
             self.assertTrue(st["valid"])
-            self.assertEqual(st["label"], "sk-or-v1-abc...def")
-            self.assertNotIn("sk-or-v1-good", json.dumps(st))
+            # OpenRouter's default label is a masked fragment of the key; no part of the key reaches the page.
+            self.assertEqual(st["label"], "key")
+            self.assertNotIn("sk-or-v1", json.dumps(st))
             self.assertIn('data-or-valid="1"', chrome.icons_html())
             self.assertIn("Connected", chrome._or_md())
 
@@ -298,7 +302,8 @@ class TestOpenRouterFreeCatalog(unittest.TestCase):
                         return iter([chunk1, chunk2])
 
         with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-v1-test"}, clear=False), \
-             mock.patch.object(remote, "client", return_value=_FakeClient()):
+             mock.patch.object(remote, "client", return_value=_FakeClient()), \
+             mock.patch.object(remote, "_refresh_quota"):
             receipt = erpc._load_model(erpc.LoadSpec(repo=repo))
             self.assertTrue(receipt["loaded"])
             self.assertEqual(receipt["repo"], repo)

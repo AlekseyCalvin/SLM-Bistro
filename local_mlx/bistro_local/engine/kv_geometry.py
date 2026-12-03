@@ -66,6 +66,7 @@ class Layer:
     full: tuple[int, int]
     packed: tuple[int, int]
     format: str
+    middle: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -87,17 +88,30 @@ class Layout:
         active = self.start is not None and tokens >= self.start
         key = value = delta_k = delta_v = local = full = 0
         for layer in self.layers:
-            k, v = layer.packed if active else layer.full
             length = min(tokens, layer.limit) if layer.limit else tokens
-            key += k * length
-            value += v * length
+            k, v = layer.packed if active else layer.full
+            regions = [(length, (k, v))]
+            if active and layer.format == formats.KV800_ID:
+                packed = max(0, (length - formats.KV800_LAG) // formats.KV800_BLOCK) * formats.KV800_BLOCK
+                regions = [(packed, layer.packed), (length - packed, layer.full)]
+                k, v = layer.packed if length >= formats.KV800_BLOCK + formats.KV800_LAG else layer.full
+            elif active and layer.format == formats.AGE_ID:
+                old = max(0, (length - formats.AGE_MIDDLE) // formats.AGE_BLOCK) * formats.AGE_BLOCK
+                aged = max(0, (length - formats.AGE_RECENT) // formats.AGE_BLOCK) * formats.AGE_BLOCK
+                middle = layer.middle
+                regions = [(old, layer.packed), (aged - old, middle), (length - aged, layer.full)]
+                k, v = layer.packed if length >= formats.AGE_MIDDLE else middle if length >= formats.AGE_RECENT else layer.full
+            lk = sum(n * widths[0] for n, widths in regions)
+            lv = sum(n * widths[1] for n, widths in regions)
+            key += lk
+            value += lv
             if not layer.limit or tokens < layer.limit:
                 delta_k += k
                 delta_v += v
             if layer.kind == "sliding":
-                local += length * (k + v)
+                local += lk + lv
             else:
-                full += length * (k + v)
+                full += lk + lv
         ck, cv = (n * self.source_tokens for n in self.cross)
         return dict(bytes=key + value + (self.fixed or 0) + ck + cv if self.known else None,
                     key_bytes=key + ck, value_bytes=value + cv, full_bytes=full, sliding_bytes=local,
@@ -105,7 +119,15 @@ class Layout:
 
     def peak(self, tokens):
         total = self.sizes(tokens)["bytes"]
-        if total is None or self.start is None or tokens < self.start or self.start <= 0:
+        if total is None or self.start is None or tokens < self.start:
+            return total
+        if self.selected.codec in ("kv800", "age"):
+            # Chunked prefill materializes one layer's dense K and V. Resident
+            # cache totals describe the packed state retained after attention.
+            dense = max((tokens * sum(layer.full) for layer in self.layers
+                         if layer.format == self.selected.id), default=0)
+            return total + dense
+        if self.start <= 0:
             return total
         # A deferred conversion may keep an old cache and its packed replacement alive for one prefill chunk.
         edge = min(tokens, self.start + 511)
@@ -171,7 +193,8 @@ def layout(model, backend, dtype, kv, source_tokens=0):
             slots.append((orig_i, kind))
     slot_kinds = [k for _, k in slots]
     selected = formats.resolve(backend, kv)
-    if encoder or backend == "torch-cuda" and kv.host_offload:
+    if (encoder or backend == "torch-cuda" and kv.host_offload or selected.codec == "kv800"
+            and (kv.window or not formats.kv800_supported(model))):
         selected = formats.FULL
     dynamic = backend in formats.DYNAMIC
     requested_window = max(8, kv.window) if kv.window and dynamic else 0
@@ -179,7 +202,7 @@ def layout(model, backend, dtype, kv, source_tokens=0):
     fixed_each = recurrent_bytes(c, dtype, family) if fixed_count else 0
     fixed = fixed_count * fixed_each if fixed_each is not None else None
     kv_slots = [(slot_idx, orig_i, k) for slot_idx, (orig_i, k) in enumerate(slots) if k in ("full", "sliding")]
-    n = formats.boundary_count(kv) if dynamic and backend != "mlx-vlm" else 0
+    n = formats.boundary_count(kv) if dynamic and (backend != "mlx-vlm" or selected.codec == "turbo-fused") else 0
     protected = {slot_idx for slot_idx, _, _ in (kv_slots[:n] + kv_slots[-n:])} if n else set()
     layers = []
     known = bool(count)
@@ -199,22 +222,32 @@ def layout(model, backend, dtype, kv, source_tokens=0):
         if not all(isinstance(d, int) and d > 0 for d in (nh, dk, dv)):
             known = False
             continue
-        group = kv.group if selected.codec in ("affine", "turbo", "quanto", "hqq") else selected.group
+        group = kv.group if selected.codec in ("affine", "turbo", "quanto", "hqq", "age") else selected.group
         keep_full = slot_idx in protected or (kind == "sliding" and selected.codec in ("fp8", "quanto", "hqq", "velox")
                                               or kind == "sliding" and backend == "mlx-vlm")
-        if selected.codec == "velox" and requested_window:
+        if selected.codec in ("velox", "age", "turbo-fused") and (requested_window or kind == "sliding"):
             keep_full = True
+        if selected.codec == "kv800":
+            keep_full = orig_i not in formats.KV800_GROWING
         entry = formats.FULL if keep_full else selected
         exact = formats.FULL.parts(nh, dk, dv, dtype_bytes=dtype)
         packed = entry.parts(nh, dk, dv, group=group, dtype_bytes=dtype)
         local = window if kind == "sliding" else 0
+        if selected.codec == "kv800" and orig_i in formats.KV800_WINDOWS:
+            local = formats.KV800_WINDOW
+            kind = "sliding"
         limit = min(local, requested_window) if local and requested_window else local or requested_window
-        layers.append(Layer(slot_idx, kind, limit, exact, packed, entry.id))
+        middle = (formats.get("mlx-affine-k4-v4").parts(nh, dk, dv, group=group, dtype_bytes=dtype)
+                  if entry.codec == "age" else None)
+        layers.append(Layer(slot_idx, kind, limit, exact, packed, entry.id, middle))
     cross = tuple(sum(layer.full[i] for layer in layers) if encoder else 0 for i in range(2))
-    start = (0 if backend in formats.GGUF or selected.codec in ("extension", "fp8", "velox", "quanto", "hqq") else kv.start) if selected != formats.FULL else None
+    start = (kv.start if selected.can_defer(backend) else 0) if selected != formats.FULL else None
     architecture = ("Encoder–decoder" if encoder else "MLA" if mla else "Recurrent" if fixed_count and not kv_slots
                     else "GQA" if model.get("heads") != heads else "MHA")
-    counts = {k: slot_kinds.count(k) for k in ("full", "sliding", "fixed")}
+    counts = {kind: slot_kinds.count(kind) for kind in ("full", "sliding", "fixed")}
+    if selected.codec == "kv800":
+        counts["full"] -= len(formats.KV800_WINDOWS)
+        counts["sliding"] += len(formats.KV800_WINDOWS)
     if shared:
         counts["shared"] = kinds.count("shared")
     if none_count := kinds.count("none"):

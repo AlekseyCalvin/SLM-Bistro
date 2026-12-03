@@ -29,7 +29,8 @@ The root Space entry point and deployment set are not deployed by local work.
 | `llama_local.py` | llama.cpp: build discovery and install, per-build flags, Metal offload, GGUF routing and nearest-type choice, `LlamaBundle`, the chat stream. Builds on `bistro.llamacpp`. |
 | `updater.py` | Library table (installed vs PyPI, respecting holds), resolver preview, upgrade through uv or pip, in-place restart. |
 | `dual.py` | `DUAL`, the runtime facade the BISTRO tab calls as `ENGINE`. It also holds the torch device move (MPS / CUDA) and `torch_stream_response` for torch-only builds. |
-| `mlx_engine.py` | `MLX` engine and `MS` settings: support check, load, on-load quantization, memory limits, watchdog (with rebalancing), logits processors, `spec_generate` (prompt lookup and other drafts). |
+| `mlx_engine.py` | `MLX` engine and `MS` settings: support check, load, on-load quantization, memory limits, watchdog (with rebalancing), logits processors, `spec_generate` (prompt lookup and other drafts) and `verify_pick` (the accept-or-resample rule). |
+| `engine/spec_auto.py` | Automatic speculation: resolves checkpoint MTP → a matched drafter → self-speculation → n-gram lookup per model and machine, fetches a small candidate in the background while lookup runs, records acceptance/speed per reply, steps a losing method down, and keeps the verdict per machine/runtime/revision. |
 | `offload.py` | Loads larger than free memory: the fit plan, layer streaming with read-ahead (`preadv` into MLX buffers), the exact MoE expert cache with router-ahead prefetch, drafting from the resident layers, rebalancing. |
 | `headroom.py` | Splash's host-memory headroom, the GPU budget and `room()`, the bytes a load may take. |
 | `mlx_chat.py` | `stream_response` with Bistro's signature: MLX decode job on the MLX thread; torch bundles go to Bistro's own loop. |
@@ -188,7 +189,7 @@ not run here.
 | `cache_impl` | auto / dynamic = MLX `KVCache`; static / offloaded torch only. MLX adds KV bits, rotating KV and KV tiers. | ✓ |
 | `reasoning_mode` | ✓ Bistro's `build_prompt` (`enable_thinking`) | ✓ |
 | Seed, stop strings, chat templates, history truncation | ✓ same rules as Bistro | ✓ |
-| Speculative decoding | ✓ MLX draft model with the same tokenizer (`speculative_generate_step`, lossless) | ✓ Bistro's `bistro/speculative.py` (UAG drafts, self-speculation, DFlash block drafters) |
+| Speculative decoding | **Automatic by default** (`engine/spec_auto.py`): checkpoint MTP, a matched drafter, Dory loop-0, then prompt lookup; verdicts cached per machine/runtime/revision. Explicit drafts still use `speculative_generate_step` (lossless). | **Automatic by default**: MTP, a matched drafter, then n-gram lookup before self-speculation (on the D9 SmolLM2-360M MPS test, self ran at 0.37× and lookup at 2.51× of plain decode); Bistro's `bistro/speculative.py` still serves pinned UAG drafts, self-speculation and DFlash block drafters. |
 | On-load torch quantization | Not on MLX: picking a torch scheme routes the load to `torch · CPU`. `dynamic_int4` is added on Arm (2× bf16 on Qwen2.5-1.5B); `dynamic_int8` works once `qnnpack` is set | ✓ (`dynamic_int4` only where KleidiAI exists: not on the Space's x86) |
 | Pre-quantize panel (quanto, dynamic int8) | MLX formats instead: on-load `mlx q2`–`q8`, `mxfp4`, `mxfp8`, `nvfp4`, mlx-lm's per-layer `mixed_2_6` / `mixed_3_4` / `mixed_3_6` / `mixed_4_6`, or **Convert to MLX** to a saved folder | ✓ |
 | PEFT mixer (multi-LoRA, ties/dare/svd) | torch only; MLX loads one MLX adapter (the ATELIER hot-swap) | ✓ |

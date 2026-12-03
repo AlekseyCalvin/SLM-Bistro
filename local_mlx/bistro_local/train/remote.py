@@ -45,13 +45,15 @@ def _record(d: Path, ev: dict) -> None:
     with (d / "events.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(ev, ensure_ascii=False) + "\n")
     k = ev.get("kind")
-    if k in ("phase", "done", "error", "stopped", "artifact"):
+    if k in ("phase", "done", "error", "stopped", "artifact", "cuda_opt"):
         st = json.loads((d / "status.json").read_text()) if (d / "status.json").exists() else {}
         if k == "phase":
             st.update(state="running", phase=ev.get("phase"))
         elif k == "artifact":
             if ev.get('role') == 'merged': st['merged'] = ev.get('path')
             else: st["artifact"] = ev.get("path")
+        elif k == "cuda_opt":
+            st["cuda_opt"] = ev
         else:
             st["state"] = k
             if k == "error":
@@ -72,6 +74,44 @@ def _set(d: Path, **kw) -> None:
     st = json.loads((d / "status.json").read_text()) if (d / "status.json").exists() else {}
     st.update(kw, updated=time.time())
     (d / "status.json").write_text(json.dumps(st))
+
+
+def _set_remote(d: Path, **patch) -> None:
+    st = json.loads((d / "status.json").read_text()) if (d / "status.json").exists() else {}
+    cur = dict(st.get("remote") or {})
+    cur.update(patch)
+    st["remote"] = cur
+    st["updated"] = time.time()
+    (d / "status.json").write_text(json.dumps(st))
+
+
+def _session_accounting(sess: dict, spec: dict, started_at: float, now: float | None = None) -> dict:
+    from .. import compute_remote as C
+    t = time.time() if now is None else now
+    track = C._track_units(sess)
+    units = C._estimated_units(sess, t) if track else None
+    price = sess.get("unit_price") or (C.DEFAULT_COLAB_USD_PER_UNIT if track else 0.0)
+    cost_usd = round(float(units * price if units is not None else C._cost(sess, t)), 4)
+    if sess.get("provider") == "runpod":
+        cost_basis = "Estimated from elapsed time and the quoted GPU and scratch rate"
+    elif track:
+        cost_basis = f"Live compute units from Colab balance and rate, priced at ${price:.2f}/unit"
+    else:
+        cost_basis = "Free Colab tier (0 paid compute units)"
+    return {
+        "kind": sess.get("provider", ""),
+        "session_id": sess.get("id", ""),
+        "name": sess.get("name", ""),
+        "gpu": (sess.get("hardware") or {}).get("gpu") or sess.get("accelerator") or sess.get("device", ""),
+        "started_at": round(started_at, 2),
+        "elapsed_s": round(max(0.0, t - started_at), 1),
+        "seconds_left": max(0, int(float(sess.get("deadline", t)) - t)),
+        "cost_usd": cost_usd,
+        "units": round(float(units), 4) if units is not None else None,
+        "unit_cap": sess.get("unit_cap") or 0,
+        "cost_basis": cost_basis,
+        "cuda_train_backend": spec.get("cuda_train_backend") or "auto",
+    }
 
 
 # ── the bundle ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -149,6 +189,8 @@ def bundle(d: Path, spec: dict) -> tuple[Path, dict]:
 
 
 SETUP = r"""set -e
+export HF_XET_HIGH_PERFORMANCE=1
+export TOKENIZERS_PARALLELISM=false
 mkdir -p "$B" && tar xzf "$B/../bundle.tgz" -C "$B"
 cd "$B"
 python - <<'PY'
@@ -223,7 +265,7 @@ def _runpod(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
     pod = sess['resource']
     ssh, host = _ssh_target(pod)
     limit = max(1, int(sess['deadline'] - time.time()) - 5)
-    _set(d, remote={"kind": "runpod", "pod": pod, "session_id": sess['id'], "price_hr": sess['price_hr']})
+    _set_remote(d, kind="runpod", pod=pod, session_id=sess['id'], price_hr=sess['price_hr'])
     _note(d, "uploading", "Sending the trainer and the job")
     run_sh = d / "run.sh"
     run_sh.write_text("read -r HF_TOKEN; export HF_TOKEN; [ -n \"$HF_TOKEN\" ] || unset HF_TOKEN\n"
@@ -294,11 +336,14 @@ def _artifact_dir(spec, role='adapter'):
 def _cancel(sess):
     from .. import compute_remote as C
     if sess['provider'] == 'colab':
-        C.colab_exec(sess['resource'], "import subprocess\nsubprocess.run(['pkill', '-TERM', '-f', 'bistro_local.train run'])")
+        C.colab_exec(sess['resource'],
+                     "import subprocess\n"
+                     "for pat in ('bistro_local.train run', 'remote_env.py floors.json', '/content/run.sh'):\n"
+                     " subprocess.run(['pkill', '-TERM', '-f', pat])\n")
     else:
         ssh, host = _ssh_target(sess['resource'])
         # pkill returns 1 if the trainer already exited, which is harmless.
-        subprocess.run(['ssh', *ssh, host, "pkill -TERM -f '[b]istro_local.train run' || true"],
+        subprocess.run(['ssh', *ssh, host, "pkill -TERM -f '[b]istro_local.train run' || pkill -TERM -f '[r]emote_env.py floors.json' || true"],
                        capture_output=True, timeout=30)
 
 
@@ -453,7 +498,7 @@ def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
     link = KernelLink(name)
     limit = max(1, int(sess['deadline'] - time.time()) - 5)
     try:
-        _set(d, remote={"kind": "colab", "session": name, 'session_id': sess['id']})
+        _set_remote(d, kind="colab", session=name, session_id=sess['id'])
         _note(d, "uploading", "Sending the trainer and the job")
         from ..compute_remote import _command
         _command(["colab", "upload", "-s", name, str(tgz), "/content/bundle.tgz"], timeout=300)
@@ -524,19 +569,50 @@ def _colab(d: Path, spec: dict, tgz: Path, rspec: dict) -> None:
 _ACTIVE: dict[str, dict] = {}
 
 
+def _unload_inference_on_session(d: Path, target: str) -> None:
+    """Free GPU VRAM held by chat inference on the target session without stopping the VM."""
+    if ':session/' not in str(target or ''):
+        return
+    sid = str(target).split(':session/', 1)[1]
+    from .. import compute_remote as C
+    try:
+        cur = C._get(sid)
+    except ValueError:
+        return
+    needs_unload = cur.get('job') == 'inference-' + sid
+    if not needs_unload:
+        try:
+            from ..lean.state import read
+            eng = read(['engine']).get('topics', {}).get('engine') or {}
+            needs_unload = (eng.get('remote') or {}).get('session_id') == sid
+        except Exception:
+            pass
+    if not needs_unload:
+        return
+    _note(d, 'setup', 'Unloading the chat model on the remote GPU before training')
+    try:
+        from ..ui_host import CLIENT
+        for _ in CLIENT.rpc('engine.unload', {}):
+            pass
+    except Exception as exc:
+        _log(d, f'Could not unload chat model before training ({exc}); continuing')
+
+
 def run_job(d: Path) -> None:
     from .. import compute_remote as C
     spec = json.loads((d / 'spec.json').read_text())
     tgz, sess, launched = None, None, False
+    started_at = time.time()
     try:
         if d.name in _STOP:
             _record(d, {'t': 0, 'kind': 'stopped', 'text': 'Stopped before the remote run started'})
             return
+        _unload_inference_on_session(d, spec.get('target', ''))
         sess = C.acquire_for_job(spec, d.name)
         _ACTIVE[d.name] = sess
         spec['_remote_session'] = sess
         spec['_remote_device'] = sess.get('device', 'cuda')
-        _set(d, state='provisioning', remote={'kind': sess['provider'], 'session_id': sess['id']})
+        _set(d, state='provisioning', remote=_session_accounting(sess, spec, started_at, started_at))
         with C.colab_activity(sess):
             tgz, rspec = bundle(d, spec)
             _log(d, f'bundle {tgz.stat().st_size / 1e6:.1f} MB · PyTorch {rspec["device"]}')
@@ -549,10 +625,13 @@ def run_job(d: Path) -> None:
         _ACTIVE.pop(d.name, None)
         _STOP.discard(d.name)
         if sess:
+            try:
+                latest_sess = C._get(sess['id'])
+                _set_remote(d, **_session_accounting(latest_sess, spec, started_at))
+            except Exception:
+                _set_remote(d, elapsed_s=round(max(0.0, time.time() - started_at), 1))
             status = json.loads((d / 'status.json').read_text())
-            if launched and status.get('state') in ('error', 'stopped'):
-                try: C.stop(sess['id'])
-                except Exception: _log(d, 'Machine release is pending. Use Retry Stop machine in Agents & Compute.')
+            # Release the training claim while keeping the Compute session alive for further runs or chat.
             C.release_job(sess['id'], d.name)
             if status.get('artifact') and status.get('state') in ('done', 'stopped'):
                 try:
@@ -572,13 +651,10 @@ def stop_job(d: Path) -> None:
     _set(d, state='stopping')
     sess = _ACTIVE.get(d.name)
     if sess:
-        # Cancellation does not wait for another stdout line from a silent trainer.
+        # Cancel the remote trainer process without releasing the Compute machine.
         def cancel():
             try:
                 _cancel(sess)
-            finally:
-                # Releasing the machine also interrupts silent setup/install work.
-                from ..compute_remote import stop
-                try: stop(sess['id'])
-                except Exception: _log(d, 'Machine release is pending. Use Retry Stop machine in Agents & Compute.')
+            except Exception as exc:
+                _log(d, f'Could not signal the remote trainer to stop ({exc}).')
         threading.Thread(target=cancel, daemon=True, name='remote-stop').start()

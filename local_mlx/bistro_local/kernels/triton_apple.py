@@ -31,28 +31,55 @@ PACK_SPEC: dict[str, Any] = {
 }
 
 
+_ENABLED: bool | None = None
+
+
+def is_enabled() -> bool:
+    """Return whether macOS Triton kernel dispatch is enabled (persistent setting default)."""
+    global _ENABLED
+    if _ENABLED is None:
+        try:
+            from .. import paths
+
+            _ENABLED = bool(paths.settings().get("mac_triton_enabled", True))
+        except Exception:
+            _ENABLED = True
+    return bool(_ENABLED)
+
+
+def set_enabled(on: bool) -> bool:
+    """Enable or disable macOS Triton dispatch in this process."""
+    global _ENABLED
+    _ENABLED = bool(on)
+    return _ENABLED
+
+
 def status() -> dict[str, Any]:
     has_triton = importlib.util.find_spec("triton") is not None
     has_msl = importlib.util.find_spec("triton_msl") is not None
     has_agpu = importlib.util.find_spec("triton_apple_backend") is not None
     mps_ok = bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
     cs_ok = bool(mps_ok and hasattr(torch.mps, "compile_shader"))
+    detected = (
+        "triton-msl" if (has_triton and has_msl and mps_ok)
+        else ("triton-apple-backend" if (has_triton and has_agpu and mps_ok) else "fallback")
+    )
+    enabled = is_enabled()
     return {
+        "enabled": enabled,
         "triton_installed": has_triton,
         "triton_msl_installed": has_msl,
         "triton_apple_backend_installed": has_agpu,
         "mps_available": mps_ok,
         "compile_shader_available": cs_ok,
-        "active_backend": (
-            "triton-msl" if (has_triton and has_msl and mps_ok)
-            else ("triton-apple-backend" if (has_triton and has_agpu and mps_ok) else "fallback")
-        ),
+        "detected_backend": detected,
+        "active_backend": detected if enabled else "disabled",
     }
 
 
 def is_available() -> bool:
     st = status()
-    return st["active_backend"] != "fallback"
+    return bool(st["enabled"]) and st["active_backend"] not in ("fallback", "disabled")
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -85,7 +112,7 @@ def int4_gemv(
     """
     N = packed_w.shape[0]
     K = packed_w.shape[1] * 2
-    if x.device.type == "mps" and importlib.util.find_spec("triton_msl") is not None:
+    if is_enabled() and x.device.type == "mps" and importlib.util.find_spec("triton_msl") is not None:
         try:
             import math
             from triton_msl.backend.compile_shader_runtime import CompileShaderRuntime

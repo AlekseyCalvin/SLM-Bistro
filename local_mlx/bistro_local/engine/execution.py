@@ -39,6 +39,7 @@ class KVSettings:
     k_bits: int = 16
     v_bits: int = 16
     auto_start: bool = False   # the automatic format with no chosen start: the plan picks the conversion point
+    cache_verdict: dict | None = None  # measured speed/alignment row behind the automatic choice (deck readout)
 
     @classmethod
     def from_dict(cls, values):
@@ -87,16 +88,44 @@ def _prefix_identity(kv):
                                               "device_format_k", "device_format_v")}
 
 
+def _spec_facts(request):
+    """Capabilities the automatic resolver reads from the checkpoint itself (no weights are downloaded)."""
+    try:
+        from .host import facts
+        row = facts(request.repo, getattr(request, "revision", "") or None)
+    except Exception:
+        return {}
+    if not isinstance(row, dict):
+        return {}
+    return {key: row.get(key) for key in ("mtp", "recurrent_loop_spec", "family", "vocab", "max_context")}
+
+
 def configure(request, backend):
     """Set kernel controls before loading. The live receipt later records those the route applied."""
     from .. import dual
 
     kv = KVSettings.from_dict(request.kv)
     spec = request.speculative or {}
-    mode = spec.get("mode", "off")
+    mode = spec.get("mode") or "auto"
     repo = str(spec.get("repo") or spec.get("draft_repo") or "")
     draft_tokens = max(1, min(16, int(spec.get("tokens") or 4)))
+    auto = mode == "auto"
     why = {}
+    if backend == "remote":
+        if mode not in ("off", "auto"):
+            why["speculative"] = "The provider owns decoding; local draft policies do not apply."
+        if request.adapters:
+            why["adapters"] = "Remote API models do not load local adapters."
+        if request.compile:
+            why["compile"] = "Remote API models do not use local compilation."
+        if any(v not in (None, "", "auto", "full", 0, False) for k, v in request.kv.items()
+               if k not in ("reuse", "disk", "host_offload")):
+            why["kv"] = "The provider owns its attention cache."
+        kv.format, kv.scheme, kv.bits = "full", "remote", 0
+        kv.k_bits = kv.v_bits = 16
+        kv.reuse = kv.disk = kv.host_offload = False
+        _LOAD_CACHE.set(kv)
+        return kv, dict(mode="off", repo="", tokens=draft_tokens, skip=.5), why
     original_id = kv.format
     fmt = kv_formats.resolve(backend, kv)
     if backend == "torch-cuda" and kv.host_offload:
@@ -109,12 +138,18 @@ def configure(request, backend):
     kv.bits = 0 if fmt.exact or fmt.server_types else fmt.v_bits
     kv.scheme = fmt.codec
     if fmt.codec == "extension":
-        kv.group, kv.start = fmt.group, 0
+        kv.group = fmt.group
     if kv.window:
         kv.window = max(8, kv.window)
     if backend == "mlx":
         from ..mlx_engine import MS
 
+        if auto:
+            from . import spec_auto
+            plan = spec_auto.resolve("mlx", request.repo, getattr(request, "revision", ""), _spec_facts(request),
+                                     tokens=draft_tokens, requested_repo=repo)
+            mode, repo = plan["mode"], plan["repo"]
+            spec = dict(plan)
         # Text caches are built per layer. The VLM worker receives this setting separately.
         MS.kv_bits, MS.kv_group, MS.kv_start = 0, kv.group, kv.start
         MS.max_kv, MS.kv_scheme = kv.window, "uniform"
@@ -126,8 +161,8 @@ def configure(request, backend):
         MS.prefetch = max(0, min(8, int(request.offload.get("prefetch", 1))))
         MS.draft_repo = repo if mode == "draft model" else ""
         MS.num_draft = draft_tokens
-        if mode not in ("off", "prompt lookup", "draft model"):
-            why["speculative"] = "This MLX route supports a draft model and prompt lookup."
+        if not auto and mode not in ("off", "prompt lookup", "draft model", "self · early exit", "mtp"):
+            why["speculative"] = "This MLX route supports prompt lookup, a draft model, checkpoint MTP and Dory loop-0 self-speculation."
             mode = "off"
     elif backend in kv_formats.GGUF:
         from bistro.accel import ACCEL
@@ -139,10 +174,26 @@ def configure(request, backend):
                                   device=backend.rsplit("-", 1)[-1])
         dual.LL.GPU["layers"] = (0 if backend == "llama.cpp-cpu" else
                                   max(-1, int(request.offload.get("gpu_layers", -1))) if backend == "llama.cpp-cuda" else -1)
+        build = dual.LL.choose()
+        flags = build["flags"] if build else {}
+        if auto:
+            from . import spec_auto
+            plan = spec_auto.resolve("llama.cpp", request.repo, getattr(request, "revision", ""), _spec_facts(request),
+                                     tokens=draft_tokens, build=flags)
+            mode, repo = plan["mode"], ""
+            spec = dict(plan)
+        elif mode == "prompt lookup" and not flags.get("ngram"):
+            why["speculative"] = "This llama.cpp build has no n-gram speculative mode."
+            mode = "off"
+        elif mode == "mtp" and not flags.get("mtp"):
+            why["speculative"] = "This llama.cpp build has no checkpoint-MTP speculative mode."
+            mode = "off"
         ACCEL.spec_mode = "draft model" if mode == "draft model" and repo else "off"
         ACCEL.spec_repo = repo if ACCEL.spec_mode != "off" else ""
         ACCEL.spec_tokens = draft_tokens if ACCEL.spec_repo else 0
         dual.LL.KV_OPTIONS["mtp"] = draft_tokens if mode == "mtp" else 0
+        dual.LL.KV_OPTIONS["ngram"] = ("ngram-simple" if mode == "prompt lookup" else "")
+        dual.LL.KV_OPTIONS["spec_tokens"] = draft_tokens if mode == "prompt lookup" else 0
         # adapters are a launch flag on llama.cpp (--lora-scaled), so they are prepared before the server starts
         dual.LL.LORAS[:] = []
         for row in _adapter_rows(request.adapters)[0]:
@@ -150,18 +201,30 @@ def configure(request, backend):
                 dual.LL.LORAS.append((dual.LL.lora_gguf(row["path"]), row["w"]))
             except Exception as exc:
                 why["adapters"] = str(exc)[:300]
-        if mode not in ("off", "draft model", "mtp"):
-            why["speculative"] = "Choose a compatible GGUF drafter."
+        if not auto and mode not in ("off", "draft model", "mtp", "prompt lookup"):
+            why["speculative"] = "Choose a compatible GGUF drafter, checkpoint MTP or n-gram mode."
             mode = "off"
         kv.bits, kv.window, kv.disk = 0, 0, False
     else:
-        if mode not in ("off", "prompt lookup", "draft model", "self · early exit", "self · layer skip", "block drafter", "mtp"):
+        if auto:
+            from . import spec_auto
+            plan = spec_auto.resolve("torch", request.repo, getattr(request, "revision", ""), _spec_facts(request),
+                                     tokens=draft_tokens, requested_repo=repo)
+            mode, repo = plan["mode"], plan["repo"]
+            spec = dict(plan)
+        if not auto and mode not in ("off", "prompt lookup", "draft model", "self · early exit", "self · layer skip", "block drafter", "mtp"):
             why["speculative"] = "This Torch route does not implement that proposal mode."
             mode = "off"
     _LOAD_CACHE.set(kv)
     if request.compile and backend not in ("torch-cpu", "torch-cuda"):
         why["compile"] = "This kernel has no verified whole-model compile route."
-    return kv, dict(mode=mode, repo=repo, tokens=draft_tokens, skip=spec.get("skip", .5)), why
+    resolved = dict(mode=mode, repo=repo, tokens=draft_tokens, skip=spec.get("skip", .5))
+    for key in ("auto", "rung", "best", "candidates", "reason", "guard", "pending", "repo_kind",
+                "dflash_repo", "dflash_state"):
+        if key in spec:
+            resolved[key] = spec[key]
+    resolved["auto"] = bool(resolved.get("auto", auto))
+    return kv, resolved, why
 
 
 def _adapter_identity(bundle):
@@ -198,6 +261,7 @@ def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
     release_kernel_choice(bundle)
     policy = getattr(request, "kernel_policy", "builtin")
     choice = {"winner": "builtin", "label": "Built-in", "version": "", "cached": False, "rows": []}
+    progress.stage("kernel", detail="Check compatible candidates" if policy == "auto" else "Built-in")
     if policy == "auto":
         if kind != "torch" or getattr(bundle, "runtime", None) != "torch · mps":
             choice["reason"] = "No measured candidates for this local backend."
@@ -227,6 +291,7 @@ def _attach_kernel_choice(bundle, kind, kv, speculative, request, cancelled):
                     choice = measured
                     bundle._engine_kernel_undo = undo
     bundle._engine_kernel_choice = choice
+    progress.stage("kernel", detail=" · ".join(filter(None, (choice["label"], choice.get("reason")))))
     previous = (old.get("winner", "builtin"), old.get("version", ""))
     current = (choice["winner"], choice["version"])
     if previous != current:
@@ -249,6 +314,7 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         bundle._engine_adapter_paths = []
         bundle._engine_adapter_details = {}
         bundle._engine_kernel_choice = {"winner": "builtin", "label": "Remote API", "version": "", "cached": False, "rows": []}
+        progress.stage("kernel", detail="Selected by the serving provider")
         return
     _adapters(bundle, kind, request.adapters, why)
     if kind == "mlx":
@@ -261,7 +327,10 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
                 config = json.loads((p / "config.json").read_text())
             except (OSError, ValueError):
                 config = {}
-            _adapt_start(kv, config, "mlx", 4 if bundle.dtype_str == "float32" else 2, bundle, gpu=True)
+            _adapt_start(kv, config, "mlx", 4 if bundle.dtype_str == "float32" else 2, bundle, request, gpu=True)
+        if kv.scheme in ("age", "turbo-fused"):
+            kv.reuse, kv.disk = False, False
+            why["kv.reuse"] = "This cache format uses transient prompt state."
         if kv.disk:
             from .kv_geometry import layout, model_from_config
             from .kv_store import supports_live_tier
@@ -293,21 +362,47 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         MS.kv_tiers = kv.reuse
         if speculative["mode"] == "draft model" and kv.bits:
             why["speculative.cache"] = "The separate MLX draft loop uses its own cache."
-    elif kind == "mlx-vlm":
-        if speculative["mode"] != "off":
-            why["speculative"] = "This multimodal route does not use the selected draft policy."
+        from . import spec_auto
+        if speculative["mode"] == "dflash":
+            from ..mlx_engine import on_mlx
+
+            draft_repo = speculative["dflash_repo"]
+            if on_mlx(spec_auto.ensure_dflash, bundle, speculative):
+                detail = f"Loaded DFlash draft {draft_repo}"
+            elif speculative.get("dflash_error"):
+                detail = f"DFlash draft {draft_repo}: {speculative['dflash_error']}"
+                why["speculative.dflash"] = detail
+            else:
+                detail = f"Fetching DFlash draft {draft_repo}"
+            progress.stage("draft", detail=detail)
+        spec_auto.finalize("mlx", bundle, speculative, why, kv=kv.describe())
+        if speculative["mode"] == "draft model" and getattr(bundle, "draft", None) is None:
+            # the drafter was not on disk at load; the next turn loads it on the MLX thread and switches then
+            speculative["pending"] = speculative.get("repo") or ""
+        if speculative["mode"] == "self · early exit" and kv.bits:
+            why["speculative.cache"] = "Quantized MLX KV caches run plain decoding without loop-0 speculation."
             speculative["mode"] = "off"
+    elif kind == "mlx-vlm":
+        # A request for MLX may resolve to the media worker after loading
+        # checkpoint metadata. Use its format registry now that the route is known.
+        if not kv.auto_start:
+            requested = KVSettings.from_dict(request.kv)
+            fmt = kv_formats.resolve("mlx-vlm", requested)
+            _set_cache_format(kv, fmt, requested.start)
+            if requested.format == fmt.id:
+                why.pop("kv.format", None)
+            elif requested.format not in ("", "auto"):
+                why["kv.format"] = f"Using {fmt.label} on this route."
+        if speculative["mode"] not in ("off", ""):
+            if not speculative.get("auto"):
+                why["speculative"] = "This multimodal route does not use the selected draft policy."
+            speculative["mode"] = "off"
+            speculative["rung"] = "off"
+            speculative["reason"] = "Automatic: this multimodal route runs plain decoding."
         if kv.reuse:
             why["kv.reuse"] = "The image and audio prefix store still needs media-aware keys."
         kv.reuse, kv.disk = False, False
-        # The worker builds its cache per layer with engine.mlx_cache (native_worker.generate), so asymmetric K/V
-        # and protected edge layers apply here as on the text path; formats outside the worker's registry fall back.
-        if kv.scheme not in ("full", "affine"):
-            fallback = kv_formats.get("mlx-affine-k8-v8")
-            kv.format, kv.scheme, kv.bits = fallback.id, fallback.codec, fallback.v_bits
-            kv.k_bits = kv.v_bits = fallback.v_bits
-            why["kv.format"] = "This multimodal worker runs the affine cache formats."
-        if kv.auto_start:
+        if kv.auto_start or kv.scheme == "kv800":
             source = Path(str(getattr(bundle, "path", "") or bundle.repo_id)) / "config.json"
             if not source.is_file():
                 from huggingface_hub import try_to_load_from_cache
@@ -317,7 +412,12 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
                 config = json.loads(source.read_text())
             except (OSError, ValueError, TypeError):
                 config = {}
-            _adapt_start(kv, config.get("text_config") or config, "mlx", 2, bundle, gpu=True)
+            config = config.get("text_config") or config
+            if kv.auto_start:
+                _adapt_start(kv, config, "mlx-vlm", 2, bundle, request, gpu=True)
+            elif kv.window or not kv_formats.kv800_supported(_cache_model(config)):
+                _set_cache_format(kv, kv_formats.FULL, 0)
+                why["kv.format"] = "KV800 requires the LFM3-1.7B text layout and its own attention windows."
     elif kind == "llama":
         kv.scheme = "server"
     else:
@@ -331,7 +431,7 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         if kv.auto_start and not getattr(config, "is_encoder_decoder", False):
             decoder = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
             _adapt_start(kv, decoder.to_dict(), runtime, next(bundle.model.parameters()).element_size(), bundle,
-                         gpu=runtime != "torch-cpu")
+                         request, gpu=runtime != "torch-cpu")
         if getattr(config, "is_encoder_decoder", False):
             kv.reuse, kv.disk = False, False
             kv.format, kv.scheme, kv.bits = "full", "full", 0
@@ -359,24 +459,25 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
             bundle._engine_cache_sig = signature(version=1, path=str(p), repo=bundle.repo_id,
                                                 revision=request.revision, tensors=tensors, precision=request.precision,
                                                 adapters=_adapter_identity(bundle), kv=_prefix_identity(kv))
-        if request.compile and getattr(bundle, "runtime", None) in ("torch · cpu", "torch · cuda"):
+        if getattr(bundle, "runtime", None) in ("torch · cpu", "torch · cuda"):
             from bistro.accel import ACCEL, ensure_compiled
-            ACCEL.compile_mode = "inductor"
+            ACCEL.compile_mode = "inductor" if request.compile else "off"
             try:
                 ensure_compiled(bundle.model)
             except Exception as exc:
                 why["compile"] = f"Compile could not be prepared: {type(exc).__name__}."
             finally:
                 ACCEL.compile_mode = "off"
-        if speculative["mode"] == "mtp":
-            text = config.get_text_config()
-            if not (getattr(text, "num_mtp_layers", 0) and hasattr(config, "get_mtp_config")
-                    and hasattr(bundle.model, "get_decoder")
-                    and hasattr(bundle.model.generation_config, "use_mtp")):
-                why["speculative"] = "The loaded architecture does not expose its MTP weights through Transformers."
-                speculative["mode"] = "off"
-        else:
+        from . import spec_auto as _sa
+        _sa.finalize("torch", bundle, speculative, why, kv=kv.describe())
+        if speculative["mode"] in ("draft model", "block drafter"):
             prepare_torch(bundle, speculative, why)
+            if speculative["mode"] == "off" and speculative.get("auto"):
+                reason = why.pop("speculative", "The draft checkpoint could not load.")
+                _sa.demote("torch", bundle, speculative, why, reason=reason, kv=kv.describe())
+                if speculative["mode"] in ("draft model", "block drafter"):
+                    prepare_torch(bundle, speculative, why)
+        _sa.apply_torch(speculative)
     if kv.resident_tokens is not None:
         from .kv_store import PAGE_TOKENS
         kv.resident_tokens = max(PAGE_TOKENS, kv.resident_tokens // PAGE_TOKENS * PAGE_TOKENS)
@@ -391,19 +492,39 @@ def attach(bundle, backend, kv, speculative, why, request, *, cancelled=None):
         progress.activity("warning", "Adjusted execution settings for this route", settings=why)
 
 
-def _adapt_start(kv, config, runtime, dtype, bundle, gpu):
-    """The automatic format converts the cache only when the exact cache would stop fitting (launch_plan)."""
+def _cache_model(config):
     from .kv_geometry import model_from_config
-    from .launch_plan import adaptive_start
+    return model_from_config(config)
+
+
+def _set_cache_format(kv, fmt, start):
+    kv.format, kv.scheme = fmt.id, fmt.codec
+    kv.k_bits, kv.v_bits = fmt.k_bits, fmt.v_bits
+    kv.group = fmt.group or kv.group
+    kv.bits = 0 if fmt.exact else fmt.v_bits
+    kv.start = start
+    kv.boundary_layers = kv_formats.boundary_count(kv)
+
+
+def _adapt_start(kv, config, runtime, dtype, bundle, request, gpu):
+    from .launch_plan import adaptive_start, auto_cache
     from .. import headroom
+
+    # room() reports capacity beside this already-resident model.
     budget = max(0, headroom.room(gpu=gpu) - 192 * (1 << 20))
     if kv.resident_mb:
         budget = min(budget, kv.resident_mb << 20)
     context = getattr(bundle, "_engine_context", 0) or 4096
-    try:
-        kv.start = adaptive_start(model_from_config(config), runtime, dtype, kv, budget, context)
-    except Exception:
-        pass
+    model = _cache_model(config)
+    measured_repo = "" if _adapter_rows(request.adapters)[0] else getattr(bundle, "repo_id", "")
+    choice = auto_cache(model, runtime, dtype, kv, budget, context,
+                        repo=measured_repo, revision=request.revision, precision=request.precision)
+    if choice is not None:
+        fmt, start, verdict = choice
+        _set_cache_format(kv, fmt, start)
+        kv.cache_verdict = dict(verdict, format=fmt.id, start=start if not fmt.exact else None)
+    else:
+        kv.start = adaptive_start(model, runtime, dtype, kv, budget, context)
 
 
 def _adapter_rows(requested):

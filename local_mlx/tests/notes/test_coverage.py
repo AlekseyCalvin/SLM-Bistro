@@ -37,7 +37,7 @@ else:
 # These are current source builders, not a second manually counted component list.
 SOURCES = {
  'bistro': ['bistro/ui/bistro_tab.py', 'bistro/ui/steer_panel.py', *['local_mlx/bistro_local/ui/' + f for f in
-    ('mlx_panel.py', 'llama_panel.py', 'tools_panel.py', 'guided_panel.py', 'retrieval_panel.py')]],
+    ('bistro_controls.py', 'mlx_panel.py', 'llama_panel.py', 'tools_panel.py', 'guided_panel.py', 'retrieval_panel.py')]],
  'sae': ['bistro/ui/sae_tab.py'],
  'manifolds': ['bistro/ui/manifold_tab.py'],
  'nla': ['bistro/ui/nla_tab.py', 'bistro/ui/oracle_panel.py'],
@@ -54,6 +54,23 @@ DYNAMIC_CHOICES = {
     'manager.root-folder', 'frame.menu',
 }
 R4A_MODULES = {'atelier', 'frame', 'manager'}
+# Optional samplers are drawn from the engine registry by web/js/bistro.js (CHAIN), not by a
+# Gradio builder. Their hover key is bistro.<slug(registry label)>; enforce it here so a label
+# rename cannot silently drop the note back to the registry's one-line inline tip.
+OPTIONAL_SAMPLER_KEYS = {'top_a', 'tfs', 'epsilon_cutoff', 'eta_cutoff', 'dynatemp_range',
+                         'dynatemp_exponent', 'smoothing_factor', 'smoothing_curve'}
+
+
+def optional_sampler_note_keys():
+    """Read dial labels from engine/settings.py as data; no framework import."""
+    tree = ast.parse((REPO / 'local_mlx/bistro_local/engine/settings.py').read_text())
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in OPTIONAL_SAMPLER_KEYS:
+            call = node.value
+            if isinstance(call, ast.Call) and call.args and isinstance(call.args[0], ast.Constant):
+                out[node.target.id] = 'bistro.' + builder.slug(call.args[0].value)
+    return out
 
 
 def word_count(text):
@@ -236,6 +253,13 @@ class Coverage(unittest.TestCase):
         missing = {k: v for k, v in required.items() if k not in self.notes}
         self.assertEqual(missing, {}, 'Missing current builder/JS field documentation')
         print(f'PASS {len(required)} current source-label keys covered')
+
+    def test_optional_sampler_notes(self):
+        keys = optional_sampler_note_keys()
+        self.assertEqual(set(keys), OPTIONAL_SAMPLER_KEYS, 'engine sampler labels changed')
+        missing = {k: v for k, v in keys.items() if v not in self.notes}
+        self.assertEqual(missing, {}, 'Missing optional-sampler hover notes')
+        print(f'PASS {len(keys)} optional-sampler hover keys covered')
 
     def test_notes_have_substance(self):
         for key, row in self.notes.items():

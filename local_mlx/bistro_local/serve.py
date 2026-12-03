@@ -112,6 +112,7 @@ class GenReq:
     top_p: float | None = None
     top_k: int | None = None
     min_p: float | None = None
+    top_a: float | None = None
     repetition_penalty: float | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
@@ -119,6 +120,15 @@ class GenReq:
     stop: list[str] = field(default_factory=list)
     template_kwargs: dict = field(default_factory=dict)
     response_format: Any = None
+    reasoning: Any = None
+    logit_bias: dict | None = None
+    provider: Any = None
+    models: list[str] = field(default_factory=list)
+    logprobs: bool = False
+    top_logprobs: int = 0
+    modalities: list[str] = field(default_factory=list)
+    image_config: dict = field(default_factory=dict)
+    session_id: str = ""
     model: str = ""
     endpoint: str = ""
     bundle: Any = None
@@ -208,6 +218,9 @@ def _kind(b) -> str:
     from . import remote as RM
     if isinstance(b, RM.RemoteBundle):
         return "remote"
+    from .engine.remote_runtime import RemoteBundle as ComputeBundle
+    if isinstance(b, ComputeBundle):
+        return "remote-compute"
     from .native import NativeBundle
     if isinstance(b, NativeBundle):
         return "mlx-vlm"
@@ -323,33 +336,38 @@ def _mlx_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new: 
                 started_at=None) -> Iterator[str]:
     from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
+    from .dory_selfspec import make_mlx_probs_fn
     from .mlx_chat import _decode_job, _eos_ids
-    from .mlx_engine import EXEC
+    from .mlx_engine import EXEC, MS
 
     temp, top_p, top_k, min_p = _sampling(b, req)
     greedy = temp == 0
     sampler = make_sampler(temp=0.0 if greedy else temp, top_p=top_p if top_p < 1 else 0.0, min_p=min_p, top_k=top_k)
+    if not greedy:
+        sampler._bistro_probs_fn = make_mlx_probs_fn(temp=temp, top_p=top_p if top_p < 1 else 0.0, min_p=min_p, top_k=top_k)
     rp = req.repetition_penalty
     procs = make_logits_processors(repetition_penalty=rp if rp and rp != 1.0 else None, repetition_context_size=256,
                                    presence_penalty=req.presence_penalty or None, frequency_penalty=req.frequency_penalty or None)
     g = {"sampler": sampler, "procs": procs, "max_new": max_new, "eos": _eos_ids(b), "pld": 0, "greedy": greedy,
-         "stop": stop, "constraint": req.constraint, "seed": req.seed}
+         "temp": 0.0 if greedy else temp, "top_k": top_k, "stop": stop, "constraint": req.constraint, "seed": req.seed}
+    spec = getattr(b, "_engine_speculation", {})
     if req.settings is not None:
         from .engine.samplers import MlxLens, mlx_pipeline
-        from .mlx_engine import MS
 
         # Construction and execution of the sampler share MLX's generation thread.
         if req.settings.sampler_lens:
             g["lens"] = MlxLens()
         g["pipeline"] = lambda: mlx_pipeline(req.settings, b.tokenizer, g["eos"], model=b.model,
                                              max_kv=MS.max_kv, max_new=max_new, lens=g.get("lens"))
+        capture_plain = req.settings.sampler_lens and spec.get("mode") != "dflash"
         g["plain"] = bool(req.settings.min_new_tokens or req.settings.guidance_scale > 1 or req.settings.mirostat_mode
-                          or req.settings.sampler_lens or req.settings.banned_strings or req.settings.ignore_eos
-                          or req.settings.xtc_probability or MS.kv_bits)
-        spec = getattr(b, "_engine_speculation", {})
-        if not g["plain"] and spec.get("mode") == "prompt lookup":
-            g["pld"] = spec["tokens"]
-            g["adaptive_lookup"] = True
+                          or capture_plain or req.settings.banned_strings or req.settings.ignore_eos
+                          or req.settings.xtc_probability)
+    if not g.get("plain") and spec.get("mode") == "prompt lookup":
+        g["pld"] = spec["tokens"]
+        g["adaptive_lookup"] = True
+    elif not g.get("plain") and spec.get("mode") == "self · early exit":
+        g["self_spec"] = int(spec.get("tokens") or MS.num_draft or 4)
     q: queue.Queue = queue.Queue()
     future = EXEC.submit(_decode_job, b, ids, g, q)
     detok = _Detok(b.tokenizer)
@@ -480,16 +498,20 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
     block = None
     spec = {}
     if req.settings is not None:
+        from .engine import spec_auto
         from .engine.speculation import repetition_score, torch_draft
         from .engine.torch_cache import acquire
 
+        spec_auto.ensure_torch_draft(b)
         kv = getattr(b, "_engine_kv", {})
         spec = getattr(b, "_engine_speculation", {})
-        eligible = not (kv.get("bits") or req.settings.mirostat_mode or req.settings.guidance_scale > 1 or model_inputs
+        kv_active = spec_auto.kv_quantized(kv, len(ids) + max_new,
+                                           int(getattr(b, "_engine_context", 0) or 0))
+        eligible = not (kv_active or req.settings.mirostat_mode or req.settings.guidance_scale > 1 or model_inputs
                         or lens or req.settings.banned_strings or req.settings.ignore_eos or req.settings.xtc_probability)
         if spec.get("mode") == "mtp" and not (model_inputs or req.settings.guidance_scale > 1):
             kw["use_mtp"] = True
-        elif spec.get("mode") == "prompt lookup" and eligible and repetition_score(ids) >= .02:
+        elif spec.get("mode") == "prompt lookup" and eligible and not spec.get("guard") and repetition_score(ids) >= .02:
             kw["prompt_lookup_num_tokens"] = spec["tokens"]
             kw["max_matching_ngram_size"] = 3
         elif spec.get("mode") not in (None, "off", "prompt lookup") and eligible:
@@ -499,6 +521,9 @@ def _torch_tokens(b, ids: list[int], req: GenReq, stop: threading.Event, max_new
             except Exception as exc:
                 from .progress import activity
                 activity("warning", "Draft preparation failed; using ordinary decoding", reason=str(exc))
+        out.runtime_stats["spec"] = spec.get("mode")
+        if "prompt_lookup_num_tokens" in kw:
+            out.runtime_stats["prompt_lookup"] = int(kw["prompt_lookup_num_tokens"])
         if not model_inputs and req.settings.guidance_scale <= 1 and block is None and not (
                 "assistant_model" in kw or "prompt_lookup_num_tokens" in kw or kw.get("use_mtp")):
             reused = acquire(b, ids, req.settings, kw)
@@ -829,10 +854,12 @@ def _llama(b, req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
             out.runtime_stats.update(slot_restored_tokens=restored, slot_restore_s=time.perf_counter() - t_restore)
     yield "start", {"prompt_tokens": out.prompt_tokens, "model": b.repo_id}
     calls: dict[int, dict] = {}
+    timings: dict = {}
     first = True
     try:
         chunks = LL.request(path, body, stop)
         for obj in chunks:
+            timings = obj.get("timings") or timings
             ch = (obj.get("choices") or [{}])[0] if obj.get("choices") else {}
             d = ch.get("delta") or {}
             if req.settings and req.settings.sampler_lens:
@@ -885,6 +912,21 @@ def _llama(b, req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
         if tail:
             out.text += tail
             yield "text", tail
+    if timings:
+        from .engine import spec_auto
+        spec = getattr(b, "_engine_speculation", {}) or {}
+        revision = str((getattr(b, "_engine_spec", {}) or {}).get("revision") or "")
+        tps = float(timings.get("predicted_per_second") or 0)
+        produced = int(timings.get("predicted_n") or 0)
+        drafted = int(timings.get("draft_n") or 0)
+        accepted = int(timings.get("draft_n_accepted") or 0)
+        if str(spec.get("mode") or "off") == "off":
+            spec_auto.observe_plain("llama.cpp", b.repo_id, revision, tok_s=tps, tokens=produced)
+        else:
+            change = spec_auto.observe("llama.cpp", b.repo_id, revision, spec, tok_s=tps, tokens=produced,
+                                       drafted=drafted, accepted=accepted)
+            if change.get("changed"):
+                out.runtime_stats["spec_step_down"] = change.get("mode")
     for i in sorted(calls):
         c = calls[i]
         call = {"id": c["id"] or T.call_id(), "name": c["name"], "arguments": T.args_dict(c["arguments"])}
@@ -900,6 +942,37 @@ LOG: deque = deque(maxlen=200)
 STATS = {"requests": 0, "errors": 0}
 
 
+def _remote_compute(b, req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
+    from dataclasses import asdict
+    from .engine.remote_runtime import inline_local_media
+    from .engine.settings import GenSettings
+
+    gs = req.settings if isinstance(req.settings, GenSettings) else GenSettings(
+        max_new_tokens=max(1, int(req.max_tokens or 512)),
+        temperature=float(req.temperature if req.temperature is not None else 0.7),
+        top_p=float(req.top_p if req.top_p is not None else 0.9),
+        top_k=int(req.top_k if req.top_k is not None else 0),
+        min_p=float(req.min_p if req.min_p is not None else 0.0),
+        repetition_penalty=float(req.repetition_penalty if req.repetition_penalty is not None else 1.0),
+        presence_penalty=float(req.presence_penalty if req.presence_penalty is not None else 0.0),
+        frequency_penalty=float(req.frequency_penalty if req.frequency_penalty is not None else 0.0),
+        seed=int(req.seed) if req.seed is not None else -1,
+        stop=tuple(req.stop or ()),
+        constraint=req.response_format,
+        template_kwargs=dict(req.template_kwargs or {}),
+    )
+    yield "start", {"model": b.repo_id, "runtime": b.runtime}
+    payload = dict(messages=inline_local_media(req.messages), tools=req.tools or [], settings=asdict(gs))
+    for event, value in b.transport.request("generate", payload, stop):
+        if event in ("text", "reasoning"):
+            yield event, value
+        elif event == "done":
+            out = GenOut(**value) if isinstance(value, dict) else value
+            for call in out.calls or ():
+                yield "tool", call
+            yield "done", out
+
+
 def generate(req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
     """("start", info), ("text" | "reasoning", str), ("tool", call) …, then ("done", GenOut)."""
     with LOCK:
@@ -907,7 +980,9 @@ def generate(req: GenReq, stop: threading.Event) -> Iterator[tuple[str, Any]]:
         # unload a model after another request resolved its bundle but before that request starts decoding.
         b = req.bundle or resolve(req.model)
         from . import native, remote as RM
+        from .engine.remote_runtime import RemoteBundle as ComputeBundle
         gen = (RM.generate_events(b, req, stop) if isinstance(b, RM.RemoteBundle) else
+               _remote_compute(b, req, stop) if isinstance(b, ComputeBundle) else
                native.events(b, req, stop) if isinstance(b, native.NativeBundle) else
                _llama(b, req, stop) if _kind(b) == "llama" else _local(b, req, stop))
         out = None
@@ -1026,10 +1101,16 @@ def openai_req(body: dict, endpoint: str) -> GenReq:
     return GenReq(messages=body.get("messages"), tools=tools, tool_choice=tc,
                   max_tokens=_num(body.get("max_completion_tokens") or body.get("max_tokens"), int),
                   temperature=_num(body.get("temperature")), top_p=_num(body.get("top_p")), top_k=_num(body.get("top_k"), int),
-                  min_p=_num(body.get("min_p")), repetition_penalty=_num(body.get("repetition_penalty")),
+                  min_p=_num(body.get("min_p")), top_a=_num(body.get("top_a")),
+                  repetition_penalty=_num(body.get("repetition_penalty")),
                   presence_penalty=_num(body.get("presence_penalty")), frequency_penalty=_num(body.get("frequency_penalty")),
                   seed=_num(body.get("seed"), int), stop=_stops(body.get("stop")), template_kwargs=_template_kw(body),
-                  response_format=body.get("response_format"), model=str(body.get("model") or ""), endpoint=endpoint)
+                  response_format=body.get("response_format"), reasoning=body.get("reasoning"),
+                  logit_bias=body.get("logit_bias") if isinstance(body.get("logit_bias"), dict) else None,
+                  provider=body.get("provider"), models=list(body.get("models") or []),
+                  logprobs=bool(body.get("logprobs", False)), top_logprobs=_num(body.get("top_logprobs"), int) or 0,
+                  modalities=list(body.get("modalities") or []), image_config=dict(body.get("image_config") or {}),
+                  session_id=str(body.get("session_id") or ""), model=str(body.get("model") or ""), endpoint=endpoint)
 
 
 def _oa_calls(calls: list[dict], stream: bool = False) -> list[dict]:
@@ -1042,6 +1123,21 @@ def _oa_usage(out: GenOut) -> dict:
             "total_tokens": out.prompt_tokens + out.completion_tokens}
 
 
+def _provider_meta(out: GenOut) -> dict:
+    stats = out.runtime_stats or {}
+    keys = ("generation_id", "generation_url", "cost", "latency", "provider", "reasoning_tokens", "cached_tokens")
+    return {k: stats[k] for k in keys if stats.get(k) is not None}
+
+
+def _oa_logprobs(out: GenOut) -> dict | None:
+    rows = (out.runtime_stats or {}).get("logprobs") or []
+    content = []
+    for row in rows if isinstance(rows, list) else [rows]:
+        if isinstance(row, dict):
+            content.extend(row.get("content") or [])
+    return {"content": content} if content else None
+
+
 async def openai_chat(body: dict, request):
     req = await _bundle_for(openai_req(body, "/v1/chat/completions"))
     cid, created, model = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time()), req.bundle.repo_id
@@ -1050,11 +1146,16 @@ async def openai_chat(body: dict, request):
         msg: dict[str, Any] = {"role": "assistant", "content": out.text if (out.text or not out.calls) else None}
         if out.reasoning:
             msg["reasoning_content"] = out.reasoning
+        if out.runtime_stats.get("reasoning_details"):
+            msg["reasoning_details"] = out.runtime_stats["reasoning_details"]
         if out.calls:
             msg["tool_calls"] = _oa_calls(out.calls)
-        return {"id": cid, "object": "chat.completion", "created": created, "model": model,
-                "choices": [{"index": 0, "message": msg, "finish_reason": out.finish, "logprobs": None}],
-                "usage": _oa_usage(out), "system_fingerprint": f"bistro-{req.bundle and _kind(req.bundle)}"}
+        result = {"id": cid, "object": "chat.completion", "created": created, "model": model,
+                  "choices": [{"index": 0, "message": msg, "finish_reason": out.finish, "logprobs": _oa_logprobs(out)}],
+                  "usage": _oa_usage(out), "system_fingerprint": f"bistro-{req.bundle and _kind(req.bundle)}"}
+        if (meta := _provider_meta(out)):
+            result["bistro_runtime"] = meta
+        return result
     usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
     async def gen():
@@ -1077,8 +1178,11 @@ async def openai_chat(body: dict, request):
                 elif kind == "done":
                     yield chunk({}, v.finish)
                     if usage:
-                        yield _sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                                    "choices": [], "usage": _oa_usage(v)})
+                        final = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                                 "choices": [], "usage": _oa_usage(v)}
+                        if (meta := _provider_meta(v)):
+                            final["bistro_runtime"] = meta
+                        yield _sse(final)
         except ApiError as e:
             yield _sse({"error": {"message": e.message, "type": e.kind}})
         yield "data: [DONE]\n\n"

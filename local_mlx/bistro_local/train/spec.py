@@ -18,7 +18,7 @@ VERSION = 1
 TORCH_EVAL = {"none": "None (Train Only)", "holdout": "Auto Holdout Split (15%)",
               "builtin": "Dataset Built-in Split (test / validation)", "split": "Custom Eval Split"}
 TORCH_LAYERS = {"all": "all", "top-half": "top-half", "top-quarter": "top-quarter"}
-TORCH_PRECISION = {"auto": "auto (fastest on this CPU)", "bfloat16": "bfloat16", "float32": "float32"}
+TORCH_PRECISION = {"auto": "auto (fastest on this CPU)", "bfloat16": "bfloat16", "float16": "float16", "float32": "float32"}
 
 
 def check(spec: dict, targets: list[dict] | None = None) -> tuple[dict, list[str], list[str]]:
@@ -83,6 +83,12 @@ def check(spec: dict, targets: list[dict] | None = None) -> tuple[dict, list[str
         errors.append('Choose truncate keeping the start, truncate keeping the end, or drop long rows.')
     if s.get('scheduler') == 'proportion':
         errors.append('Proportion maps learning rate to another value; choose a learning-rate schedule.')
+    if s.get("cuda_train_backend") is not None:
+        cb = str(s["cuda_train_backend"]).strip().lower()
+        if cb not in ("auto", "hub_kernels", "unsloth", "builtin"):
+            errors.append(f"Unsupported cuda_train_backend {cb!r}; choose auto, hub_kernels, unsloth or builtin.")
+        else:
+            s["cuda_train_backend"] = cb
     if fw == "torch" and s["method"] == "dpo" and s.get("lora_bias") in ("all", "lora_only"):
         errors.append("DPO needs bias terms set to none: PEFT cannot keep a frozen reference adapter beside an adapter "
                       "that trains shared bias terms. Choose no bias, or use ORPO for training with bias terms.")

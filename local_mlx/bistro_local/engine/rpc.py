@@ -42,6 +42,8 @@ class LoadSpec:
     revision: str = ""
     gguf_file: str = ""
     kernel_policy: str = "builtin"
+    cuda_graphs: str = "auto"
+    max_batch: int = 8
 
 
 @contextmanager
@@ -62,29 +64,30 @@ def _load_lock():
 
 
 def _receipt(bundle, spec):
-    from .. import serve
+    from .. import serve, workspace
     from .generate import context_window
     from .host import facts, short_name
 
     kind = serve._kind(bundle)
-    backend = getattr(bundle, "runtime", "torch").replace(" · ", "-") if kind == "torch" else kind
+    backend = workspace.runtime_label(bundle).replace(" · ", "-").lower() if kind == "torch" else kind
     if kind == "llama":
         backend = "llama.cpp"
     artifact = getattr(bundle, "_engine_artifact", "")
-    precision = getattr(bundle, "quant_mode", None)
+    dtype = getattr(bundle, "dtype_str", "") or ""
+    quantization = getattr(bundle, "quant_mode", "") or "none"
     if kind == "llama":
-        precision = serve.LL.LLAMA.quant
-    precision = precision if precision and precision != "none" else getattr(bundle, "dtype_str", None)
+        quantization = serve.LL.LLAMA.quant or "none"
+    precision = quantization if quantization != "none" else dtype
     source = artifact or str(getattr(bundle, "path", "") or getattr(bundle, "_library_path", "") or bundle.repo_id)
     metadata = facts(source) if Path(source).exists() else {}
     quant = metadata.get("quantized")
-    if artifact:
+    if artifact and quantization != "none":
         from .precision import canonical
         precision = canonical(spec.precision)
     name = Path(artifact).name if artifact else short_name(spec.repo, quant)
     weight_bytes = (getattr(bundle, "weight_bytes", None) or getattr(bundle, "info", {}).get("weight_bytes")
                     or sum(p["bytes"] for p in metadata.get("parts", [])) or None)
-    execution = dict(device=getattr(bundle, "runtime", backend), attention=getattr(getattr(bundle, "config", None), "_attn_implementation", None),
+    execution = dict(device=workspace.runtime_label(bundle) or backend, attention=getattr(getattr(bundle, "config", None), "_attn_implementation", None),
                      compile=getattr(getattr(bundle, "model", None), "_bistro_compiled", "off"),
                      kernel_choice=getattr(bundle, "_engine_kernel_choice", {}),
                      attention_measurement=getattr(getattr(bundle, "model", None), "_bistro_attention_perf", None),
@@ -92,13 +95,13 @@ def _receipt(bundle, spec):
                      adapters=getattr(bundle, "_engine_adapter_paths", []),
                      adapter_details=getattr(bundle, "_engine_adapter_details", {}),
                      unavailable=getattr(bundle, "_engine_limitations", {}))
-    effective = dict(asdict(spec), backend=backend, precision=precision, context=context_window() or None,
+    effective = dict(asdict(spec), backend=backend, precision=precision, dtype=dtype, quantization=quantization, context=context_window() or None,
                      kv=getattr(bundle, "_engine_kv", {}), attention=execution["attention"],
                      compile=execution["compile"], speculative=execution["speculative"],
                      adapters=execution["adapters"])
     kernel_bytes = int(execution["kernel_choice"].get("resident_bytes") or 0)
     return dict(loaded=True, effective=effective, repo=spec.repo, name=name, backend=backend, path=source,
-                precision=precision, context=context_window() or None, kv=getattr(bundle, "_engine_kv", {}),
+                precision=precision, dtype=dtype, quantization=quantization, context=context_window() or None, kv=getattr(bundle, "_engine_kv", {}),
                 memory={"weight_bytes": weight_bytes, "kernel_resident_bytes": kernel_bytes},
                 spec=asdict(spec), execution=execution)
 
@@ -113,7 +116,9 @@ def _load_model(settings, cancelled=None):
         raise RpcError("Unknown kernel policy", "Choose Built-in or Measure kernels in Setup.")
     if settings.backend.startswith("remote:"):
         from . import remote_runtime
-        with serve.LOCK, _load_lock():
+        # Remote GPU loads do not touch the local Mac Metal GPU; only serve.LOCK is needed.
+        with serve.LOCK:
+            progress.stage("setup", detail="Connect to the selected compute session")
             current = dual.DUAL.remote_inference
             if current and current.receipt["spec"] == asdict(settings):
                 return state.read()
@@ -135,10 +140,14 @@ def _load_model(settings, cancelled=None):
         with serve.LOCK:
             dual.DUAL.unload_all()
             state.write(dict(loaded=False))
+    from .. import openrouter_free
+    remote_api = openrouter_free.parse_remote(settings.repo) is not None
+    if settings.backend == "remote" and not remote_api:
+        raise RpcError("Provider API is only available for remote model ids", "Choose an OpenRouter, OpenAI, Anthropic or Ollama model.")
     modes = {"auto": dual.DEFAULT_MODE, "mlx": dual.MLX_ONLY, "torch-mps": dual.TORCH_MPS,
              "torch-cuda": dual.TORCH_CUDA, "torch-cpu": dual.TORCH_CPU,
              **dict.fromkeys(kv_formats.GGUF, dual.LLAMA_MODE)}
-    if settings.backend not in modes:
+    if not remote_api and settings.backend not in modes:
         raise RpcError("Unknown execution backend", "Choose a backend from Model.")
     if settings.backend in ("torch-mps", "torch-cuda") and modes[settings.backend] != dual.GPU_MODE:
         raise RpcError(f"{settings.backend} is not installed here", "Choose an installed backend.")
@@ -147,8 +156,8 @@ def _load_model(settings, cancelled=None):
     if not settings.repo.strip():
         raise RpcError("Choose a model before loading", "Select a model from the Menu.")
     precision = canonical(settings.precision)
-    effective = settings.backend
-    mode = modes[effective]
+    effective = "remote" if remote_api else settings.backend
+    mode = modes[effective] if not remote_api else dual.DEFAULT_MODE
     if effective == "auto":
         if settings.gguf_file or settings.repo.lower().endswith(".gguf") or (
                 precision not in TORCH_QUANTS and dual.LL.choose() and dual.LL.wants(settings.repo, "", None)):
@@ -177,6 +186,7 @@ def _load_model(settings, cancelled=None):
             return live
         load_cache = _LOAD_CACHE.set(None)
         try:
+            progress.stage("resolve", detail=settings.repo)
             kv, speculative, limitations = configure(settings, effective)
             limitations.update(pending)
             launch = None
@@ -212,6 +222,7 @@ def _load_model(settings, cancelled=None):
                 bundle._engine_server_context = max(dual.LL.L.LSET.ctx, launch["memory_safe_context"] or 0)
             elif model_limit:
                 bundle._engine_context = min(model_limit, max(1, int(settings.context))) if settings.context else model_limit
+            progress.stage("execution", detail="Apply cache, adapter and decoding settings")
             attach(bundle, effective, kv, speculative, limitations, settings, cancelled=cancelled)
             bundle._engine_spec = asdict(settings)
             receipt = state.write(_receipt(bundle, settings))
@@ -225,8 +236,7 @@ def _load_model(settings, cancelled=None):
                 state.write(dict(loaded=False))
             elif dual.DUAL.current is None or id(dual.DUAL.current) != old_bundle:
                 state.write(dict(loaded=False))
-            failure = progress.current().get("error") or {}
-            raise RpcError(str(exc), failure.get("action", "")) from exc
+            raise
         finally:
             _LOAD_CACHE.reset(load_cache)
 
@@ -240,7 +250,37 @@ def load(spec, ctx=None):
         spec["precision"] = parts
     settings = LoadSpec(**spec)
     yield {"stage": "resolve", "repo": settings.repo}
-    result = _load_model(settings, ctx.cancelled if ctx is not None else None)
+    try:
+        with progress.model_load(settings.repo, settings.backend):
+            result = _load_model(settings, ctx.cancelled if ctx is not None else None)
+            quant = result.get("quantization")
+            ex = result.get("execution") or {}
+            extra = []
+            if result.get("remote"):
+                if ex.get("engine") == "vllm":
+                    extra.append("vLLM")
+                if ex.get("attention") and ex["attention"] != "auto":
+                    extra.append(ex["attention"])
+                if ex.get("kv_cache_dtype") and ex["kv_cache_dtype"] != "auto":
+                    extra.append(f"KV {ex['kv_cache_dtype']}")
+                sp = ex.get("speculative") or {}
+                if sp.get("method"):
+                    extra.append(f"spec {sp['method']}({sp.get('tokens', '')})")
+                if ex.get("cuda_graph") and ex["cuda_graph"] != "NONE":
+                    extra.append(f"graphs {ex['cuda_graph']}")
+                elif ex.get("cuda_graph") == "NONE":
+                    extra.append("eager")
+            summary = " · ".join(filter(None, (
+                result.get("name") or result["repo"],
+                (result.get("remote") or {}).get("label") or result.get("backend"),
+                result.get("dtype"), quant if quant and quant != "none" else "", *extra)))
+            progress.stage("ready", detail=summary, runtime=result.get("backend") or settings.backend, status="done")
+            progress.flush()
+    except RpcError:
+        raise
+    except Exception as exc:
+        detail = progress.current().get("error") or {}
+        raise RpcError(str(exc) or type(exc).__name__, detail.get("action", "")) from exc
     yield {"stage": "ready", "repo": result["repo"]}
     return result
 

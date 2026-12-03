@@ -66,12 +66,94 @@ class _SessionLock:
 LOCK = _SessionLock()
 FILE = paths.SETTINGS_DIR / 'compute.json'
 LIVE = {'starting', 'ready', 'busy', 'stopping', 'release_failed'}
-DEFAULT_CAPS = {'max_usd': 2.0, 'max_minutes': 30, 'colab_max_units': 0.0, 'colab_usd_per_unit': 0.0,
-                'colab_idle_minutes': 13}
+DEFAULT_UNCAPPED_MINUTES = 720
+DEFAULT_COLAB_USD_PER_UNIT = 0.10
+DEFAULT_CAPS = {'caps_enabled': False, 'max_usd': 2.0, 'max_minutes': 30, 'colab_max_units': 0.0,
+                'colab_usd_per_unit': DEFAULT_COLAB_USD_PER_UNIT, 'colab_idle_minutes': 30}
 COLAB_GPUS = frozenset(('T4', 'L4', 'G4', 'A100', 'H100'))
 COLAB_TPUS = frozenset(('V5E1', 'V6E1'))
-COLAB_SINGLE_SHAPE = COLAB_TPUS | {'L4'}
-COLAB_VRAM_GIB = {'L4': 22.5}  # Rounded from the device counter on the tested Colab L4 image.
+# Only CPU and T4 machines come in standard and high-RAM shapes; the L4, G4, A100 and H100 have one each (owner,
+# 2026-12-02; the AgenticColab probe also found `--high-mem` ignored on the L4).
+COLAB_SINGLE_SHAPE = COLAB_TPUS | {'L4', 'G4', 'A100', 'H100'}
+# GPU memory as nvidia-smi reports it on Colab (AgenticColab probe, google-colab-cli 0.7.5, Oct 2026). The G4 is an
+# RTX PRO 6000 Blackwell Server Edition. The A100 arrives with 40 or 80 GB depending on availability, at one price
+# (owner, 2026-12-02); Pro accounts seldom get the 80 GB card.
+COLAB_VRAM_GIB = {'T4': 15.0, 'L4': 22.5, 'G4': 95.6, 'A100': 40.0, 'H100': 79.6, 'V5E1': 16.0, 'V6E1': 32.0}
+COLAB_VRAM_ALT_GIB = {'A100': 80.0}
+COLAB_CARD = {'G4': 'RTX PRO 6000 Blackwell'}
+# Starting estimates of Colab compute units / hr ($0.10 each on Pro), used until the account's own billed rate has been
+# seen for a machine (`_note_rate`, colab-rates.json). Google publishes no rate table, so these are measurements by
+# users: McCormick (mccormickml.com, 2026-03-10), Collier (codycollier.com, 2026-07-27), the AgenticColab probe
+# (github.com/jouyang4/AgenticColab, Oct 2026), and the owner (AGENTS §2.7: L4 <= $0.17/h, G4 ~ $0.90/h, H100 < $2/h).
+# Users reported rates rising from late Oct 2026 (A100 40 GB near 7, G4 above 10; fastero.com/blog/colab-compute-units,
+# 2026-12-01), so the account's own billed rate replaces these as soon as it is seen.
+COLAB_CU_PER_HR = {
+    ('cpu', 'standard'): 0.08,
+    ('cpu', 'high-ram'): 0.26,
+    ('T4', 'standard'): 1.19,
+    ('T4', 'high-ram'): 1.27,
+    ('L4', 'single'): 1.71,
+    ('A100', 'single'): 5.4,
+    ('G4', 'single'): 9.0,
+    ('H100', 'single'): 18.05,
+    ('V5E1', 'single'): 2.92,
+    ('V6E1', 'single'): 4.08,
+}
+
+
+RATES_FILE = paths.SETTINGS_DIR / 'colab-rates.json'
+
+
+
+class ColabError(RuntimeError):
+    """A Colab refusal with the step that helps, shown as the error's action (progress.failure reads `.action`)."""
+
+    def __init__(self, message, action, refused=False):
+        super().__init__(message)
+        self.action = action
+        self.refused = refused  # Colab declined the request outright, so nothing was assigned and nothing needs release
+
+def _measured_rates():
+    try:
+        d = json.loads(RATES_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cu_hr(model, shape):
+    """`(units per hour, basis)`: the account's own billed rate for this machine once seen, else the estimate."""
+    seen = _measured_rates().get(f'{model}:{shape}')
+    if isinstance(seen, dict) and float(seen.get('cu_hr') or 0) > 0:
+        return float(seen['cu_hr']), 'measured'
+    return COLAB_CU_PER_HR.get((model, shape), 0.0), 'estimate'
+
+
+def _assignment_rate_key(assignment):
+    model = str(assignment.get('accelerator') or '').upper()
+    if model == 'NONE':
+        model = 'cpu'
+    shape = str(assignment.get('shape') or '').upper()
+    return model, ('single' if model in COLAB_SINGLE_SHAPE else 'high-ram' if shape == 'HIGH_RAM' else 'standard')
+
+
+def _note_rate(rate, assignments):
+    """With exactly one machine assigned to the account, the account's hourly consumption is that machine's rate."""
+    if not rate or not isinstance(assignments, list) or len(assignments) != 1:
+        return
+    model, shape = _assignment_rate_key(assignments[0])
+    if not model:
+        return
+    key = f'{model}:{shape}'
+    d = _measured_rates()
+    if (d.get(key) or {}).get('cu_hr') == rate:
+        return
+    d[key] = {'cu_hr': float(rate), 'at': time.time()}
+    try:
+        RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        RATES_FILE.write_text(json.dumps(d))
+    except OSError:
+        pass
 COLAB_ACTIVITY_LEASE = 45
 STORAGE_HR = 30 * .10 / 730
 PROVIDERS: dict[str, dict] = {}
@@ -87,6 +169,7 @@ _COLAB_RELEASE_LOCK = threading.Lock()
 _COLAB_LOGIN = None
 _COLAB_LOGIN_STATE = 'idle'
 _PUBLISHED = {}
+_IDLE_WARNED: dict[str, float] = {}
 
 
 def _load():
@@ -151,13 +234,18 @@ def _colab_control(action, *args, timeout=30):
         except ValueError:
             failed = {}
         if failed.get('reason') == 'capacity':
-            raise RuntimeError('Colab refused the assignment. Check available capacity and active assignments, then retry.')
+            # HTTP 412 on assign (the CLI's TooManyAssignmentsError): the account already holds as many machines
+            # as Colab allows it right now. Colab declines before allocating anything.
+            raise ColabError('Colab declined another machine: the account already has as many machines assigned as Colab allows it right now (HTTP 412).',
+                             'Stop a machine you no longer use (the machines pop-up lists every assignment on the account), then retry.',
+                             refused=True)
         status = failed.get('status')
         if isinstance(status, int) and 500 <= status < 600:
             # The CLI has already retried 502/503/504 within this call.
-            raise RuntimeError(f'Colab is unavailable for now (HTTP {status}). Try again in a few minutes.')
+            raise ColabError(f'Colab is unavailable for now (HTTP {status}).',
+                             'Retry in a few minutes, or pick another machine in the Colab pop-up; scarce GPUs fail this way first.')
         if isinstance(status, int) and 400 <= status < 500:
-            raise RuntimeError(f'Colab returned HTTP {status}. Refresh the account and try again.')
+            raise ColabError(f'Colab returned HTTP {status}.', 'Refresh the Colab account in the pop-up, then retry.')
         kind = failed.get('kind') if isinstance(failed.get('kind'), str) and failed['kind'].isidentifier() else ''
         if kind in ('ReadTimeout', 'ConnectTimeout', 'Timeout'):
             raise RuntimeError('Colab did not answer in time. Try again in a minute.')
@@ -190,9 +278,16 @@ def _colab_catalog(raw):
 
     def add(model, device, shape, label):
         suffix = ':high-ram' if shape == 'high-ram' else ''
+        free_eligible = model in ('cpu', 'T4') and shape == 'standard'
+        cu_hr, basis = (0.0, 'free') if (balance == 0 and free_eligible) else _cu_hr(model, shape)
         offers.append({'id': 'colab:' + model + suffix, 'provider': 'colab', 'name': label,
                        'device': device, 'accelerator': model, 'shape': shape, 'memory_gb': COLAB_VRAM_GIB.get(model),
-                       'price_hr': 0, 'quote_at': time.time(), 'requires_paid_budget': balance > 0,
+                       'memory_alt_gb': COLAB_VRAM_ALT_GIB.get(model),
+                       'estimated_cu_hr': cu_hr, 'price_basis': basis,
+                       'price_hr': round(cu_hr * DEFAULT_COLAB_USD_PER_UNIT, 4) if cu_hr else 0.0,
+                       'quote_at': time.time(), 'requires_paid_budget': balance > 0,
+                       'free_tier': free_eligible and (balance == 0 or model == 'T4'),
+                       'free_eligible': free_eligible,
                        'notebook_only': device == 'tpu' or (balance == 0 and model != 'T4')})
 
     if isinstance(eligible, list):
@@ -208,9 +303,9 @@ def _colab_catalog(raw):
                 if model not in models or model in seen:
                     continue
                 seen.add(model)
-                label = 'Colab ' + ('TPU ' if device == 'tpu' else '') + model
+                label = 'Colab ' + ('TPU ' if device == 'tpu' else '') + model + (' · ' + COLAB_CARD[model] if model in COLAB_CARD else '')
                 single = model in COLAB_SINGLE_SHAPE
-                add(model, device, 'single' if single else 'standard', label + ' · Standard')
+                add(model, device, 'single' if single else 'standard', label + ('' if single else ' · Standard'))
                 if not single and paid_shape:
                     add(model, device, 'high-ram', label + ' · High-RAM')
     return ({'id': 'colab', 'installed': True, 'connected': True, 'tier': 'Pay as you go' if tier == 'Free' and balance else tier,
@@ -235,7 +330,24 @@ def _sync_colab():
         OFFERS[:] = [x for x in OFFERS if x['provider'] != 'colab'] + offers
         if assignments is not None:
             _COLAB_ASSIGNMENTS[:] = assignments
+            _note_rate(info.get('rate'), assignments)
+            _end_released(assignments)
     return assignments is not None
+
+
+def _end_released(assignments, grace=120):
+    """End sessions whose machine Colab no longer assigns. Colab can release a machine without the app: the colab
+    CLI, its own idle reclaim, a preemption. Without this the page keeps offering a machine that is gone, with its
+    last metrics, and a load would be sent to it (2026-12-02: a T4 stopped from the CLI stayed "Ready")."""
+    ids = {row.get('id') for row in assignments}
+    names = {row.get('local_name') for row in assignments}
+    now = time.time()
+    for s in _load()['sessions']:
+        if (s.get('provider') == 'colab' and s.get('state') in ('ready', 'busy', 'release_failed')
+                and s.get('assignment_id') and s['assignment_id'] not in ids and s.get('resource') not in names
+                and now - (s.get('started') or now) > grace):
+            _update(s['id'], state='stopped', ended=now, job=None, release_claim_until=0,
+                    error='Colab released this machine outside the app.')
 
 
 def _refresh_colab():
@@ -346,7 +458,7 @@ def _number(value, name, low, high):
 
 
 def _idle_minutes(value):
-    minutes = _number(value, 'Colab idle minutes', 1, 90)
+    minutes = _number(value, 'Colab idle minutes', 0, 180)
     if not minutes.is_integer():
         raise ValueError('Colab idle minutes must be a whole number.')
     return int(minutes)
@@ -359,14 +471,32 @@ def _working(s, now):
 def _idle_deadline(s, now):
     if s['provider'] != 'colab' or s['state'] not in ('starting', 'ready', 'busy') or _working(s, now):
         return None
+    mins = s.get('idle_minutes', DEFAULT_CAPS['colab_idle_minutes'])
+    if not mins or mins <= 0:
+        return None
     last = s.get('last_compute_activity', s['started'])
-    idle = last + 60 * s.get('idle_minutes', 13)
+    idle = last + 60 * mins
     return idle if idle < s['deadline'] else None
 
 
 def _expired(s, now):
     idle = _idle_deadline(s, now)
     return now >= s['deadline'] or idle is not None and now >= idle
+
+
+def touch_activity(sid):
+    """Record user or engine activity on a live session so its idle window resets."""
+    with LOCK:
+        try:
+            s = _get(sid)
+        except ValueError:
+            return False
+        now = time.time()
+        if s['state'] not in ('starting', 'ready', 'busy') or now >= s['deadline'] or _expired(s, now):
+            return False
+        _update(sid, last_compute_activity=now)
+        _IDLE_WARNED.pop(sid, None)
+        return True
 
 
 def _mark_activity(sid, key, *, begin=False, done=False):
@@ -381,6 +511,7 @@ def _mark_activity(sid, key, *, begin=False, done=False):
         else:
             active[key] = now + COLAB_ACTIVITY_LEASE
         _update(sid, activity=active, last_compute_activity=now)
+        _IDLE_WARNED.pop(sid, None)
         return True
 
 
@@ -433,59 +564,111 @@ def _release_expired(sid):
     stop(sid)
 
 
+def _track_units(s):
+    return bool(s.get('unit_cap') or s.get('track_units')
+                or (s.get('provider') == 'colab' and (s.get('unit_balance') or 0) > 0))
+
+
+def _awaiting_assignment(s):
+    # Ledgers predating managed allocation did not store assignment_request.
+    return bool(s.get('assignment_request') and not s.get('assignment_id'))
+
+
 def _estimated_units(s, now):
+    if _awaiting_assignment(s):
+        return 0.0
     elapsed = max(0, (s.get('ended') or now) - s.get('meter_at', now))
     return max(s.get('units_used', 0), s.get('estimated_units', 0)) + elapsed / 3600 * s.get('unit_rate', 0)
 
 
 def _cost(s, now=None):
     now = time.time() if now is None else now
-    if s.get('unit_cap'):
-        return _estimated_units(s, now) * s['unit_price']
+    if _track_units(s):
+        price = s.get('unit_price') or DEFAULT_COLAB_USD_PER_UNIT
+        return _estimated_units(s, now) * price
+    if s.get('provider') == 'colab':
+        return 0.0
     end = s.get('ended') or now
     return max(0, end - s['started']) / 3600 * s.get('price_hr', 0)
 
 
 def machine_status(s):
-    return {k: s[k] for k in ('id', 'name', 'provider', 'state', 'hardware', 'cost_usd', 'cost_basis', 'units',
+    out = {k: s[k] for k in ('id', 'name', 'provider', 'state', 'hardware', 'cost_usd', 'cost_basis', 'units',
                              'seconds_left', 'idle_seconds_left', 'idle_active')}
+    out['elapsed_s'] = s.get('elapsed_s', 0)
+    out['unit_rate'] = s.get('unit_rate', 0)
+    return out
 
 
 def snapshot(publish=True):
     with LOCK:
         now = time.time()
         d = _load()
+        caps_on = bool(d['caps'].get('caps_enabled', False))
         sessions = copy.deepcopy(d['sessions'])
         for s in sessions:
-            s['units'] = _estimated_units(s, now) if s.get('unit_cap') else None
-            s['cost_usd'] = s['units'] * s['unit_price'] if s['units'] is not None else _cost(s, now)
+            track = _track_units(s)
+            price = s.get('unit_price') or (DEFAULT_COLAB_USD_PER_UNIT if track else 0.0)
+            s['units'] = _estimated_units(s, now) if track else None
+            s['cost_usd'] = s['units'] * price if s['units'] is not None else _cost(s, now)
             s['elapsed_s'] = max(0, (s.get('ended') or now) - s['started'])
             s['seconds_left'] = math.ceil(max(0, s['deadline'] - now)) if s['state'] in LIVE else 0
             idle_deadline = _idle_deadline(s, now)
             s['idle_seconds_left'] = math.ceil(max(0, idle_deadline - now)) if idle_deadline is not None else None
             s['idle_active'] = s['provider'] == 'colab' and _working(s, now)
-            s['cost_basis'] = 'Estimated from elapsed time and the quoted GPU and scratch rate' if s['provider'] == 'runpod' else (
-                'Estimated compute units from provider balance and usage rate, priced at your USD per unit' if s.get('unit_cap')
-                else 'Free tier with paid-unit balance checked before allocation')
+            if s['provider'] == 'runpod':
+                s['cost_basis'] = 'Estimated from elapsed time and the quoted GPU and scratch rate'
+            elif track:
+                basis = f'Live compute units from Colab balance and rate, priced at ${price:.2f}/unit'
+                if s.get('unit_cap'):
+                    basis += f' (cap {s["unit_cap"]:g} CU)'
+                s['cost_basis'] = basis
+            else:
+                s['cost_basis'] = 'Free Colab tier (0 paid compute units)'
             for field in ('reaper_pid', 'assignment_request', 'activity', 'watchdog_dir'):
                 s.pop(field, None)
         names = {s.get('resource') for s in sessions if s['provider'] == 'colab' and s['state'] in LIVE}
         assigned = {s.get('assignment_id') for s in sessions if s['provider'] == 'colab' and s['state'] in LIVE}
         external = [{k: row[k] for k in ('id', 'accelerator', 'shape')}
                     for row in _COLAB_ASSIGNMENTS if row.get('local_name') not in names and row['id'] not in assigned]
+        probed_mem = {}
+        for s in sessions:
+            mem = (s.get('hardware') or {}).get('memory_gb')
+            if isinstance(mem, (int, float)) and mem > 0 and s.get('target'):
+                probed_mem[s['target']] = round(float(mem), 2)
+        unit_price = d['caps'].get('colab_usd_per_unit') or DEFAULT_COLAB_USD_PER_UNIT
+        colab_balance = PROVIDERS.get('colab', {}).get('paid_units', 0)
+        offers = copy.deepcopy(OFFERS)
+        for o in offers:
+            if o.get('provider') == 'colab':
+                if not caps_on:
+                    o['requires_paid_budget'] = False
+                if o['id'] in probed_mem:
+                    o['memory_gb'] = probed_mem[o['id']]
+                cu_hr, o['price_basis'] = _cu_hr(o.get('accelerator'), o.get('shape'))
+                if colab_balance == 0 and o.get('free_eligible'):
+                    o['price_hr'] = 0.0
+                elif cu_hr:
+                    o['price_hr'] = round(cu_hr * unit_price, 4)
         out = {'caps': d['caps'], 'providers': [PROVIDERS.get(p, {'id': p, 'installed': bool(shutil.which('colab' if p == 'colab' else 'runpodctl')), 'connected': False}) for p in ('colab', 'runpod')],
-               'offers': copy.deepcopy(OFFERS), 'sessions': sessions, 'targets': active_targets(d),
+               'offers': offers, 'sessions': sessions, 'targets': active_targets(d),
                'spent_usd': round(sum(s['cost_usd'] for s in sessions), 6), 'colab_assignments': external,
                'colab_signin': _COLAB_LOGIN_STATE}
         if publish:
             from .lean.state import publish as emit, read
-            active = next((s for s in sessions if s['state'] in LIVE), None)
-            for topic, value in (('compute', out), ('remote_machine', machine_status(active) if active else None)):
+            engine = read(['engine'])['topics'].get('engine') or {}
+            remote = (engine.get('remote') or {}).get('session_id')
+            # The masthead shows the machine the chat runs on (else the newest live one) and names the others.
+            live = [s for s in sessions if s['state'] in LIVE]
+            active = next((s for s in live if s['id'] == remote), live[-1] if live else None)
+            badge = None
+            if active:
+                badge = machine_status(active)
+                badge['others'] = [{'id': s['id'], 'name': s['name'], 'state': s['state']} for s in live if s is not active]
+            for topic, value in (('compute', out), ('remote_machine', badge)):
                 if topic not in _PUBLISHED or _PUBLISHED[topic] != value:
                     _PUBLISHED[topic] = value
                     emit(topic, value)
-            engine = read(['engine'])['topics'].get('engine') or {}
-            remote = (engine.get('remote') or {}).get('session_id')
             if remote and any(s['id'] == remote and s['state'] == 'stopped' for s in sessions):
                 emit('engine', {'loaded': False})
     return out
@@ -563,11 +746,19 @@ def caps(patch):
         d = _load()
         if any(s['state'] in LIVE for s in d['sessions']):
             raise ValueError('Stop active machines before changing spending caps.')
-        bounds = {'max_usd': (0, 2), 'max_minutes': (1, 120), 'colab_max_units': (0, 100), 'colab_usd_per_unit': (0, 10)}
+        bounds = {'max_usd': (0, 1000), 'max_minutes': (1, DEFAULT_UNCAPPED_MINUTES),
+                  'colab_max_units': (0, 10000), 'colab_usd_per_unit': (0, 10)}
         for k, v in patch.items():
-            d['caps'][k] = _idle_minutes(v) if k == 'colab_idle_minutes' else _number(v, k, *bounds[k])
-        if bool(d['caps']['colab_max_units']) != bool(d['caps']['colab_usd_per_unit']):
-            raise ValueError('Paid Colab needs both a unit cap and a USD/unit price; use zero for both for free mode.')
+            if k == 'caps_enabled':
+                if not isinstance(v, bool):
+                    raise ValueError('caps_enabled must be true or false.')
+                d['caps'][k] = v
+            elif k == 'colab_idle_minutes':
+                d['caps'][k] = _idle_minutes(v)
+            else:
+                d['caps'][k] = _number(v, k, *bounds[k])
+        if d['caps'].get('caps_enabled') and bool(d['caps']['colab_max_units']) != bool(d['caps']['colab_usd_per_unit']):
+            raise ValueError('Paid Colab cap needs both a unit cap and a USD/unit price; use zero for both for free mode.')
         _save(d)
     return snapshot()
 
@@ -582,26 +773,40 @@ def quote(body, fresh=False):
     if not offer: raise ValueError('That machine is unavailable. Reconnect to read current offers.')
     with LOCK:
         d = _load()
-        minutes = _number(body.get('minutes', d['caps']['max_minutes']), 'Minutes', 1, d['caps']['max_minutes'])
+        caps_on = bool(d['caps'].get('caps_enabled', False))
+        max_min = d['caps']['max_minutes'] if caps_on else DEFAULT_UNCAPPED_MINUTES
+        raw_minutes = body.get('minutes')
+        if raw_minutes in (None, '', 0):
+            minutes = d['caps']['max_minutes'] if caps_on else DEFAULT_UNCAPPED_MINUTES
+        else:
+            minutes = _number(raw_minutes, 'Minutes', 1, max_min)
         spent = sum(_cost(s) for s in d['sessions'])
         # One minute reserved for provider release, including scratch charges.
         reserve = offer['price_hr'] * (minutes + 1) / 60
-        unit_cap = d['caps']['colab_max_units'] if provider == 'colab' and offer.get('requires_paid_budget') else 0
-        unit_price = d['caps']['colab_usd_per_unit'] if unit_cap else 0
+        balance = PROVIDERS.get('colab', {}).get('paid_units', 0) if provider == 'colab' else 0
+        paid_colab = provider == 'colab' and (offer.get('requires_paid_budget') or balance > 0)
+        unit_cap = d['caps']['colab_max_units'] if (caps_on and paid_colab) else 0
+        unit_price = (d['caps']['colab_usd_per_unit'] or DEFAULT_COLAB_USD_PER_UNIT) if (paid_colab or unit_cap) else 0
         idle_minutes = _idle_minutes(body.get('idle_minutes', d['caps']['colab_idle_minutes'])) if provider == 'colab' else None
-        if unit_cap:
-            reserve = unit_cap * unit_price
-        elif provider == 'colab' and offer.get('requires_paid_budget'):
-            raise ValueError('Set the Colab compute-unit cap and USD per unit before previewing this machine.')
-        if spent + reserve > d['caps']['max_usd'] + 1e-9:
-            raise ValueError(f'This session reserves ${reserve:.3f}; ${max(0, d["caps"]["max_usd"] - spent):.3f} remains under the spending cap.')
+        if caps_on:
+            if unit_cap:
+                reserve = unit_cap * unit_price
+            elif paid_colab:
+                raise ValueError('Set the Colab compute-unit cap and USD per unit before previewing this machine.')
+            if spent + reserve > d['caps']['max_usd'] + 1e-9:
+                raise ValueError(f'This session reserves ${reserve:.3f}; ${max(0, d["caps"]["max_usd"] - spent):.3f} remains under the spending cap.')
+        else:
+            if provider == 'colab':
+                reserve = 0.0
+    basis = ('unit cap × your USD/unit; consumption guard reserves one minute at the observed rate' if unit_cap else
+             f'Live Colab compute units at ${unit_price:.2f}/unit (spending caps off)' if paid_colab else
+             'Free Colab quota' if provider == 'colab' else 'GPU + 30 GB scratch for selected time + one release minute; estimate')
     return {'offer': offer, 'minutes': minutes, 'idle_minutes': idle_minutes, 'reserved_usd': reserve, 'spent_usd': spent,
-            'max_usd': d['caps']['max_usd'], 'unit_cap': unit_cap, 'unit_price': unit_price,
-            'basis': ('unit cap × your USD/unit; consumption guard reserves one minute at the observed rate' if unit_cap else
-                      'Free Colab quota' if provider == 'colab' else 'GPU + 30 GB scratch for selected time + one release minute; estimate'),
+            'max_usd': d['caps']['max_usd'] if caps_on else None, 'caps_enabled': caps_on,
+            'unit_cap': unit_cap, 'unit_price': unit_price, 'basis': basis,
             'command': _colab_command(offer, '<Bistro session>') if provider == 'colab'
             else ['runpodctl', 'pod', 'create', '--gpu-id', choice, '--container-disk-in-gb', '30', '--volume-in-gb', '0'],
-            'free_only': provider == 'colab' and not unit_cap}
+            'free_only': provider == 'colab' and not paid_colab and not unit_cap}
 
 
 HARDWARE = """import json, os, platform, shutil, subprocess
@@ -756,27 +961,30 @@ def _managed_colab(action, session):
 def start(body):
     if body.get('dry_run', True) is not False: return {'dry_run': True, 'quote': quote(body)}
     q = quote(body, fresh=True)
-    if 'reserved_usd' not in body or abs(_number(body['reserved_usd'], 'Preview reservation', 0, 2) - q['reserved_usd']) > .00001:
-        raise ValueError('The price changed or has not been previewed. Preview again before starting.')
+    caps_on = bool(q.get('caps_enabled'))
+    if caps_on or 'reserved_usd' in body:
+        if 'reserved_usd' not in body or abs(_number(body['reserved_usd'], 'Preview reservation', 0, 10000) - q['reserved_usd']) > .00001:
+            raise ValueError('The price changed or has not been previewed. Preview again before starting.')
     o = q['offer']
     balance = PROVIDERS.get('colab', {}).get('paid_units', 0) if o['provider'] == 'colab' else 0
-    if o['provider'] == 'colab' and not q['unit_cap'] and balance > 0:
+    if caps_on and o['provider'] == 'colab' and not q['unit_cap'] and balance > 0:
         raise ValueError('Colab has paid compute units. Free mode cannot isolate them; use an account with zero paid units.')
     with LOCK:
         d = _load()
-        if any(s['state'] in LIVE for s in d['sessions']): raise ValueError('Stop the active Bistro machine before starting another.')
-        if (q['minutes'] > d['caps']['max_minutes'] or q['unit_cap'] and (
+        # Several machines may run at once (a T4 serving chat while an L4 trains); each surface names its own.
+        if caps_on and (q['minutes'] > d['caps']['max_minutes'] or q['unit_cap'] and (
                 d['caps']['colab_max_units'], d['caps']['colab_usd_per_unit']) != (q['unit_cap'], q['unit_price'])
                 or sum(_cost(x) for x in d['sessions']) + q['reserved_usd'] > d['caps']['max_usd'] + 1e-9):
             raise ValueError('Spending caps changed. Preview the session again.')
         sid = uuid.uuid4().hex[:12]
+        track_units = bool(o['provider'] == 'colab' and (balance > 0 or q['unit_cap']))
         s = {'id': sid, 'provider': o['provider'], 'target': o['id'], 'name': o['name'], 'state': 'starting',
              'resource': '', 'resource_name': 'bistro-' + sid, 'device': o['device'], 'hardware': {}, 'started': time.time(),
-             'offer_memory_gb': o.get('memory_gb'),
+             'offer_memory_gb': o.get('memory_gb'), 'caps_enabled': caps_on, 'track_units': track_units,
              'deadline': time.time() + q['minutes'] * 60, 'price_hr': o['price_hr'], 'job': None, 'error': '',
              'unit_cap': q['unit_cap'], 'unit_price': q['unit_price'], 'unit_balance': balance, 'units_used': 0, 'unit_rate': 0, 'meter_at': time.time()}
         if o['provider'] == 'colab':
-            s.update(resource=s['resource_name'], assignment_request=str(uuid.uuid4()),
+            s.update(resource=s['resource_name'], assignment_request=str(uuid.uuid4()), meter_balance=None,
                      accelerator=o['accelerator'], shape=o['shape'], idle_minutes=q['idle_minutes'],
                      notebook_only=o['notebook_only'], last_compute_activity=s['started'])
             guard = Path(tempfile.mkdtemp(prefix='bistro-colab-watchdog-')).resolve()
@@ -844,7 +1052,7 @@ def _provision(s):
                 with LOCK:
                     if _get(sid)['state'] != 'starting': return
                     _update(sid, hardware=hw, state='ready', last_compute_activity=time.time())
-                if s.get('unit_cap'): _meter(sid)
+                if _track_units(s): _meter(sid)
                 if s['provider'] == 'colab':
                     _refresh_colab()
                     snapshot()
@@ -861,7 +1069,14 @@ def _provision(s):
                 exact = [p for p in pods if p.get('name') == s['resource_name']]
                 if len(exact) == 1: _update(sid, resource=exact[0]['id'])
             except Exception: pass
-        _update(sid, error=f'{type(exc).__name__}: {exc}')
+        error = f'{exc} {exc.action}' if getattr(exc, 'action', None) else f'{type(exc).__name__}: {exc}'
+        action = getattr(exc, 'action', None)  # the load timeline shows it as the failure's next step
+        if getattr(exc, 'refused', False):
+            # Nothing was assigned, so there is nothing to release; the session ends with Colab's reason.
+            _update(sid, state='stopped', ended=time.time(), error=error, error_action=action, release_claim_until=0)
+            snapshot()
+            return
+        _update(sid, error=error, error_action=action)
         try: stop(sid)
         except Exception: pass
 
@@ -904,19 +1119,40 @@ def stop(sid):
                 raise RuntimeError('Colab has not confirmed release. Refresh assignments or retry Stop.')
     except Exception as exc:
         with LOCK:
-            if _get(sid)['state'] == 'stopped': return snapshot()
-            _update(sid, state='release_failed', release_claim_until=0, error=str(exc))
+            current = _get(sid)
+            if current['state'] == 'stopped': return snapshot()
+            # Keep why the machine stopped (a 503, an idle limit) apart from the pending release, so the reason
+            # survives once a later attempt confirms the release.
+            cause = current['cause'] if 'cause' in current else current.get('error') or ''
+            _update(sid, state='release_failed', release_claim_until=0, error=str(exc), cause=cause)
         raise
     with LOCK:
-        if _get(sid)['state'] == 'stopped': return snapshot()
-        _update(sid, state='stopped', ended=time.time(), job=None, release_claim_until=0)
+        current = _get(sid)
+        if current['state'] == 'stopped': return snapshot()
+        error = current['cause'] if 'cause' in current else current.get('error') or ''
+        _update(sid, state='stopped', ended=time.time(), job=None, release_claim_until=0, error=error)
     if s['provider'] == 'colab': refresh_colab_after_release(sid)
     return snapshot()
 
 
+def _unit_share(sid, sessions):
+    """This machine's share of the account's paid consumption among the assigned, metered Colab machines."""
+    live = [s for s in sessions if s.get('provider') == 'colab' and s.get('state') in LIVE and _track_units(s)
+            and (s.get('assignment_id') or s.get('id') == sid)]
+    weights = {s['id']: _cu_hr(s.get('accelerator'), s.get('shape'))[0] for s in live}
+    ids = {s['assignment_id'] for s in live if s.get('assignment_id')}
+    names = {s['resource'] for s in live if s.get('resource')}
+    external = [a for a in _COLAB_ASSIGNMENTS if a['id'] not in ids and a.get('local_name') not in names]
+    count = len(live) + len(external)
+    if count <= 1:
+        return 1.0
+    total = sum(weights.values()) + sum(_cu_hr(*_assignment_rate_key(a))[0] for a in external)
+    return weights.get(sid, 0.0) / total if total > 0 else 1.0 / count
+
+
 def _meter(sid):
     s = _get(sid)
-    if not s.get('unit_cap') or s['state'] not in LIVE: return
+    if not _track_units(s) or s['state'] not in LIVE or _awaiting_assignment(s): return
     try:
         balance, rate = _colab_info()
         with LOCK:
@@ -924,17 +1160,23 @@ def _meter(sid):
             if s['state'] not in LIVE:
                 return
             now = time.time()
-            used = max(s.get('units_used', 0), s['unit_balance'] - balance)
+            # The balance and rate are the account's. With several machines live, each is charged its share of the
+            # drop since its own last reading, by units per hour; alone, it is charged the whole drop as before.
+            share = _unit_share(sid, _load()['sessions'])
+            previous = s.get('meter_balance', s['unit_balance'])
+            drop = max(0.0, previous - balance) if previous is not None else 0.0
+            used = s.get('units_used', 0) + drop * share
+            rate = rate * share
             estimate = max(used, _estimated_units(s, now))
-            _update(sid, units_used=used, estimated_units=estimate, unit_rate=rate, meter_at=now)
-        # Stop before the unit cap, allowing a full minute at the observed rate
-        # for the next read and the release request. Other account activity is
-        # conservatively charged against this session's allowance.
-        if estimate + rate / 60 >= s['unit_cap']:
+            _update(sid, units_used=used, estimated_units=estimate, unit_rate=rate, meter_at=now, meter_balance=balance)
+        # Stop before the unit cap when the person enabled one, allowing a full minute at the
+        # observed rate for the next read and the release request.
+        if s.get('unit_cap') and estimate + rate / 60 >= s['unit_cap']:
             stop(sid)
     except Exception:
-        _update(sid, error='Colab consumption is unavailable. Releasing the machine to protect the unit cap.')
-        stop(sid)
+        if s.get('unit_cap'):
+            _update(sid, error='Colab consumption is unavailable. Releasing the machine to protect the unit cap.')
+            stop(sid)
 
 
 def refresh():
@@ -960,6 +1202,11 @@ def _sample(s):
             _mark_activity(s['id'], 'notebook')
         elif hw.get('notebook_busy') is False and 'notebook' in current.get('activity', {}):
             _mark_activity(s['id'], 'notebook', done=True)
+        util = hw.get('gpu_utilization')
+        if isinstance(util, (int, float)) and util > 0.05:
+            _mark_activity(s['id'], 'gpu_work')
+        elif 'gpu_work' in current.get('activity', {}):
+            _mark_activity(s['id'], 'gpu_work', done=True)
         if hw != current.get('hardware'):
             _update(s['id'], hardware=hw)
 
@@ -984,13 +1231,24 @@ def _ensure_monitor():
             while True:
                 time.sleep(5)
                 with LOCK: sessions = _load()['sessions']
+                now = time.time()
                 for s in sessions:
-                    if s.get('unit_cap') and s['state'] in LIVE and time.time() - s.get('meter_at', 0) >= 15:
+                    if _track_units(s) and s['state'] in LIVE and now - s.get('meter_at', 0) >= 15:
                         try: _meter(s['id'])
                         except Exception: pass
-                    if s['state'] in LIVE and (_expired(s, time.time()) or s['state'] in ('release_failed', 'stopping')):
+                    if s['state'] in LIVE and (_expired(s, now) or s['state'] in ('release_failed', 'stopping')):
                         try: _release_expired(s['id'])
                         except Exception: pass
+                    elif s['state'] in ('ready', 'busy') and s['provider'] == 'colab':
+                        idle_at = _idle_deadline(s, now)
+                        if idle_at is not None and 0 < idle_at - now <= 120 and _IDLE_WARNED.get(s['id']) != idle_at:
+                            _IDLE_WARNED[s['id']] = idle_at
+                            try:
+                                from . import progress
+                                left = int(math.ceil(idle_at - now))
+                                progress.activity('remote', f"{s['name']} has been idle and will release in {left // 60}m {left % 60:02d}s unless used")
+                            except Exception:
+                                pass
                 refresh_colab_after_release()
                 snapshot()
         threading.Thread(target=sample, name='compute-resources', daemon=True).start()
@@ -1008,8 +1266,18 @@ def inference_targets():
 
 
 def acquire_for_inference(sid):
-    row = _get(sid)
-    return acquire_for_job({"target": f"{row['provider']}:session/{sid}"}, "inference-" + sid)
+    """Attach chat inference to a live session without locking ATELIER out of sharing it."""
+    with LOCK:
+        s = _get(sid)
+        if s.get('notebook_only'):
+            raise ValueError('Open this Colab runtime in its notebook to run code.')
+        job = "inference-" + sid
+        usable = s['state'] == 'ready' or (s['state'] == 'busy' and s.get('job') == job)
+        if not usable or _expired(s, time.time()) or s['deadline'] - time.time() < 10:
+            raise ValueError('This machine is busy with training or its time cap has expired. Choose a ready session.')
+        _update(sid, state='ready', job=job, last_compute_activity=time.time())
+        _IDLE_WARNED.pop(sid, None)
+    return _get(sid)
 
 
 def acquire_for_job(spec, job):
@@ -1023,17 +1291,25 @@ def acquire_for_job(spec, job):
         s = _get(sid)
         if s.get('notebook_only'):
             raise ValueError('Open this Colab runtime in its notebook to run code.')
-        if s['provider'] != target.split(':', 1)[0] or s['state'] != 'ready' or _expired(s, time.time()) or s['deadline'] - time.time() < 10:
+        inf_job = 'inference-' + sid
+        shareable = s['state'] == 'ready' or (s['state'] == 'busy' and s.get('job') == inf_job)
+        if s['provider'] != target.split(':', 1)[0] or not shareable or _expired(s, time.time()) or s['deadline'] - time.time() < 10:
             raise ValueError('This machine is busy or its time cap has expired. Choose a ready session.')
-        _update(sid, state='busy', job=job)
+        _update(sid, state='busy', job=job, last_compute_activity=time.time())
+        _IDLE_WARNED.pop(sid, None)
     return _get(sid)
 
 
 def release_job(sid, job):
     with LOCK:
-        s = _get(sid)
+        try:
+            s = _get(sid)
+        except ValueError:
+            return
         if s.get('job') == job:
-            _update(sid, job=None, state='ready' if s['state'] == 'busy' else s['state'])
+            _update(sid, job=None, state='ready' if s['state'] == 'busy' else s['state'],
+                    last_compute_activity=time.time())
+            _IDLE_WARNED.pop(sid, None)
 
 
 def dispatch(action, body=None, *, person=False):
@@ -1097,7 +1373,7 @@ def install_routes(server):
             result = await asyncio.get_running_loop().run_in_executor(server.POOL, partial(dispatch, req.path.rsplit('/', 1)[1], body, person=True))
             return await server.send(writer, 200, server._json(result))
         except Exception as exc:
-            return await server.send(writer, 400, server._json({'error': str(exc), 'action': 'Review the machine, sign-in and caps, then retry.'}))
+            return await server.send(writer, 400, server._json({'error': str(exc), 'action': getattr(exc, 'action', None) or 'Review the machine, sign-in and caps, then retry.'}))
     server.route = route
 
 
@@ -1106,13 +1382,17 @@ def _reap_lost_settings(s, directory):
         now = time.time()
         wakeup = _idle_deadline(s, now) or s['deadline']
         release = now >= wakeup or s['state'] in ('release_failed', 'stopping')
-        if not release and s.get('unit_cap') and now - s.get('meter_at', 0) >= 15 and wakeup - now > 8:
+        if (not release and s.get('unit_cap') and not _awaiting_assignment(s)
+                and now - s.get('meter_at', 0) >= 15 and wakeup - now > 8):
             try:
                 meter = _colab_control('meter-guarded', str(directory), timeout=8)
                 now = time.time()
-                used = max(s.get('units_used', 0), s['unit_balance'] - meter['balance'])
+                previous = s.get('meter_balance', s['unit_balance'])
+                drop = max(0.0, previous - meter['balance']) if previous is not None else 0.0
+                used = s.get('units_used', 0) + drop
                 estimate = max(used, _estimated_units(s, now))
-                s.update(units_used=used, estimated_units=estimate, meter_at=now, unit_rate=meter['rate'])
+                s.update(units_used=used, estimated_units=estimate, meter_at=now, unit_rate=meter['rate'],
+                         meter_balance=meter['balance'])
                 release = estimate + meter['rate'] / 60 >= s['unit_cap']
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 release = True  # fail closed when paid consumption cannot be measured
